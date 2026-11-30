@@ -1757,7 +1757,7 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                           {ci.quantity} × {calculation.currency} {Number(ci.unit_price).toFixed(2)}
                           {ci.discount_amount && Number(ci.discount_amount) > 0 && (
                             <span className="text-emerald-600 font-bold ml-1.5">
-                              (Save {calculation.currency} {Number(ci.discount_amount).toFixed(2)} B2B trade discount)
+                              (Save {calculation.currency} {Number(ci.discount_amount).toFixed(2)} discount)
                             </span>
                           )}
                         </p>
@@ -1791,7 +1791,7 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                 <div className="space-y-1.5 text-xs text-slate-300">
                   {calculation.total_discount_amount && Number(calculation.total_discount_amount) > 0 && (
                     <div className="flex justify-between text-emerald-400 font-bold bg-emerald-950/40 px-2 py-1 rounded-lg border border-emerald-800/40">
-                      <span>B2B Trade Discount ({calculation.pricing_tier || "DEALER"}):</span>
+                      <span>Order Discount:</span>
                       <span className="font-mono">
                         - {calculation.currency} {Number(calculation.total_discount_amount).toFixed(2)}
                       </span>

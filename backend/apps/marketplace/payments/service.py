@@ -342,6 +342,8 @@ class PaymentService:
         country: Optional[str],
         currency: Optional[str],
         amount: Decimal,
+        user: Optional[Any] = None,
+        organisation_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Returns list of available payment options for a given country, currency, and total amount.
@@ -398,6 +400,31 @@ class PaymentService:
             "description": "Pay in cash or card to courier upon physical package delivery.",
         })
 
+        # 3. B2B Trade Credit (Approved Dealers)
+        if user and getattr(user, 'is_authenticated', False) and organisation_id:
+            try:
+                from apps.marketplace.trade_credit_service import TradeCreditService
+                is_credit_eligible, credit_reason, credit_account = TradeCreditService.check_trade_credit_eligibility(
+                    user=user,
+                    organisation_id=organisation_id,
+                    amount=amount,
+                    currency=currency,
+                )
+                methods.append({
+                    "code": PaymentMethodChoices.TRADE_CREDIT,
+                    "provider": "TRADE_CREDIT",
+                    "name": "Pay by Approved Trade Credit",
+                    "currency": currency,
+                    "is_available": is_credit_eligible,
+                    "reason": credit_reason if not is_credit_eligible else "",
+                    "reason_code": "CREDIT_AVAILABLE" if is_credit_eligible else "CREDIT_INELIGIBLE",
+                    "available_credit": str(credit_account.available_credit) if credit_account else "0.00",
+                    "payment_terms": credit_account.payment_terms if credit_account else "PREPAID",
+                    "description": f"Pay later with approved {credit_account.payment_terms if credit_account else 'B2B'} trade credit terms.",
+                })
+            except Exception as exc:
+                logger.warning("Could not evaluate trade credit availability: %s", exc)
+
         return methods
 
     @classmethod
@@ -421,6 +448,16 @@ class PaymentService:
         ):
             cls.cancel_unpaid_order(order, reason=f"Order payment window ({expiry_minutes} mins) expired.")
             raise ValueError(f"Order '{order.order_number}' payment window has expired. Please create a new order.")
+        if order.payment_method == PaymentMethodChoices.TRADE_CREDIT:
+            return {
+                "is_available": True,
+                "provider": "TRADE_CREDIT",
+                "payment_method": PaymentMethodChoices.TRADE_CREDIT,
+                "payment_status": order.payment_status,
+                "amount": str(order.total_amount),
+                "currency": order.currency,
+                "message": "Order is placed with approved B2B Trade Credit.",
+            }
         if order.payment_method == PaymentMethodChoices.COD:
             return {
                 "provider": "COD",
@@ -469,6 +506,11 @@ class PaymentService:
         Server-authoritative verification of client confirmation payload.
         Never marks order as paid without cryptographic or provider-validated proof.
         """
+        if order.payment_method == PaymentMethodChoices.TRADE_CREDIT:
+            return True, order.payment_reference or f"TC-{order.order_number}", {
+                "message": "Order paid using approved Trade Credit.",
+                "payment_method": PaymentMethodChoices.TRADE_CREDIT,
+            }
         if order.payment_method == PaymentMethodChoices.COD:
             return False, "Cannot verify online payment for a Cash on Delivery order.", {}
 

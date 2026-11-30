@@ -1,6 +1,6 @@
 import logging
 from decimal import Decimal
-from typing import Dict, Any
+from typing import Dict, Any, Optional, List, Tuple
 from django.db import transaction, models
 from django.core.exceptions import (
     ValidationError as DjangoValidationError,
@@ -24,12 +24,17 @@ from apps.marketplace.models import (
     DealerOrganisationStatusChoices,
     DealerPricingRule,
     DealerPricingRuleTypeChoices,
+    DealerCreditAccount,
+    CreditLedgerEntry,
+    B2BInvoice,
+    InvoicePayment,
 )
 from apps.marketplace.b2b_pricing_service import (
     DealerPricingService,
     DealerEligibilityError,
     MinimumOrderQuantityError,
 )
+from apps.marketplace.trade_credit_service import TradeCreditService
 from apps.marketplace.b2b_serializers import (
     DealerTierSerializer,
     DealerOrganisationProfileSerializer,
@@ -38,7 +43,43 @@ from apps.marketplace.b2b_serializers import (
     DealerApplicationSubmitSerializer,
     DealerApplicationReviewSerializer,
     B2BQuoteRequestSerializer,
+    PurchaseOrderItemSerializer,
+    PurchaseOrderListSerializer,
+    PurchaseOrderDetailSerializer,
+    PurchaseOrderCreateSerializer,
+    PurchaseOrderItemAddSerializer,
+    PurchaseOrderItemUpdateSerializer,
+    PurchaseOrderApproveSerializer,
+    PurchaseOrderRejectSerializer,
+    PurchaseOrderCancelSerializer,
+    PurchaseOrderConvertSerializer,
+    DealerCreditAccountSerializer,
+    CreditLimitRequestSerializer,
+    CreditLimitApprovalSerializer,
+    CreditLimitRejectionSerializer,
+    CreditLedgerEntrySerializer,
+    InvoicePaymentSerializer,
+    RecordInvoicePaymentSerializer,
+    B2BInvoiceListSerializer,
+    B2BInvoiceDetailSerializer,
 )
+from apps.marketplace.models import (
+    SparePartListing,
+    VehicleListing,
+    DealerTier,
+    DealerOrganisationProfile,
+    DealerOrganisationStatusChoices,
+    DealerPricingRule,
+    DealerPricingRuleTypeChoices,
+    PurchaseOrder,
+    PurchaseOrderItem,
+    PurchaseOrderStatusChoices,
+    PurchaseOrderItemTypeChoices,
+)
+from apps.marketplace.purchase_order_service import PurchaseOrderService
+from django.http import HttpResponse
+from rest_framework.pagination import PageNumberPagination
+
 
 logger = logging.getLogger(__name__)
 
@@ -644,3 +685,887 @@ class AdminDealerApplicationReviewView(views.APIView):
             DealerOrganisationProfileSerializer(reviewed_profile).data,
             status=status.HTTP_200_OK,
         )
+
+
+# =============================================================================
+# Phase 7: B2B Purchase Order (PO) Views
+# =============================================================================
+
+class PurchaseOrderPagination(PageNumberPagination):
+    page_size = 20
+    page_size_query_param = 'page_size'
+    max_page_size = 100
+
+
+class PurchaseOrderListCreateView(views.APIView):
+    """
+    List and create B2B Purchase Orders for verified dealer organisations.
+    GET  /api/v1/marketplace/b2b/purchase-orders/
+    POST /api/v1/marketplace/b2b/purchase-orders/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        qs = PurchaseOrder.objects.select_related('organisation', 'created_by', 'order').prefetch_related('items')
+
+        # Multi-tenant isolation: Platform staff can view all, otherwise strictly scoped to user's organisations
+        is_platform_admin = user.is_superuser or getattr(user, 'role', '') in ('ADMIN', 'MARKETPLACE_ADMIN')
+        if not is_platform_admin:
+            user_org_ids = list(
+                OrganisationMembership.objects.filter(
+                    user=user,
+                    is_active=True,
+                ).values_list('organisation_id', flat=True)
+            )
+            qs = qs.filter(organisation_id__in=user_org_ids)
+
+        # Filters
+        org_id = request.query_params.get('organisation_id')
+        if org_id:
+            qs = qs.filter(organisation_id=org_id)
+
+        status_param = request.query_params.get('status')
+        if status_param and status_param.upper() != 'ALL':
+            qs = qs.filter(status=status_param.upper())
+
+        search = request.query_params.get('search')
+        if search:
+            qs = qs.filter(
+                models.Q(po_number__icontains=search)
+                | models.Q(organisation__name__icontains=search)
+                | models.Q(notes__icontains=search)
+            )
+
+        paginator = PurchaseOrderPagination()
+        page = paginator.paginate_queryset(qs.order_by('-created_at'), request)
+        serializer = PurchaseOrderListSerializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)
+
+    def post(self, request):
+        serializer = PurchaseOrderCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        org_id = data.get('organisation_id')
+        target_org = None
+        if org_id:
+            target_org = Organisation.objects.filter(id=org_id, is_active=True).first()
+            if not target_org:
+                raise NotFound(f"Organisation '{org_id}' not found.")
+        else:
+            # Resolve user's active dealer organisation
+            active_m = OrganisationMembership.objects.filter(
+                user=request.user,
+                is_active=True,
+                organisation__is_active=True,
+            ).select_related('organisation')
+            for m in active_m:
+                if m.organisation.type == 'DEALER_GROUP' or hasattr(m.organisation, 'dealer_profile'):
+                    target_org = m.organisation
+                    break
+            if not target_org and active_m.exists():
+                target_org = active_m.first().organisation
+
+        if not target_org:
+            raise ValidationError("No active dealer organisation found for this user.")
+
+        try:
+            po = PurchaseOrderService.create_purchase_order(
+                user=request.user,
+                organisation=target_org,
+                notes=data.get('notes', ''),
+                currency=data.get('currency'),
+            )
+        except (DjangoValidationError, ValidationError) as exc:
+            msg = exc.message_dict if hasattr(exc, 'message_dict') else (exc.messages[0] if hasattr(exc, 'messages') else str(exc))
+            return Response({"error": msg}, status=status.HTTP_400_BAD_REQUEST)
+        except (PermissionDenied, DjangoPermissionDenied) as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_403_FORBIDDEN)
+
+        return Response(PurchaseOrderDetailSerializer(po).data, status=status.HTTP_201_CREATED)
+
+
+class PurchaseOrderDetailView(views.APIView):
+    """
+    Retrieve, update notes, or delete a B2B Purchase Order.
+    GET    /api/v1/marketplace/b2b/purchase-orders/<uuid:pk>/
+    PATCH  /api/v1/marketplace/b2b/purchase-orders/<uuid:pk>/
+    DELETE /api/v1/marketplace/b2b/purchase-orders/<uuid:pk>/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def _get_po(self, pk, user):
+        po = PurchaseOrder.objects.filter(pk=pk).select_related(
+            'organisation', 'created_by', 'approved_by', 'rejected_by', 'order'
+        ).prefetch_related('items__part_listing', 'items__vehicle_listing').first()
+        if not po:
+            raise NotFound("Purchase Order not found.")
+
+        is_platform_admin = user.is_superuser or getattr(user, 'role', '') in ('ADMIN', 'MARKETPLACE_ADMIN')
+        if not is_platform_admin:
+            is_member = po.organisation.memberships.filter(user=user, is_active=True).exists()
+            if not is_member:
+                raise PermissionDenied("You do not have permission to view or manage this purchase order.")
+        return po
+
+    def get(self, request, pk):
+        po = self._get_po(pk, request.user)
+        return Response(PurchaseOrderDetailSerializer(po).data, status=status.HTTP_200_OK)
+
+    def patch(self, request, pk):
+        po = self._get_po(pk, request.user)
+        if po.status != PurchaseOrderStatusChoices.DRAFT:
+            return Response(
+                {"error": f"Cannot update Purchase Order with status '{po.status}'. Only DRAFT POs can be edited."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        notes = request.data.get('notes')
+        if notes is not None:
+            po.notes = notes
+            po.save(update_fields=['notes', 'updated_at'])
+
+        return Response(PurchaseOrderDetailSerializer(po).data, status=status.HTTP_200_OK)
+
+    def delete(self, request, pk):
+        po = self._get_po(pk, request.user)
+        if po.status != PurchaseOrderStatusChoices.DRAFT:
+            return Response(
+                {"error": f"Cannot delete Purchase Order with status '{po.status}'. Only DRAFT POs can be deleted."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        po.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class PurchaseOrderItemAddView(views.APIView):
+    """
+    Add or update an item in a DRAFT Purchase Order.
+    POST /api/v1/marketplace/b2b/purchase-orders/<uuid:pk>/items/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        po = PurchaseOrder.objects.filter(pk=pk).select_related('organisation').first()
+        if not po:
+            raise NotFound("Purchase Order not found.")
+
+        serializer = PurchaseOrderItemAddSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        listing_id = data['listing_id']
+        item_type = data['item_type']
+        quantity = data['quantity']
+
+        part_listing = None
+        vehicle_listing = None
+
+        if item_type == PurchaseOrderItemTypeChoices.PART:
+            part_listing = SparePartListing.objects.filter(id=listing_id).first()
+            if not part_listing:
+                raise NotFound(f"Spare part listing '{listing_id}' not found.")
+        else:
+            vehicle_listing = VehicleListing.objects.filter(id=listing_id).first()
+            if not vehicle_listing:
+                raise NotFound(f"Vehicle listing '{listing_id}' not found.")
+
+        try:
+            item = PurchaseOrderService.add_or_update_item(
+                po=po,
+                user=request.user,
+                quantity=quantity,
+                part_listing=part_listing,
+                vehicle_listing=vehicle_listing,
+            )
+        except (DjangoValidationError, ValidationError) as exc:
+            msg = exc.message_dict if hasattr(exc, 'message_dict') else (exc.messages[0] if hasattr(exc, 'messages') else str(exc))
+            return Response({"error": msg}, status=status.HTTP_400_BAD_REQUEST)
+        except (PermissionDenied, DjangoPermissionDenied) as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_403_FORBIDDEN)
+
+        po.refresh_from_db()
+        return Response(PurchaseOrderDetailSerializer(po).data, status=status.HTTP_201_CREATED)
+
+
+class PurchaseOrderItemDetailView(views.APIView):
+    """
+    Update item quantity or remove line item from DRAFT Purchase Order.
+    PATCH  /api/v1/marketplace/b2b/purchase-orders/<uuid:pk>/items/<uuid:item_pk>/
+    DELETE /api/v1/marketplace/b2b/purchase-orders/<uuid:pk>/items/<uuid:item_pk>/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def patch(self, request, pk, item_pk):
+        po = PurchaseOrder.objects.filter(pk=pk).select_related('organisation').first()
+        if not po:
+            raise NotFound("Purchase Order not found.")
+
+        item = po.items.filter(pk=item_pk).first()
+        if not item:
+            raise NotFound("Line item not found in this purchase order.")
+
+        serializer = PurchaseOrderItemUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        new_quantity = serializer.validated_data['quantity']
+
+        try:
+            PurchaseOrderService.add_or_update_item(
+                po=po,
+                user=request.user,
+                quantity=new_quantity,
+                part_listing=item.part_listing,
+                vehicle_listing=item.vehicle_listing,
+            )
+        except (DjangoValidationError, ValidationError) as exc:
+            msg = exc.message_dict if hasattr(exc, 'message_dict') else (exc.messages[0] if hasattr(exc, 'messages') else str(exc))
+            return Response({"error": msg}, status=status.HTTP_400_BAD_REQUEST)
+        except (PermissionDenied, DjangoPermissionDenied) as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_403_FORBIDDEN)
+
+        po.refresh_from_db()
+        return Response(PurchaseOrderDetailSerializer(po).data, status=status.HTTP_200_OK)
+
+    def delete(self, request, pk, item_pk):
+        po = PurchaseOrder.objects.filter(pk=pk).select_related('organisation').first()
+        if not po:
+            raise NotFound("Purchase Order not found.")
+
+        try:
+            PurchaseOrderService.remove_item(po=po, item_id=item_pk, user=request.user)
+        except (DjangoValidationError, ValidationError) as exc:
+            msg = exc.message_dict if hasattr(exc, 'message_dict') else (exc.messages[0] if hasattr(exc, 'messages') else str(exc))
+            return Response({"error": msg}, status=status.HTTP_400_BAD_REQUEST)
+        except (PermissionDenied, DjangoPermissionDenied) as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_403_FORBIDDEN)
+
+        po.refresh_from_db()
+        return Response(PurchaseOrderDetailSerializer(po).data, status=status.HTTP_200_OK)
+
+
+class PurchaseOrderSubmitView(views.APIView):
+    """
+    Submit a DRAFT Purchase Order for managerial approval.
+    POST /api/v1/marketplace/b2b/purchase-orders/<uuid:pk>/submit/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        po = PurchaseOrder.objects.filter(pk=pk).select_related('organisation').first()
+        if not po:
+            raise NotFound("Purchase Order not found.")
+
+        try:
+            submitted_po = PurchaseOrderService.submit_purchase_order(po, request.user)
+        except (DjangoValidationError, ValidationError) as exc:
+            msg = exc.message_dict if hasattr(exc, 'message_dict') else (exc.messages[0] if hasattr(exc, 'messages') else str(exc))
+            return Response({"error": msg}, status=status.HTTP_400_BAD_REQUEST)
+        except (PermissionDenied, DjangoPermissionDenied) as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_403_FORBIDDEN)
+
+        return Response(PurchaseOrderDetailSerializer(submitted_po).data, status=status.HTTP_200_OK)
+
+
+class PurchaseOrderApproveView(views.APIView):
+    """
+    Approve a SUBMITTED Purchase Order.
+    Enforces Maker-Checker: the creator cannot approve their own PO.
+    POST /api/v1/marketplace/b2b/purchase-orders/<uuid:pk>/approve/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        po = PurchaseOrder.objects.filter(pk=pk).select_related('organisation', 'created_by').first()
+        if not po:
+            raise NotFound("Purchase Order not found.")
+
+        serializer = PurchaseOrderApproveSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        notes = serializer.validated_data.get('notes', '')
+
+        try:
+            approved_po = PurchaseOrderService.approve_purchase_order(
+                po=po,
+                approver=request.user,
+                notes=notes,
+            )
+        except (DjangoValidationError, ValidationError) as exc:
+            msg = exc.message_dict if hasattr(exc, 'message_dict') else (exc.messages[0] if hasattr(exc, 'messages') else str(exc))
+            return Response({"error": msg}, status=status.HTTP_400_BAD_REQUEST)
+        except (PermissionDenied, DjangoPermissionDenied) as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_403_FORBIDDEN)
+
+        return Response(PurchaseOrderDetailSerializer(approved_po).data, status=status.HTTP_200_OK)
+
+
+class PurchaseOrderRejectView(views.APIView):
+    """
+    Reject a SUBMITTED Purchase Order.
+    Rejection reason is strictly required.
+    POST /api/v1/marketplace/b2b/purchase-orders/<uuid:pk>/reject/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        po = PurchaseOrder.objects.filter(pk=pk).select_related('organisation', 'created_by').first()
+        if not po:
+            raise NotFound("Purchase Order not found.")
+
+        serializer = PurchaseOrderRejectSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        reason = serializer.validated_data['reason']
+
+        try:
+            rejected_po = PurchaseOrderService.reject_purchase_order(
+                po=po,
+                approver=request.user,
+                reason=reason,
+            )
+        except (DjangoValidationError, ValidationError) as exc:
+            msg = exc.message_dict if hasattr(exc, 'message_dict') else (exc.messages[0] if hasattr(exc, 'messages') else str(exc))
+            return Response({"error": msg}, status=status.HTTP_400_BAD_REQUEST)
+        except (PermissionDenied, DjangoPermissionDenied) as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_403_FORBIDDEN)
+
+        return Response(PurchaseOrderDetailSerializer(rejected_po).data, status=status.HTTP_200_OK)
+
+
+class PurchaseOrderCancelView(views.APIView):
+    """
+    Cancel a DRAFT or SUBMITTED Purchase Order.
+    POST /api/v1/marketplace/b2b/purchase-orders/<uuid:pk>/cancel/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        po = PurchaseOrder.objects.filter(pk=pk).select_related('organisation').first()
+        if not po:
+            raise NotFound("Purchase Order not found.")
+
+        serializer = PurchaseOrderCancelSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        reason = serializer.validated_data.get('reason', '')
+
+        try:
+            cancelled_po = PurchaseOrderService.cancel_purchase_order(
+                po=po,
+                user=request.user,
+                reason=reason,
+            )
+        except (DjangoValidationError, ValidationError) as exc:
+            msg = exc.message_dict if hasattr(exc, 'message_dict') else (exc.messages[0] if hasattr(exc, 'messages') else str(exc))
+            return Response({"error": msg}, status=status.HTTP_400_BAD_REQUEST)
+        except (PermissionDenied, DjangoPermissionDenied) as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_403_FORBIDDEN)
+
+        return Response(PurchaseOrderDetailSerializer(cancelled_po).data, status=status.HTTP_200_OK)
+
+
+class PurchaseOrderConvertToOrderView(views.APIView):
+    """
+    Convert an APPROVED Purchase Order into a confirmed marketplace order.
+    POST /api/v1/marketplace/b2b/purchase-orders/<uuid:pk>/convert-to-order/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        po = PurchaseOrder.objects.filter(pk=pk).select_related('organisation', 'created_by').first()
+        if not po:
+            raise NotFound("Purchase Order not found.")
+
+        serializer = PurchaseOrderConvertSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            order = PurchaseOrderService.convert_po_to_marketplace_order(
+                po=po,
+                user=request.user,
+                shipping_details=serializer.validated_data,
+            )
+        except (DjangoValidationError, ValidationError) as exc:
+            msg = exc.message_dict if hasattr(exc, 'message_dict') else (exc.messages[0] if hasattr(exc, 'messages') else str(exc))
+            return Response({"error": msg}, status=status.HTTP_400_BAD_REQUEST)
+        except (PermissionDenied, DjangoPermissionDenied) as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_403_FORBIDDEN)
+
+        po.refresh_from_db()
+        return Response(
+            {
+                "purchase_order": PurchaseOrderDetailSerializer(po).data,
+                "order_id": str(order.id),
+                "order_number": order.order_number,
+                "total_amount": str(order.total_amount),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class PurchaseOrderPDFView(views.APIView):
+    """
+    Download a high-resolution professional Purchase Order PDF document.
+    GET /api/v1/marketplace/b2b/purchase-orders/<uuid:pk>/pdf/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, pk):
+        po = PurchaseOrder.objects.filter(pk=pk).select_related(
+            'organisation', 'created_by', 'approved_by', 'rejected_by', 'order'
+        ).prefetch_related('items').first()
+        if not po:
+            raise NotFound("Purchase Order not found.")
+
+        # Multi-tenant isolation
+        is_platform_admin = request.user.is_superuser or getattr(request.user, 'role', '') in ('ADMIN', 'MARKETPLACE_ADMIN')
+        if not is_platform_admin:
+            is_member = po.organisation.memberships.filter(user=request.user, is_active=True).exists()
+            if not is_member:
+                raise PermissionDenied("You do not have permission to download this purchase order PDF.")
+
+        try:
+            pdf_bytes = PurchaseOrderService.generate_purchase_order_pdf(po)
+        except Exception as exc:
+            logger.exception(f"Error generating PO PDF for {po.po_number}: {exc}")
+            return Response({"error": "Failed to generate Purchase Order PDF."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        response = HttpResponse(pdf_bytes, content_type='application/pdf')
+        response['Content-Disposition'] = f'attachment; filename="{po.po_number}.pdf"'
+        return response
+
+
+# -----------------------------------------------------------------------------
+# Phase 7: B2B Trade Credit, Credit Limits, Invoicing and AR Views
+# -----------------------------------------------------------------------------
+
+def is_finance_or_admin(user: Any) -> bool:
+    if not user or not user.is_authenticated:
+        return False
+    if user.is_superuser or getattr(user, 'role', '') in ('ADMIN', 'MARKETPLACE_ADMIN'):
+        return True
+    if hasattr(user, 'has_role') and (user.has_role('ADMIN') or user.has_role('MARKETPLACE_ADMIN')):
+        return True
+    if hasattr(user, 'staff_role') and getattr(user.staff_role, 'code', '') == 'FINANCE_OFFICER':
+        return True
+    if hasattr(user, 'has_permission') and user.has_permission('finance.payout'):
+        return True
+    return False
+
+
+def resolve_dealer_org_for_user(user: Any, requested_org_id: Optional[str] = None) -> DealerOrganisationProfile:
+    """Finds verified DealerOrganisationProfile for the user with multi-tenant validation."""
+    if requested_org_id:
+        dealer_org = DealerOrganisationProfile.objects.filter(
+            models.Q(id=requested_org_id) | models.Q(organisation_id=requested_org_id)
+        ).select_related('organisation').first()
+        if not dealer_org:
+            raise NotFound("Dealer organisation not found.")
+        if not is_finance_or_admin(user):
+            is_member = OrganisationMembership.objects.filter(
+                user=user,
+                organisation=dealer_org.organisation,
+                is_active=True,
+            ).exists()
+            if not is_member:
+                raise PermissionDenied("You do not belong to this dealer organisation.")
+        return dealer_org
+
+    membership = OrganisationMembership.objects.filter(
+        user=user,
+        is_active=True,
+        organisation__dealer_profile__status=DealerOrganisationStatusChoices.ACTIVE,
+    ).select_related('organisation__dealer_profile').first()
+
+    if not membership:
+        raise ValidationError("No verified dealer organisation found for your user account.")
+    return membership.organisation.dealer_profile
+
+
+class DealerTradeCreditAccountView(views.APIView):
+    """
+    Get credit account details or submit a credit limit request.
+    GET  /api/v1/marketplace/b2b/trade-credit/account/
+    POST /api/v1/marketplace/b2b/trade-credit/request/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        dealer_org = resolve_dealer_org_for_user(request.user, request.query_params.get('organisation_id'))
+        account = TradeCreditService.get_or_create_credit_account(dealer_org)
+        serializer = DealerCreditAccountSerializer(account)
+        return Response({
+            "status": "success",
+            "credit_account": serializer.data,
+        }, status=status.HTTP_200_OK)
+
+    def post(self, request):
+        dealer_org = resolve_dealer_org_for_user(request.user, request.data.get('organisation_id'))
+        serializer = CreditLimitRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            account = TradeCreditService.request_credit_limit(
+                dealer_org=dealer_org,
+                requested_limit=serializer.validated_data['requested_credit_limit'],
+                requested_terms=serializer.validated_data['requested_payment_terms'],
+                reason=serializer.validated_data['request_reason'],
+                requester=request.user,
+            )
+        except DjangoValidationError as exc:
+            return Response({"error": exc.messages if hasattr(exc, 'messages') else str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response({
+            "status": "success",
+            "message": "Trade credit limit request submitted successfully for Maker-Checker review.",
+            "credit_account": DealerCreditAccountSerializer(account).data,
+        }, status=status.HTTP_200_OK)
+
+
+class DealerCreditLedgerListView(views.APIView):
+    """
+    Paginated audit ledger of all credit limit and balance changes for a dealer.
+    GET /api/v1/marketplace/b2b/trade-credit/ledger/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        dealer_org = resolve_dealer_org_for_user(request.user, request.query_params.get('organisation_id'))
+        account = DealerCreditAccount.objects.filter(dealer_organisation=dealer_org).first()
+        if not account:
+            return Response({
+                "status": "success",
+                "count": 0,
+                "results": [],
+            }, status=status.HTTP_200_OK)
+
+        qs = CreditLedgerEntry.objects.filter(credit_account=account).select_related('order', 'invoice', 'actor').order_by('-created_at')
+
+        entry_type = request.query_params.get('entry_type')
+        if entry_type and entry_type.upper() != 'ALL':
+            qs = qs.filter(entry_type=entry_type.upper())
+
+        paginator = PurchaseOrderPagination()
+        page = paginator.paginate_queryset(qs, request)
+        serializer = CreditLedgerEntrySerializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)
+
+
+class DealerInvoiceListView(views.APIView):
+    """
+    List B2B Invoices for a dealer organisation.
+    GET /api/v1/marketplace/b2b/invoices/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        qs = B2BInvoice.objects.select_related('dealer_organisation', 'order', 'purchase_order', 'credit_account').order_by('-invoice_date')
+
+        if not is_finance_or_admin(user):
+            user_org_ids = list(
+                OrganisationMembership.objects.filter(user=user, is_active=True).values_list('organisation_id', flat=True)
+            )
+            qs = qs.filter(dealer_organisation__organisation_id__in=user_org_ids)
+
+        org_id = request.query_params.get('organisation_id')
+        if org_id:
+            qs = qs.filter(
+                models.Q(dealer_organisation_id=org_id) | models.Q(dealer_organisation__organisation_id=org_id)
+            )
+
+        status_param = request.query_params.get('status')
+        if status_param and status_param.upper() != 'ALL':
+            qs = qs.filter(status=status_param.upper())
+
+        search = request.query_params.get('search')
+        if search:
+            qs = qs.filter(
+                models.Q(invoice_number__icontains=search)
+                | models.Q(order__order_number__icontains=search)
+                | models.Q(purchase_order__po_number__icontains=search)
+                | models.Q(billing_name__icontains=search)
+            )
+
+        paginator = PurchaseOrderPagination()
+        page = paginator.paginate_queryset(qs, request)
+        serializer = B2BInvoiceListSerializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)
+
+
+class DealerInvoiceDetailView(views.APIView):
+    """
+    Retrieve single B2B Invoice details including payments and itemized breakdown.
+    GET /api/v1/marketplace/b2b/invoices/<uuid:pk>/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, pk):
+        invoice = B2BInvoice.objects.filter(pk=pk).select_related(
+            'dealer_organisation', 'order', 'purchase_order', 'credit_account'
+        ).prefetch_related('payments__recorded_by').first()
+
+        if not invoice:
+            raise NotFound("Invoice not found.")
+
+        if not is_finance_or_admin(request.user):
+            is_member = invoice.dealer_organisation.organisation.memberships.filter(
+                user=request.user, is_active=True
+            ).exists()
+            if not is_member:
+                raise PermissionDenied("You do not have access to this invoice.")
+
+        serializer = B2BInvoiceDetailSerializer(invoice)
+        return Response({
+            "status": "success",
+            "invoice": serializer.data,
+        }, status=status.HTTP_200_OK)
+
+
+class DealerInvoicePDFView(views.APIView):
+    """
+    Download branded B2B Invoice PDF document.
+    GET /api/v1/marketplace/b2b/invoices/<uuid:pk>/pdf/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, pk):
+        from django.http import HttpResponse
+
+        invoice = B2BInvoice.objects.filter(pk=pk).select_related(
+            'dealer_organisation', 'order', 'purchase_order', 'credit_account'
+        ).first()
+
+        if not invoice:
+            raise NotFound("Invoice not found.")
+
+        if not is_finance_or_admin(request.user):
+            is_member = invoice.dealer_organisation.organisation.memberships.filter(
+                user=request.user, is_active=True
+            ).exists()
+            if not is_member:
+                raise PermissionDenied("You do not have permission to download this invoice PDF.")
+
+        try:
+            pdf_bytes = TradeCreditService.generate_invoice_pdf(invoice)
+        except Exception as exc:
+            logger.exception(f"Error generating invoice PDF for {invoice.invoice_number}: {exc}")
+            return Response({"error": "Failed to generate Invoice PDF."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        response = HttpResponse(pdf_bytes, content_type='application/pdf')
+        response['Content-Disposition'] = f'attachment; filename="{invoice.invoice_number}.pdf"'
+        return response
+
+
+class FinanceAccountsReceivableOverviewView(views.APIView):
+    """
+    Executive and Finance overview of platform-wide Accounts Receivable and credit utilization.
+    GET /api/v1/marketplace/b2b/finance/receivables/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        if not is_finance_or_admin(request.user):
+            raise PermissionDenied("Only Finance Officers and Administrators can access Accounts Receivable analytics.")
+
+        org_id = request.query_params.get('organisation_id')
+        metrics = TradeCreditService.get_accounts_receivable_metrics(dealer_org_id=org_id)
+        return Response({
+            "status": "success",
+            "receivables": metrics,
+        }, status=status.HTTP_200_OK)
+
+
+class FinanceCreditAccountListView(views.APIView):
+    """
+    List all dealer credit accounts across the marketplace.
+    GET /api/v1/marketplace/b2b/finance/credit-accounts/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        if not is_finance_or_admin(request.user):
+            raise PermissionDenied("Only Finance Officers and Administrators can view credit accounts.")
+
+        qs = DealerCreditAccount.objects.select_related(
+            'dealer_organisation', 'approved_by', 'rejected_by'
+        ).order_by('-created_at')
+
+        status_param = request.query_params.get('status')
+        if status_param and status_param.upper() != 'ALL':
+            qs = qs.filter(status=status_param.upper())
+
+        terms = request.query_params.get('payment_terms')
+        if terms and terms.upper() != 'ALL':
+            qs = qs.filter(payment_terms=terms.upper())
+
+        search = request.query_params.get('search')
+        if search:
+            qs = qs.filter(
+                models.Q(account_number__icontains=search)
+                | models.Q(dealer_organisation__organisation__name__icontains=search)
+            )
+
+        paginator = PurchaseOrderPagination()
+        page = paginator.paginate_queryset(qs, request)
+        serializer = DealerCreditAccountSerializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)
+
+
+class FinanceCreditLimitApproveView(views.APIView):
+    """
+    Approve dealer trade credit limit request with Maker-Checker enforcement.
+    POST /api/v1/marketplace/b2b/finance/credit-accounts/<uuid:pk>/approve/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        if not is_finance_or_admin(request.user):
+            raise PermissionDenied("Only Finance Officers and Administrators can approve credit requests.")
+
+        account = DealerCreditAccount.objects.filter(pk=pk).select_related('dealer_organisation', 'approval_request').first()
+        if not account:
+            raise NotFound("Credit account not found.")
+
+        serializer = CreditLimitApprovalSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            updated_account = TradeCreditService.approve_credit_limit(
+                account=account,
+                approved_limit=serializer.validated_data['approved_credit_limit'],
+                approved_terms=serializer.validated_data['approved_payment_terms'],
+                approver=request.user,
+                notes=serializer.validated_data.get('notes', ''),
+            )
+        except DjangoValidationError as exc:
+            return Response({"error": exc.messages if hasattr(exc, 'messages') else str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response({
+            "status": "success",
+            "message": f"Credit account {updated_account.account_number} approved successfully with limit {updated_account.credit_limit} {updated_account.currency}.",
+            "credit_account": DealerCreditAccountSerializer(updated_account).data,
+        }, status=status.HTTP_200_OK)
+
+
+class FinanceCreditLimitRejectView(views.APIView):
+    """
+    Reject dealer trade credit limit request with mandatory rejection reason.
+    POST /api/v1/marketplace/b2b/finance/credit-accounts/<uuid:pk>/reject/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        if not is_finance_or_admin(request.user):
+            raise PermissionDenied("Only Finance Officers and Administrators can reject credit requests.")
+
+        account = DealerCreditAccount.objects.filter(pk=pk).select_related('dealer_organisation', 'approval_request').first()
+        if not account:
+            raise NotFound("Credit account not found.")
+
+        serializer = CreditLimitRejectionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            updated_account = TradeCreditService.reject_credit_limit(
+                account=account,
+                rejection_reason=serializer.validated_data['rejection_reason'],
+                rejecter=request.user,
+            )
+        except DjangoValidationError as exc:
+            return Response({"error": exc.messages if hasattr(exc, 'messages') else str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response({
+            "status": "success",
+            "message": f"Credit request for {updated_account.account_number} was rejected.",
+            "credit_account": DealerCreditAccountSerializer(updated_account).data,
+        }, status=status.HTTP_200_OK)
+
+
+class FinanceCreditAccountSuspendView(views.APIView):
+    """
+    Suspend dealer trade credit account.
+    POST /api/v1/marketplace/b2b/finance/credit-accounts/<uuid:pk>/suspend/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        if not is_finance_or_admin(request.user):
+            raise PermissionDenied("Only Finance Officers and Administrators can suspend credit accounts.")
+
+        account = DealerCreditAccount.objects.filter(pk=pk).select_related('dealer_organisation').first()
+        if not account:
+            raise NotFound("Credit account not found.")
+
+        reason = request.data.get('reason', 'Suspended by Finance Officer')
+        updated_account = TradeCreditService.suspend_credit_account(account, actor=request.user, reason=reason)
+
+        return Response({
+            "status": "success",
+            "message": f"Credit account {updated_account.account_number} has been suspended.",
+            "credit_account": DealerCreditAccountSerializer(updated_account).data,
+        }, status=status.HTTP_200_OK)
+
+
+class FinanceCreditAccountReactivateView(views.APIView):
+    """
+    Reactivate suspended dealer trade credit account.
+    POST /api/v1/marketplace/b2b/finance/credit-accounts/<uuid:pk>/reactivate/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        if not is_finance_or_admin(request.user):
+            raise PermissionDenied("Only Finance Officers and Administrators can reactivate credit accounts.")
+
+        account = DealerCreditAccount.objects.filter(pk=pk).select_related('dealer_organisation').first()
+        if not account:
+            raise NotFound("Credit account not found.")
+
+        reason = request.data.get('reason', 'Reactivated by Finance Officer')
+        try:
+            updated_account = TradeCreditService.reactivate_credit_account(account, actor=request.user, reason=reason)
+        except DjangoValidationError as exc:
+            return Response({"error": exc.messages if hasattr(exc, 'messages') else str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response({
+            "status": "success",
+            "message": f"Credit account {updated_account.account_number} has been reactivated.",
+            "credit_account": DealerCreditAccountSerializer(updated_account).data,
+        }, status=status.HTTP_200_OK)
+
+
+class FinanceInvoicePaymentRecordView(views.APIView):
+    """
+    Record full or partial invoice payment and reconcile trade credit.
+    POST /api/v1/marketplace/b2b/finance/invoices/<uuid:pk>/record-payment/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        if not is_finance_or_admin(request.user):
+            raise PermissionDenied("Only Finance Officers and Administrators can record invoice payments.")
+
+        invoice = B2BInvoice.objects.filter(pk=pk).select_related('credit_account', 'dealer_organisation').first()
+        if not invoice:
+            raise NotFound("Invoice not found.")
+
+        serializer = RecordInvoicePaymentSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            updated_invoice, payment = TradeCreditService.record_invoice_payment(
+                invoice=invoice,
+                amount=serializer.validated_data['amount'],
+                payment_method=serializer.validated_data.get('payment_method', 'BANK_TRANSFER'),
+                payment_reference=serializer.validated_data['payment_reference'],
+                actor=request.user,
+                notes=serializer.validated_data.get('notes', ''),
+            )
+        except DjangoValidationError as exc:
+            return Response({"error": exc.messages if hasattr(exc, 'messages') else str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response({
+            "status": "success",
+            "message": f"Payment of {payment.amount} {payment.currency} recorded successfully.",
+            "invoice": B2BInvoiceDetailSerializer(updated_invoice).data,
+            "payment": InvoicePaymentSerializer(payment).data,
+        }, status=status.HTTP_201_CREATED)

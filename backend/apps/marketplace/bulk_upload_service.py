@@ -3,9 +3,13 @@ import io
 import logging
 import os
 import re
+import uuid
+import zipfile
 from decimal import Decimal, InvalidOperation
-from typing import Dict, Any, List, Tuple, Set, Optional
+from typing import Dict, Any, List, Tuple, Set, Optional, Union
 from django.conf import settings
+from django.core.files.base import ContentFile
+from django.core.files.storage import default_storage
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction, models
 from django.db.models import F
@@ -22,9 +26,11 @@ from apps.catalogue.models import (
 from apps.marketplace.models import (
     BulkUploadJob,
     BulkUploadRowError,
+    BulkUploadImageError,
     BulkUploadTypeChoices,
     BulkUploadStatusChoices,
     BulkUploadDuplicatePolicy,
+    BulkUploadImageStatusChoices,
     VehicleListing,
     SparePartListing,
     ListingStatusChoices,
@@ -306,7 +312,18 @@ class BulkUploadProcessor:
                     duplicate_rows=duplicate_count,
                 )
 
-        # 5. Finalize status and conclude job
+        # 5. Process attached image archive if present
+        if self.job.image_archive:
+            try:
+                img_processor = ZipArchiveImageProcessor(self.job)
+                img_processor.process()
+            except Exception as img_exc:
+                logger.exception("Image archive processing failed for job %s: %s", self.job.id, img_exc)
+                BulkUploadJob.objects.filter(id=self.job.id).update(
+                    image_status=BulkUploadImageStatusChoices.FAILED,
+                )
+
+        # 6. Finalize status and conclude job
         self._conclude_job(successful_count, failed_count, duplicate_count)
         return self.job
 
@@ -1127,6 +1144,495 @@ def generate_error_csv(job: BulkUploadJob) -> str:
         for col in all_raw_cols:
             val = err.raw_data.get(col, '')
             row.append(sanitize_csv_formula(val))
+        writer.writerow(row)
+
+    return output.getvalue()
+
+
+# =============================================================================
+# ZIP IMAGE ARCHIVE PROCESSOR
+# =============================================================================
+
+# Safety limits for ZIP image processing
+MAX_ZIP_ARCHIVE_FILE_SIZE_BYTES = 50 * 1024 * 1024       # 50 MB max zip file
+MAX_ZIP_UNCOMPRESSED_TOTAL_BYTES = 150 * 1024 * 1024     # 150 MB max uncompressed
+MAX_ZIP_IMAGE_FILE_COUNT = 500                           # Max 500 images per archive
+MAX_SINGLE_IMAGE_BYTES = 10 * 1024 * 1024                # 10 MB per image
+MAX_ZIP_COMPRESSION_RATIO = 100.0                        # Zip bomb threshold
+MAX_IMAGES_PER_LISTING = 10                              # Maximum photos per listing
+
+ALLOWED_IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp'}
+
+
+class ZipArchiveImageProcessor:
+    """Processes, extracts, validates, and matches images from a ZIP archive to inventory listings.
+
+    Security & Resilience:
+    - Path traversal & Zip Slip prevention (rejects '..', absolute paths, backslashes, drive letters)
+    - Decompression bomb protection (enforces file count, uncompressed total size, compression ratio)
+    - Magic-byte validation (authenticates JPEG, PNG, and WebP binaries)
+    - Safe unique storage paths via default_storage (UUID-based naming)
+    - Granular error capture in BulkUploadImageError without failing inventory imports
+    """
+
+    def __init__(self, job: BulkUploadJob):
+        self.job = job
+
+    def process(self) -> BulkUploadJob:
+        if not self.job.image_archive:
+            return self.job
+
+        logger.info("Starting ZIP image processing for BulkUploadJob %s", self.job.id)
+        BulkUploadJob.objects.filter(id=self.job.id).update(
+            image_status=BulkUploadImageStatusChoices.PROCESSING,
+        )
+
+        # 1. Validate archive existence and file size
+        archive_file = self.job.image_archive
+        try:
+            archive_size = archive_file.size
+        except Exception:
+            archive_size = self.job.image_archive_size_bytes or 0
+
+        if archive_size > MAX_ZIP_ARCHIVE_FILE_SIZE_BYTES:
+            self._fail_archive(
+                error_code="ARCHIVE_SIZE_EXCEEDED",
+                error_message=f"ZIP archive size ({archive_size / (1024 * 1024):.2f} MB) exceeds maximum allowed limit of 50 MB.",
+            )
+            return self.job
+
+        # 2. Inspect ZIP archive structure safely
+        try:
+            archive_file.seek(0)
+            zip_buffer = io.BytesIO(archive_file.read())
+            if not zipfile.is_zipfile(zip_buffer):
+                self._fail_archive(
+                    error_code="INVALID_ZIP_ARCHIVE",
+                    error_message="The uploaded file is not a valid ZIP archive or is corrupted.",
+                )
+                return self.job
+            zip_buffer.seek(0)
+            zf = zipfile.ZipFile(zip_buffer, mode='r')
+        except Exception as exc:
+            logger.error("Failed to open ZIP archive for job %s: %s", self.job.id, exc)
+            self._fail_archive(
+                error_code="CORRUPTED_ARCHIVE",
+                error_message=f"Corrupted or unreadable ZIP archive: {exc}",
+            )
+            return self.job
+
+        try:
+            infolist = zf.infolist()
+        except Exception as exc:
+            self._fail_archive(
+                error_code="CORRUPTED_ARCHIVE",
+                error_message=f"Unable to read archive table of contents: {exc}",
+            )
+            return self.job
+
+        # Filter out directories and OS metadata entries (e.g. __MACOSX, .DS_Store, Thumbs.db)
+        file_entries = [
+            info for info in infolist
+            if not info.is_dir()
+            and not info.filename.startswith('__MACOSX/')
+            and not os.path.basename(info.filename).startswith('.')
+            and os.path.basename(info.filename).lower() != 'thumbs.db'
+        ]
+
+        # Check total file count limit
+        if len(file_entries) > MAX_ZIP_IMAGE_FILE_COUNT:
+            self._fail_archive(
+                error_code="EXCESSIVE_FILE_COUNT",
+                error_message=f"Archive contains {len(file_entries)} image files, which exceeds the limit of {MAX_ZIP_IMAGE_FILE_COUNT}.",
+            )
+            return self.job
+
+        # Check uncompressed size bomb protection
+        total_uncompressed = sum(info.file_size for info in file_entries)
+        if total_uncompressed > MAX_ZIP_UNCOMPRESSED_TOTAL_BYTES:
+            self._fail_archive(
+                error_code="ZIP_BOMB_DETECTED",
+                error_message=f"Total uncompressed archive size ({total_uncompressed / (1024 * 1024):.2f} MB) exceeds safety threshold of 150 MB.",
+            )
+            return self.job
+
+        BulkUploadJob.objects.filter(id=self.job.id).update(total_images=len(file_entries))
+        self.job.total_images = len(file_entries)
+
+        # 3. Process image entries
+        processed_count = 0
+        failed_count = 0
+        unmatched_count = 0
+        matched_image_count = 0
+
+        seen_entry_names: Set[str] = set()
+        # Map: listing_id -> list of tuples: (seq_num, filename, data, canonical_ext)
+        matched_listing_images: Dict[str, List[Tuple[int, str, bytes, str]]] = {}
+
+        for info in file_entries:
+            processed_count += 1
+            filename = info.filename
+
+            # Check for path traversal / Zip Slip attempts
+            if self._is_traversal_attempt(filename):
+                self._record_image_error(
+                    filename=filename,
+                    error_code="TRAVERSAL_ATTEMPT",
+                    error_message="Image entry rejected: filename contains unsafe path traversal sequences or absolute paths.",
+                    file_size=info.file_size,
+                )
+                failed_count += 1
+                continue
+
+            # Normalized entry path for duplicate check
+            norm_name = os.path.normpath(filename).replace('\\', '/')
+            if norm_name.lower() in seen_entry_names:
+                self._record_image_error(
+                    filename=filename,
+                    error_code="DUPLICATE_FILENAME",
+                    error_message=f"Duplicate image filename in archive: '{filename}'.",
+                    file_size=info.file_size,
+                )
+                failed_count += 1
+                continue
+            seen_entry_names.add(norm_name.lower())
+
+            # Check individual compression ratio
+            if info.compress_size > 0 and (info.file_size / info.compress_size) > MAX_ZIP_COMPRESSION_RATIO:
+                self._record_image_error(
+                    filename=filename,
+                    error_code="SUSPICIOUS_COMPRESSION_RATIO",
+                    error_message="Entry exhibits an abnormally high compression ratio indicative of a decompression bomb.",
+                    file_size=info.file_size,
+                )
+                failed_count += 1
+                continue
+
+            # Check individual file size
+            if info.file_size > MAX_SINGLE_IMAGE_BYTES:
+                self._record_image_error(
+                    filename=filename,
+                    error_code="FILE_SIZE_EXCEEDED",
+                    error_message=f"Image size ({info.file_size / (1024 * 1024):.2f} MB) exceeds maximum allowed size of 10 MB.",
+                    file_size=info.file_size,
+                )
+                failed_count += 1
+                continue
+
+            # Check file extension
+            _, ext = os.path.splitext(filename)
+            ext_lower = ext.lower()
+            if ext_lower not in ALLOWED_IMAGE_EXTENSIONS:
+                self._record_image_error(
+                    filename=filename,
+                    error_code="UNSUPPORTED_FORMAT",
+                    error_message=f"Unsupported image extension '{ext_lower}'. Allowed formats are JPEG (.jpg, .jpeg), PNG (.png), and WebP (.webp).",
+                    file_size=info.file_size,
+                )
+                failed_count += 1
+                continue
+
+            # Extract content safely
+            try:
+                data = zf.read(info)
+            except Exception as read_err:
+                self._record_image_error(
+                    filename=filename,
+                    error_code="DECOMPRESSION_FAILED",
+                    error_message=f"Failed to decompress image entry: {read_err}",
+                    file_size=info.file_size,
+                )
+                failed_count += 1
+                continue
+
+            # Verify binary magic bytes
+            is_valid, canonical_ext = self._verify_magic_bytes(data)
+            if not is_valid:
+                self._record_image_error(
+                    filename=filename,
+                    error_code="INVALID_MAGIC_BYTES",
+                    error_message="Image content is corrupted or does not match genuine JPEG, PNG, or WebP magic bytes.",
+                    file_size=info.file_size,
+                )
+                failed_count += 1
+                continue
+
+            # Extract inventory identifier and sequence number
+            identifier, seq = self._extract_identifier_and_sequence(filename)
+            target_listing = self._find_target_listing(identifier)
+
+            if not target_listing:
+                self._record_image_error(
+                    filename=filename,
+                    matched_identifier=identifier,
+                    error_code="UNMATCHED_IDENTIFIER",
+                    error_message=f"No {self.job.upload_type.lower()[:-1] if self.job.upload_type.endswith('S') else self.job.upload_type.lower()} found matching identifier '{identifier}'.",
+                    file_size=info.file_size,
+                )
+                unmatched_count += 1
+                continue
+
+            listing_id_str = str(target_listing.id)
+            if listing_id_str not in matched_listing_images:
+                matched_listing_images[listing_id_str] = []
+            matched_listing_images[listing_id_str].append((seq, filename, data, canonical_ext))
+
+        # 4. Save and attach images to matching listings
+        year_month = timezone.now().strftime("%Y/%m")
+        category = 'vehicle' if self.job.upload_type == BulkUploadTypeChoices.VEHICLES else 'part'
+
+        for listing_id_str, img_tuples in matched_listing_images.items():
+            # Sort by sequence number then filename
+            img_tuples.sort(key=lambda x: (x[0], x[1]))
+            # Cap at platform limit
+            selected_imgs = img_tuples[:MAX_IMAGES_PER_LISTING]
+
+            uploaded_urls: List[str] = []
+            for seq, fname, img_bytes, canonical_ext in selected_imgs:
+                try:
+                    unique_id = uuid.uuid4().hex
+                    storage_path = f"uploads/{category}s/{year_month}/{unique_id}{canonical_ext}"
+                    saved_path = default_storage.save(storage_path, ContentFile(img_bytes))
+                    url = default_storage.url(saved_path)
+                    uploaded_urls.append(url)
+                    matched_image_count += 1
+                except Exception as save_err:
+                    logger.error("Failed to save image %s to storage: %s", fname, save_err)
+                    self._record_image_error(
+                        filename=fname,
+                        error_code="STORAGE_SAVE_FAILED",
+                        error_message=f"Failed to persist image to media storage: {save_err}",
+                        file_size=len(img_bytes),
+                    )
+                    failed_count += 1
+
+            if uploaded_urls:
+                self._update_listing_images(listing_id_str, uploaded_urls)
+
+        # 5. Conclude image processing status
+        self._conclude_image_processing(
+            total=len(file_entries),
+            processed=processed_count,
+            matched=matched_image_count,
+            unmatched=unmatched_count,
+            failed=failed_count,
+        )
+
+        return self.job
+
+    def _is_traversal_attempt(self, filename: str) -> bool:
+        if not filename or '\x00' in filename:
+            return True
+        if '..' in filename:
+            return True
+        if filename.startswith(('/', '\\')):
+            return True
+        if len(filename) > 1 and filename[1] == ':':
+            return True
+        norm = os.path.normpath(filename).replace('\\', '/')
+        if norm.startswith('..') or os.path.isabs(norm):
+            return True
+        return False
+
+    def _verify_magic_bytes(self, data: bytes) -> Tuple[bool, str]:
+        if len(data) < 12:
+            return False, ''
+        # JPEG
+        if data.startswith(b'\xff\xd8\xff'):
+            return True, '.jpg'
+        # PNG
+        if data.startswith(b'\x89PNG\r\n\x1a\n'):
+            return True, '.png'
+        # WebP
+        if data.startswith(b'RIFF') and data[8:12] == b'WEBP':
+            return True, '.webp'
+        return False, ''
+
+    def _extract_identifier_and_sequence(self, raw_path: str) -> Tuple[str, int]:
+        clean_path = raw_path.replace('\\', '/').strip('/')
+        parts = clean_path.split('/')
+        base_name = parts[-1]
+        name_no_ext, _ = os.path.splitext(base_name)
+
+        # 1. First, check if the full name_no_ext directly matches a listing
+        if self._find_target_listing(name_no_ext):
+            return name_no_ext.strip(), 1
+
+        # 2. Check underscore sequence: e.g. <IDENTIFIER>_<NUM>
+        m_und = re.match(r'^(.*?)[_](\d+)$', name_no_ext)
+        if m_und:
+            candidate_id = m_und.group(1).strip()
+            if self._find_target_listing(candidate_id):
+                return candidate_id, int(m_und.group(2))
+
+        # 3. Check hyphen sequence: e.g. <IDENTIFIER>-<NUM> where NUM is 1-2 digits
+        m_hyp = re.match(r'^(.*?)[-](\d{1,2})$', name_no_ext)
+        if m_hyp:
+            candidate_id = m_hyp.group(1).strip()
+            if self._find_target_listing(candidate_id):
+                return candidate_id, int(m_hyp.group(2))
+
+        # 4. Check folder convention: <FOLDER_IDENTIFIER>/<filename>
+        if len(parts) > 1 and parts[0]:
+            folder_ident = parts[0].strip()
+            if self._find_target_listing(folder_ident):
+                seq_match = re.search(r'(\d+)$', name_no_ext)
+                seq = int(seq_match.group(1)) if seq_match else 1
+                return folder_ident, seq
+
+        # If underscore pattern matched syntax, return it as candidate even if unmatched
+        if m_und:
+            return m_und.group(1).strip(), int(m_und.group(2))
+        if m_hyp:
+            return m_hyp.group(1).strip(), int(m_hyp.group(2))
+
+        return name_no_ext.strip(), 1
+
+    def _find_target_listing(self, identifier: str) -> Optional[Union[VehicleListing, SparePartListing]]:
+        if not identifier:
+            return None
+        ident_clean = identifier.strip().upper()
+
+        org_filter = (
+            models.Q(organisation=self.job.organisation)
+            if self.job.organisation
+            else models.Q(seller=self.job.seller)
+        )
+
+        if self.job.upload_type == BulkUploadTypeChoices.VEHICLES:
+            # Match VIN
+            listing = VehicleListing.objects.filter(org_filter, vin__iexact=ident_clean).first()
+            if listing:
+                return listing
+            # Match Registration number (remove spaces and hyphens)
+            clean_reg = re.sub(r'[\s\-]', '', ident_clean)
+            for v in VehicleListing.objects.filter(org_filter):
+                if re.sub(r'[\s\-]', '', (v.registration_number or '').upper()) == clean_reg:
+                    return v
+            return None
+
+        elif self.job.upload_type == BulkUploadTypeChoices.SPARE_PARTS:
+            # Match MPN
+            listing = SparePartListing.objects.filter(org_filter, mpn__iexact=ident_clean).first()
+            if listing:
+                return listing
+            # Match Name / SKU
+            listing = SparePartListing.objects.filter(org_filter, name__iexact=ident_clean).first()
+            if listing:
+                return listing
+            # Match OEM
+            for part in SparePartListing.objects.filter(org_filter):
+                oems = [str(o).strip().upper() for o in (part.oem_numbers or [])]
+                if ident_clean in oems:
+                    return part
+            return None
+
+    def _update_listing_images(self, listing_id: str, new_urls: List[str]):
+        if not new_urls:
+            return
+        if self.job.upload_type == BulkUploadTypeChoices.VEHICLES:
+            listing = VehicleListing.objects.filter(id=listing_id).first()
+            if listing:
+                listing.primary_image_url = new_urls[0]
+                listing.images = new_urls
+                listing.save(update_fields=['primary_image_url', 'images', 'updated_at'])
+        else:
+            listing = SparePartListing.objects.filter(id=listing_id).first()
+            if listing:
+                listing.primary_image_url = new_urls[0]
+                listing.images = new_urls
+                listing.save(update_fields=['primary_image_url', 'images', 'updated_at'])
+
+    def _record_image_error(
+        self,
+        filename: str,
+        error_code: str,
+        error_message: str,
+        file_size: int = 0,
+        matched_identifier: str = '',
+    ):
+        BulkUploadImageError.objects.create(
+            job=self.job,
+            filename=filename[:255],
+            matched_identifier=matched_identifier[:100],
+            error_code=error_code[:50],
+            error_message=error_message,
+            file_size_bytes=file_size,
+        )
+
+    def _fail_archive(self, error_code: str, error_message: str):
+        BulkUploadJob.objects.filter(id=self.job.id).update(
+            image_status=BulkUploadImageStatusChoices.FAILED,
+            failed_images=1,
+        )
+        self._record_image_error(
+            filename=self.job.image_archive.name if self.job.image_archive else "archive.zip",
+            error_code=error_code,
+            error_message=error_message,
+        )
+
+    def _conclude_image_processing(self, total: int, processed: int, matched: int, unmatched: int, failed: int):
+        if failed > 0 and matched > 0:
+            st = BulkUploadImageStatusChoices.PARTIALLY_FAILED
+        elif failed > 0 or (total > 0 and matched == 0):
+            st = BulkUploadImageStatusChoices.FAILED if failed > 0 else (
+                BulkUploadImageStatusChoices.PARTIALLY_FAILED if unmatched > 0 else BulkUploadImageStatusChoices.COMPLETED
+            )
+        elif unmatched > 0:
+            st = BulkUploadImageStatusChoices.PARTIALLY_FAILED
+        else:
+            st = BulkUploadImageStatusChoices.COMPLETED
+
+        BulkUploadJob.objects.filter(id=self.job.id).update(
+            image_status=st,
+            total_images=total,
+            processed_images=processed,
+            matched_images=matched,
+            unmatched_images=unmatched,
+            failed_images=failed,
+        )
+        self.job.refresh_from_db()
+        record_audit_entry(
+            event_type="marketplace.bulk_upload.images_processed",
+            action="bulk_upload:images_process",
+            resource_type="BulkUploadJob",
+            resource_id=str(self.job.id),
+            actor_id=getattr(self.job.seller, 'id', None),
+            operating_org_id=self.job.organisation_id,
+            status="SUCCESS" if st == BulkUploadImageStatusChoices.COMPLETED else "PARTIAL",
+            metadata={
+                "job_id": str(self.job.id),
+                "image_status": st,
+                "total_images": total,
+                "processed_images": processed,
+                "matched_images": matched,
+                "unmatched_images": unmatched,
+                "failed_images": failed,
+            },
+        )
+
+
+def generate_image_error_csv(job: BulkUploadJob) -> str:
+    """Generates an export CSV file containing all image processing errors for a bulk upload job.
+
+    All cell values are sanitized against formula injection.
+    """
+    errors = job.image_errors.all().order_by('created_at', 'id')
+    output = io.StringIO()
+    writer = csv.writer(output)
+
+    headers = ['filename', 'matched_identifier', 'error_code', 'error_message', 'file_size_bytes', 'created_at']
+    writer.writerow([sanitize_csv_formula(h) for h in headers])
+
+    for err in errors:
+        row = [
+            sanitize_csv_formula(err.filename),
+            sanitize_csv_formula(err.matched_identifier),
+            sanitize_csv_formula(err.error_code),
+            sanitize_csv_formula(err.error_message),
+            sanitize_csv_formula(str(err.file_size_bytes)),
+            sanitize_csv_formula(err.created_at.isoformat() if err.created_at else ''),
+        ]
         writer.writerow(row)
 
     return output.getvalue()

@@ -29,6 +29,9 @@ import {
   History,
   FileSpreadsheet,
   Layers,
+  Image as ImageIcon,
+  Archive,
+  Info,
 } from "lucide-react";
 
 interface BulkUploadModalProps {
@@ -72,10 +75,13 @@ export default function BulkUploadModal({
   const [duplicatePolicy, setDuplicatePolicy] = useState<"SKIP" | "FAIL_ROW">("SKIP");
   const [selectedOrgId, setSelectedOrgId] = useState<string>(() => userOrgs[0]?.id || "");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedZipFile, setSelectedZipFile] = useState<File | null>(null);
   const [isDragging, setIsDragging] = useState<boolean>(false);
+  const [zipDragging, setZipDragging] = useState<boolean>(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [templateDownloading, setTemplateDownloading] = useState<string | null>(null);
+  const [exportingImageErrors, setExportingImageErrors] = useState<boolean>(false);
 
   // Sync initial upload type when prop changes
   const [prevInitialType, setPrevInitialType] = useState(initialUploadType);
@@ -107,6 +113,7 @@ export default function BulkUploadModal({
   const [historyStatusFilter, setHistoryStatusFilter] = useState<string>("ALL");
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const zipInputRef = useRef<HTMLInputElement>(null);
   const pollingRef = useRef<NodeJS.Timeout | null>(null);
   const isMountedRef = useRef<boolean>(true);
 
@@ -171,6 +178,32 @@ export default function BulkUploadModal({
     setSelectedFile(file);
   };
 
+  const validateAndSetZipFile = (file: File) => {
+    setFormError(null);
+    const name = file.name.toLowerCase();
+
+    if (!name.endsWith(".zip")) {
+      setFormError("Only ZIP archive files (.zip) are accepted for bulk product images.");
+      setSelectedZipFile(null);
+      return;
+    }
+
+    const maxBytes = 50 * 1024 * 1024; // 50 MB
+    if (file.size > maxBytes) {
+      setFormError(`Image archive size (${formatFileSize(file.size)}) exceeds the maximum allowed limit of 50 MB.`);
+      setSelectedZipFile(null);
+      return;
+    }
+
+    if (file.size === 0) {
+      setFormError("Selected ZIP archive is empty (0 bytes). Please attach a valid ZIP archive containing images.");
+      setSelectedZipFile(null);
+      return;
+    }
+
+    setSelectedZipFile(file);
+  };
+
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
@@ -198,6 +231,33 @@ export default function BulkUploadModal({
     }
   };
 
+  const handleZipDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setZipDragging(true);
+  };
+
+  const handleZipDragLeave = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setZipDragging(false);
+  };
+
+  const handleZipDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setZipDragging(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      validateAndSetZipFile(e.dataTransfer.files[0]);
+    }
+  };
+
+  const handleZipFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files && e.target.files.length > 0) {
+      validateAndSetZipFile(e.target.files[0]);
+    }
+  };
+
   // ---------------------------------------------------------------------------
   // Form Submission
   // ---------------------------------------------------------------------------
@@ -219,14 +279,21 @@ export default function BulkUploadModal({
     if (selectedOrgId) {
       formData.append("organisation", selectedOrgId);
     }
+    if (selectedZipFile) {
+      formData.append("image_archive", selectedZipFile);
+    }
 
     try {
       const job = await api.marketplace.submitBulkUpload(formData);
       setActiveJob(job);
       setActiveTab("progress");
       setSelectedFile(null);
+      setSelectedZipFile(null);
       if (fileInputRef.current) {
         fileInputRef.current.value = "";
+      }
+      if (zipInputRef.current) {
+        zipInputRef.current.value = "";
       }
       startPolling(job.id);
     } catch (err: unknown) {
@@ -327,6 +394,19 @@ export default function BulkUploadModal({
       alert(msg);
     } finally {
       setExportingErrors(false);
+    }
+  };
+
+  const handleExportImageErrors = async (jobId: string) => {
+    setExportingImageErrors(true);
+    try {
+      const blob = await api.marketplace.exportBulkUploadJobImageErrors(jobId);
+      downloadBlob(blob, `bulk_upload_image_errors_${jobId}.csv`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Failed to download image error CSV.";
+      alert(msg);
+    } finally {
+      setExportingImageErrors(false);
     }
   };
 
@@ -461,7 +541,7 @@ export default function BulkUploadModal({
           <div>
             <div className="flex items-center gap-2">
               <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-amber-500 text-slate-950 uppercase">
-                B2B Bulk Upload
+                Bulk Upload
               </span>
               <span className="text-xs text-slate-400">Inventory Import Engine</span>
             </div>
@@ -762,6 +842,120 @@ export default function BulkUploadModal({
                 </div>
               </div>
 
+              {/* ZIP Image Archive Upload (Optional) */}
+              <div className="space-y-3 pt-2 border-t border-slate-100">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-black uppercase text-slate-700 tracking-wider flex items-center gap-1.5">
+                    <Archive className="w-4 h-4 text-amber-500" />
+                    <span>Optional: Product Images Archive (ZIP)</span>
+                  </label>
+                  <span className="text-[11px] font-mono text-slate-400">
+                    Max 50 MB • JPEG / PNG / WebP
+                  </span>
+                </div>
+
+                <div
+                  onDragOver={handleZipDragOver}
+                  onDragLeave={handleZipDragLeave}
+                  onDrop={handleZipDrop}
+                  onClick={() => zipInputRef.current?.click()}
+                  className={`border-2 border-dashed rounded-3xl p-5 text-center cursor-pointer transition-all ${
+                    zipDragging
+                      ? "border-amber-500 bg-amber-50/70"
+                      : selectedZipFile
+                      ? "border-emerald-400 bg-emerald-50/40"
+                      : "border-slate-200 hover:border-slate-300 bg-slate-50/30 hover:bg-slate-50"
+                  }`}
+                >
+                  <input
+                    ref={zipInputRef}
+                    type="file"
+                    accept=".zip,application/zip,application/x-zip-compressed"
+                    onChange={handleZipFileChange}
+                    className="hidden"
+                  />
+
+                  {selectedZipFile ? (
+                    <div className="flex flex-col items-center gap-1.5">
+                      <div className="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center">
+                        <Archive className="w-5 h-5" />
+                      </div>
+                      <div className="space-y-0.5">
+                        <p className="text-xs font-black text-slate-900">{selectedZipFile.name}</p>
+                        <p className="text-[11px] font-mono text-slate-500">
+                          {formatFileSize(selectedZipFile.size)} • Images will be automatically matched
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedZipFile(null);
+                          if (zipInputRef.current) zipInputRef.current.value = "";
+                        }}
+                        className="mt-1 text-xs font-bold text-rose-600 hover:text-rose-700"
+                      >
+                        Remove ZIP archive
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col items-center gap-1.5 text-slate-500">
+                      <div className="w-10 h-10 rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center">
+                        <ImageIcon className="w-5 h-5 text-slate-500" />
+                      </div>
+                      <div className="space-y-0.5">
+                        <p className="text-xs font-bold text-slate-800">
+                          Attach product images ZIP archive (optional)
+                        </p>
+                        <p className="text-[11px] text-slate-400">
+                          Drag and drop .zip here, or click to browse. Images are automatically matched to rows by identifier.
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Filename Matching Conventions Guide */}
+                <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-xs space-y-2">
+                  <div className="flex items-center gap-1.5 font-bold text-slate-800">
+                    <Info className="w-4 h-4 text-amber-500 flex-shrink-0" />
+                    <span>Predictable Image Matching Conventions</span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px] text-slate-600">
+                    <div className="p-2.5 rounded-xl bg-white border border-slate-200 space-y-1">
+                      <span className="font-bold text-slate-900 block flex items-center gap-1">
+                        <Car className="w-3.5 h-3.5 text-amber-500" /> Vehicle Images
+                      </span>
+                      <p>
+                        Name files by <strong>VIN</strong> (or clean Reg No):
+                      </p>
+                      <ul className="list-disc list-inside space-y-0.5 font-mono text-[10px] text-slate-700">
+                        <li><code>WBAPH5C55BA123.jpg</code> (Primary)</li>
+                        <li><code>WBAPH5C55BA123_2.jpg</code> (Gallery)</li>
+                        <li><code>WBAPH5C55BA123_3.jpg</code> (Gallery)</li>
+                      </ul>
+                    </div>
+
+                    <div className="p-2.5 rounded-xl bg-white border border-slate-200 space-y-1">
+                      <span className="font-bold text-slate-900 block flex items-center gap-1">
+                        <Wrench className="w-3.5 h-3.5 text-amber-500" /> Spare Part Images
+                      </span>
+                      <p>
+                        Name files by <strong>MPN</strong> (or SKU / OEM):
+                      </p>
+                      <ul className="list-disc list-inside space-y-0.5 font-mono text-[10px] text-slate-700">
+                        <li><code>BOSCH-0986479123.webp</code> (Primary)</li>
+                        <li><code>BOSCH-0986479123_2.webp</code> (Gallery)</li>
+                        <li><code>BOSCH-0986479123_3.webp</code> (Gallery)</li>
+                      </ul>
+                    </div>
+                  </div>
+                  <p className="text-[10px] text-slate-400">
+                    * Up to 10 images per item. Genuine JPEG, PNG, and WebP formats supported. Safe ZIP bomb &amp; traversal protection enforced.
+                  </p>
+                </div>
+              </div>
+
               {/* Form Error Banner */}
               {formError && (
                 <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-2xl text-xs text-rose-800 flex items-start gap-2.5">
@@ -894,6 +1088,68 @@ export default function BulkUploadModal({
                 </div>
 
               </div>
+
+              {/* Image Archive Processing Status Card */}
+              {activeJob.image_status && activeJob.image_status !== "NONE" && (
+                <div className="p-4 rounded-2xl bg-slate-900 border border-slate-800 text-white space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Archive className="w-4 h-4 text-amber-400" />
+                      <span className="text-xs font-black text-white">ZIP Image Archive Processing</span>
+                      {activeJob.image_archive_size_bytes ? (
+                        <span className="text-[10px] text-slate-400">({formatFileSize(activeJob.image_archive_size_bytes)})</span>
+                      ) : null}
+                    </div>
+
+                    <div>
+                      {getStatusBadge(activeJob.image_status)}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+                    <div className="p-2 rounded-xl bg-slate-800/80 border border-slate-700/60 text-center">
+                      <span className="text-[10px] text-slate-400 uppercase font-bold block">Total Images</span>
+                      <span className="text-sm font-black text-white">{activeJob.total_images || 0}</span>
+                    </div>
+
+                    <div className="p-2 rounded-xl bg-emerald-950/40 border border-emerald-700/60 text-center">
+                      <span className="text-[10px] text-emerald-400 uppercase font-bold block">Matched</span>
+                      <span className="text-sm font-black text-emerald-400">{activeJob.matched_images || 0}</span>
+                    </div>
+
+                    <div className="p-2 rounded-xl bg-amber-950/40 border border-amber-700/60 text-center">
+                      <span className="text-[10px] text-amber-400 uppercase font-bold block">Unmatched</span>
+                      <span className="text-sm font-black text-amber-400">{activeJob.unmatched_images || 0}</span>
+                    </div>
+
+                    <div className="p-2 rounded-xl bg-rose-950/40 border border-rose-700/60 text-center">
+                      <span className="text-[10px] text-rose-400 uppercase font-bold block">Failed</span>
+                      <span className="text-sm font-black text-rose-400">{activeJob.failed_images || 0}</span>
+                    </div>
+                  </div>
+
+                  {((activeJob.failed_images || 0) > 0 || (activeJob.unmatched_images || 0) > 0) && (
+                    <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800">
+                      <p className="text-[11px] text-slate-400">
+                        Some image entries could not be matched or failed validation.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => handleExportImageErrors(activeJob.id)}
+                        disabled={exportingImageErrors}
+                        className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-amber-400 text-xs font-bold rounded-xl border border-slate-700 flex items-center gap-1.5 transition-colors"
+                      >
+                        {exportingImageErrors ? (
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5 text-amber-400" />
+                        )}
+                        <span>Download Image Error Report</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Retry Notice Alert */}
               {retryNotice && (

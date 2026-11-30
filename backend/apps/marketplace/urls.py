@@ -133,6 +133,8 @@ from apps.marketplace.views import (
     BulkUploadDetailView,
     BulkUploadErrorListView,
     BulkUploadErrorExportView,
+    BulkUploadImageErrorListView,
+    BulkUploadImageErrorExportView,
     BulkUploadRetryView,
     BulkUploadTemplateDownloadView,
     # Phase 7.2: Sponsored Listings & Advertising
@@ -156,19 +158,27 @@ from apps.marketplace.views import (
     AdminAdvertisingOverviewView,
     AdvertisingPaymentWebhookView,
 )
-from apps.marketplace.b2b_views import (
-    DealerTierListCreateView,
-    DealerPricingRuleListCreateView,
-    DealerPricingRuleDetailView,
-    DealerEligibilityStatusView,
-    DealerOrganisationTierAssignView,
-    B2BPriceQuoteView,
-    ListingVolumeDiscountsView,
-    DealerApplicationSubmitView,
-    DealerApplicationMeView,
-    AdminDealerApplicationListView,
-    AdminDealerApplicationDetailView,
-    AdminDealerApplicationReviewView,
+from apps.marketplace.finance_insurance_views import (
+    BuyerFinanceEnquiryListCreateView,
+    BuyerFinanceEnquiryDetailView,
+    BuyerFinanceEnquiryCancelView,
+    BuyerInsuranceEnquiryListCreateView,
+    BuyerInsuranceEnquiryDetailView,
+    BuyerInsuranceEnquiryCancelView,
+    StaffFinanceInsuranceMetricsView,
+    FinanceInsurancePartnerListCreateView,
+    FinanceInsurancePartnerDetailView,
+    FinanceInsurancePartnerToggleStatusView,
+    StaffFinanceEnquiryListView,
+    StaffFinanceEnquiryDetailView,
+    StaffFinanceEnquiryAssignView,
+    StaffFinanceEnquiryReferView,
+    StaffFinanceEnquiryStatusUpdateView,
+    StaffInsuranceEnquiryListView,
+    StaffInsuranceEnquiryDetailView,
+    StaffInsuranceEnquiryAssignView,
+    StaffInsuranceEnquiryReferView,
+    StaffInsuranceEnquiryStatusUpdateView,
 )
 
 urlpatterns = [
@@ -362,6 +372,8 @@ urlpatterns = [
     path('bulk-upload/<uuid:id>/', BulkUploadDetailView.as_view(), name='marketplace-bulk-upload-detail'),
     path('bulk-upload/<uuid:id>/errors/', BulkUploadErrorListView.as_view(), name='marketplace-bulk-upload-errors'),
     path('bulk-upload/<uuid:id>/export-errors/', BulkUploadErrorExportView.as_view(), name='marketplace-bulk-upload-export-errors'),
+    path('bulk-upload/<uuid:id>/image-errors/', BulkUploadImageErrorListView.as_view(), name='marketplace-bulk-upload-image-errors'),
+    path('bulk-upload/<uuid:id>/export-image-errors/', BulkUploadImageErrorExportView.as_view(), name='marketplace-bulk-upload-export-image-errors'),
     path('bulk-upload/<uuid:id>/retry/', BulkUploadRetryView.as_view(), name='marketplace-bulk-upload-retry'),
 
     # Phase 7.2: Sponsored Listings & Advertising
@@ -385,20 +397,37 @@ urlpatterns = [
     path('advertising/admin/overview/', AdminAdvertisingOverviewView.as_view(), name='marketplace-advertising-admin-overview'),
     path('advertising/webhook/<str:provider>/', AdvertisingPaymentWebhookView.as_view(), name='marketplace-advertising-webhook'),
 
-    # Phase 7.3: Dealer B2B Pricing and Volume Discounts
-    path('b2b/tiers/', DealerTierListCreateView.as_view(), name='marketplace-b2b-tiers'),
-    path('b2b/pricing-rules/', DealerPricingRuleListCreateView.as_view(), name='marketplace-b2b-pricing-rules'),
-    path('b2b/pricing-rules/<uuid:pk>/', DealerPricingRuleDetailView.as_view(), name='marketplace-b2b-pricing-rule-detail'),
-    path('b2b/dealer-status/', DealerEligibilityStatusView.as_view(), name='marketplace-b2b-dealer-status'),
-    path('b2b/organisations/<uuid:pk>/tier/', DealerOrganisationTierAssignView.as_view(), name='marketplace-b2b-org-tier-assign'),
-    path('b2b/quote/', B2BPriceQuoteView.as_view(), name='marketplace-b2b-price-quote'),
-    path('b2b/listings/<uuid:pk>/volume-discounts/', ListingVolumeDiscountsView.as_view(), name='marketplace-b2b-listing-volume-discounts'),
+    # Phase 7: Finance & Insurance Referral and Enquiry Management
+    # Buyer Finance Enquiries
+    path('finance-enquiries/', BuyerFinanceEnquiryListCreateView.as_view(), name='buyer-finance-enquiries'),
+    path('finance-enquiries/<uuid:pk>/', BuyerFinanceEnquiryDetailView.as_view(), name='buyer-finance-enquiry-detail'),
+    path('finance-enquiries/<uuid:pk>/cancel/', BuyerFinanceEnquiryCancelView.as_view(), name='buyer-finance-enquiry-cancel'),
 
-    # Phase 7.1: Dealer Onboarding, Verification Applications & Admin Review
-    path('b2b/applications/', DealerApplicationSubmitView.as_view(), name='marketplace-b2b-applications'),
-    path('b2b/applications/me/', DealerApplicationMeView.as_view(), name='marketplace-b2b-applications-me'),
-    path('b2b/admin/applications/', AdminDealerApplicationListView.as_view(), name='marketplace-b2b-admin-applications'),
-    path('b2b/admin/applications/<uuid:pk>/', AdminDealerApplicationDetailView.as_view(), name='marketplace-b2b-admin-application-detail'),
-    path('b2b/admin/applications/<uuid:pk>/review/', AdminDealerApplicationReviewView.as_view(), name='marketplace-b2b-admin-application-review'),
+    # Buyer Insurance Enquiries
+    path('insurance-enquiries/', BuyerInsuranceEnquiryListCreateView.as_view(), name='buyer-insurance-enquiries'),
+    path('insurance-enquiries/<uuid:pk>/', BuyerInsuranceEnquiryDetailView.as_view(), name='buyer-insurance-enquiry-detail'),
+    path('insurance-enquiries/<uuid:pk>/cancel/', BuyerInsuranceEnquiryCancelView.as_view(), name='buyer-insurance-enquiry-cancel'),
+
+    # Staff / Admin Control Plane & Metrics
+    path('admin/fi/metrics/', StaffFinanceInsuranceMetricsView.as_view(), name='admin-fi-metrics'),
+
+    # Partner Management
+    path('admin/partners/', FinanceInsurancePartnerListCreateView.as_view(), name='admin-fi-partners'),
+    path('admin/partners/<uuid:pk>/', FinanceInsurancePartnerDetailView.as_view(), name='admin-fi-partner-detail'),
+    path('admin/partners/<uuid:pk>/toggle-status/', FinanceInsurancePartnerToggleStatusView.as_view(), name='admin-fi-partner-toggle-status'),
+
+    # Staff Finance Enquiry Workflow
+    path('admin/finance-enquiries/', StaffFinanceEnquiryListView.as_view(), name='admin-finance-enquiries'),
+    path('admin/finance-enquiries/<uuid:pk>/', StaffFinanceEnquiryDetailView.as_view(), name='admin-finance-enquiry-detail'),
+    path('admin/finance-enquiries/<uuid:pk>/assign/', StaffFinanceEnquiryAssignView.as_view(), name='admin-finance-enquiry-assign'),
+    path('admin/finance-enquiries/<uuid:pk>/refer/', StaffFinanceEnquiryReferView.as_view(), name='admin-finance-enquiry-refer'),
+    path('admin/finance-enquiries/<uuid:pk>/update-status/', StaffFinanceEnquiryStatusUpdateView.as_view(), name='admin-finance-enquiry-status-update'),
+
+    # Staff Insurance Enquiry Workflow
+    path('admin/insurance-enquiries/', StaffInsuranceEnquiryListView.as_view(), name='admin-insurance-enquiries'),
+    path('admin/insurance-enquiries/<uuid:pk>/', StaffInsuranceEnquiryDetailView.as_view(), name='admin-insurance-enquiry-detail'),
+    path('admin/insurance-enquiries/<uuid:pk>/assign/', StaffInsuranceEnquiryAssignView.as_view(), name='admin-insurance-enquiry-assign'),
+    path('admin/insurance-enquiries/<uuid:pk>/refer/', StaffInsuranceEnquiryReferView.as_view(), name='admin-insurance-enquiry-refer'),
+    path('admin/insurance-enquiries/<uuid:pk>/update-status/', StaffInsuranceEnquiryStatusUpdateView.as_view(), name='admin-insurance-enquiry-status-update'),
 ]
 

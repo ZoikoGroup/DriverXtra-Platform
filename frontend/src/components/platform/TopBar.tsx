@@ -11,6 +11,7 @@ import {
   ShieldCheck,
   RefreshCw,
   ShoppingCart,
+  Menu,
 } from "lucide-react";
 
 import GlobalSearch from "./GlobalSearch";
@@ -22,6 +23,7 @@ interface TopBarProps {
   onOpenNotifications: () => void;
   unreadNotificationCount?: number;
   onNavigate?: (tab: string, itemData?: { type: string; id: string; raw?: unknown }) => void;
+  onToggleMobileSidebar?: () => void;
 }
 
 export default function TopBar({
@@ -29,6 +31,7 @@ export default function TopBar({
   onOpenNotifications,
   unreadNotificationCount = 0,
   onNavigate,
+  onToggleMobileSidebar,
 }: TopBarProps) {
   const { user, switchRole, isLoading } = useAuth();
   const { totalUnits, isCartOpen, openCart, closeCart } = useCart();
@@ -90,21 +93,32 @@ export default function TopBar({
 
   return (
     <>
-      <header className="h-16 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-3 sm:gap-4 sticky top-0 z-20">
-        {/* Left: Breadcrumbs & Current Module */}
-        <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1 md:flex-initial">
+      <header className="h-16 shrink-0 bg-white border-b border-slate-200 px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4 sticky top-0 z-20">
+        {/* Left: Mobile Menu Toggle & Breadcrumbs */}
+        <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1 md:flex-initial">
+          {onToggleMobileSidebar && (
+            <button
+              type="button"
+              onClick={onToggleMobileSidebar}
+              className="lg:hidden p-2 -ml-1 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition-colors shrink-0"
+              aria-label="Open navigation menu"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+          )}
+
           <nav aria-label="Breadcrumb" className="flex items-center gap-1 sm:gap-1.5 text-xs text-slate-500 font-semibold min-w-0">
-            <span className="shrink-0 text-slate-400 hover:text-slate-600 transition-colors">Platform</span>
-            <span className="shrink-0 text-slate-300">/</span>
+            <span className="hidden sm:inline shrink-0 text-slate-400 hover:text-slate-600 transition-colors">Platform</span>
+            <span className="hidden sm:inline shrink-0 text-slate-300">/</span>
             <span
-              className="text-slate-700 font-bold truncate max-w-[80px] sm:max-w-[120px] md:max-w-[150px] lg:max-w-[200px] shrink-0"
+              className="text-slate-700 font-bold truncate max-w-[70px] sm:max-w-[120px] md:max-w-[150px] lg:max-w-[200px] shrink-0"
               title={user.organizationName}
             >
               {user.organizationName}
             </span>
             <span className="shrink-0 text-slate-300">/</span>
             <span
-              className="text-amber-600 font-bold whitespace-nowrap overflow-visible"
+              className="text-amber-600 font-bold truncate max-w-[110px] sm:max-w-[160px] md:max-w-none"
               title={currentTabLabel}
             >
               {currentTabLabel}
@@ -147,7 +161,7 @@ export default function TopBar({
             </button>
 
             {roleDropdownOpen && (
-              <div className="absolute right-0 mt-2 w-72 bg-white rounded-2xl shadow-2xl border border-slate-200 p-2 z-50 animate-in fade-in slide-in-from-top-2 duration-150">
+              <div className="absolute right-0 mt-2 w-72 max-w-[calc(100vw-1.5rem)] bg-white rounded-2xl shadow-2xl border border-slate-200 p-2 z-50 animate-in fade-in slide-in-from-top-2 duration-150">
                 <div className="p-2 border-b border-slate-100 flex items-center justify-between">
                   <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
                     Switch Active Role

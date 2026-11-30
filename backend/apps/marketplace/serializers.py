@@ -6,9 +6,11 @@ from rest_framework import serializers
 from apps.marketplace.models import (
     BulkUploadJob,
     BulkUploadRowError,
+    BulkUploadImageError,
     BulkUploadTypeChoices,
     BulkUploadStatusChoices,
     BulkUploadDuplicatePolicy,
+    BulkUploadImageStatusChoices,
     VehicleListing,
     SparePartListing,
     StockMovement,
@@ -2774,6 +2776,22 @@ class BulkUploadRowErrorSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+class BulkUploadImageErrorSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = BulkUploadImageError
+        fields = [
+            'id',
+            'job',
+            'filename',
+            'matched_identifier',
+            'error_code',
+            'error_message',
+            'file_size_bytes',
+            'created_at',
+        ]
+        read_only_fields = fields
+
+
 class BulkUploadJobSerializer(serializers.ModelSerializer):
     seller_name = serializers.CharField(source='seller.full_name', read_only=True, allow_null=True)
     organisation_name = serializers.CharField(source='organisation.name', read_only=True, allow_null=True)
@@ -2793,11 +2811,19 @@ class BulkUploadJobSerializer(serializers.ModelSerializer):
             'duplicate_policy',
             'filename',
             'file_size_bytes',
+            'image_archive',
+            'image_archive_size_bytes',
+            'image_status',
             'total_rows',
             'processed_rows',
             'successful_rows',
             'failed_rows',
             'duplicate_rows',
+            'total_images',
+            'processed_images',
+            'matched_images',
+            'unmatched_images',
+            'failed_images',
             'progress_percentage',
             'is_finished',
             'started_at',
@@ -2810,6 +2836,7 @@ class BulkUploadJobSerializer(serializers.ModelSerializer):
 
 class BulkUploadSubmitSerializer(serializers.Serializer):
     file = serializers.FileField(required=True)
+    image_archive = serializers.FileField(required=False, allow_null=True)
     upload_type = serializers.ChoiceField(choices=BulkUploadTypeChoices.choices, required=True)
     duplicate_policy = serializers.ChoiceField(
         choices=[
@@ -2843,6 +2870,30 @@ class BulkUploadSubmitSerializer(serializers.Serializer):
 
         if b'\x00' in header:
             raise serializers.ValidationError("File contains binary data. Please upload a genuine plain text CSV file.")
+
+        return value
+
+    def validate_image_archive(self, value):
+        if not value:
+            return value
+        max_size = 50 * 1024 * 1024  # 50 MB
+        if value.size > max_size:
+            raise serializers.ValidationError(
+                f"Image archive size ({value.size / (1024 * 1024):.2f} MB) exceeds maximum allowed limit of 50 MB."
+            )
+
+        name = value.name.lower()
+        if not name.endswith('.zip'):
+            raise serializers.ValidationError("Only ZIP archive files (.zip) are accepted for bulk images.")
+
+        pos = value.tell() if hasattr(value, 'tell') else 0
+        header = value.read(4)
+        if hasattr(value, 'seek'):
+            value.seek(pos)
+
+        # Standard ZIP headers: PK\x03\x04 (standard), PK\x05\x06 (empty), PK\x07\x08 (spanned)
+        if not (header.startswith(b'PK\x03\x04') or header.startswith(b'PK\x05\x06') or header.startswith(b'PK\x07\x08')):
+            raise serializers.ValidationError("Corrupted or invalid ZIP archive header. Please upload a genuine ZIP file.")
 
         return value
 
