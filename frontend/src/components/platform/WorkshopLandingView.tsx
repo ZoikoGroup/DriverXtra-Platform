@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useCallback } from "react";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
 import {
   api,
@@ -434,7 +434,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
   }, [user?.email]);
 
   // Settlements & Invoices Data Fetchers
-  const loadSettlements = async () => {
+  const loadSettlements = useCallback(async () => {
     setSettlementsLoading(true);
     setSettlementsError(null);
     try {
@@ -452,9 +452,9 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
     } finally {
       setSettlementsLoading(false);
     }
-  };
+  }, [settlementsPage, settlementsFilter, settlementsSearch]);
 
-  const loadInvoices = async () => {
+  const loadInvoices = useCallback(async () => {
     setInvoicesLoading(true);
     setInvoicesError(null);
     try {
@@ -471,7 +471,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
     } finally {
       setInvoicesLoading(false);
     }
-  };
+  }, [invoicesPage, invoicesFilter, invoicesSearch]);
 
   useEffect(() => {
     if (activeTab === "settlements") {
@@ -481,7 +481,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
         loadInvoices();
       }
     }
-  }, [activeTab, settlementSubTab, settlementsFilter, settlementsSearch, settlementsPage, invoicesFilter, invoicesSearch, invoicesPage]);
+  }, [activeTab, settlementSubTab, loadSettlements, loadInvoices]);
 
   const openSettlementDetail = async (workOrderId: string) => {
     setSelectedSettlementWorkOrderId(workOrderId);

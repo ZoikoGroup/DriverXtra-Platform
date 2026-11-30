@@ -3,7 +3,6 @@
 import React, { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
-import { PrototypeUser } from "@/lib/prototype-auth/types";
 import Sidebar from "@/components/platform/Sidebar";
 import TopBar from "@/components/platform/TopBar";
 import Phase1ProfileView from "@/components/platform/Phase1ProfileView";
@@ -34,6 +33,8 @@ import BuyerOrdersView from "@/components/platform/BuyerOrdersView";
 import SellerOrdersView from "@/components/platform/SellerOrdersView";
 import SellerAdvertisingView from "@/components/platform/SellerAdvertisingView";
 import AdminAdvertisingView from "@/components/platform/AdminAdvertisingView";
+import BuyerFinanceInsuranceView from "@/components/platform/BuyerFinanceInsuranceView";
+import AdminFinanceInsuranceManagementView from "@/components/platform/AdminFinanceInsuranceManagementView";
 import NotificationDrawer, { useNotificationUnreadCount } from "@/components/platform/NotificationDrawer";
 import { getDefaultTabForRole, isTabAllowedForRole, getTabLabel } from "@/lib/navigation";
 
@@ -42,6 +43,7 @@ export default function PlatformDashboardPage() {
   const { user, isAuthenticated, isInitialized } = useAuth();
 
   const [collapsed, setCollapsed] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [selectedTab, setSelectedTab] = useState<{
     role: string;
     tab: string;
@@ -139,17 +141,19 @@ export default function PlatformDashboardPage() {
   const activeItemData = selectedTab?.role === activeRole && selectedTab.tab === currentTab ? selectedTab.itemData : undefined;
 
   return (
-    <div className="min-h-screen bg-slate-100 flex flex-row">
+    <div className="min-h-screen bg-slate-100 flex flex-row w-full overflow-x-hidden">
       {/* Role-Governed Sidebar */}
       <Sidebar
         currentTab={currentTab}
         onTabChange={(tab) => setSelectedTab({ role: activeRole, tab })}
         collapsed={collapsed}
         onToggleCollapse={() => setCollapsed(!collapsed)}
+        mobileOpen={mobileSidebarOpen}
+        onCloseMobile={() => setMobileSidebarOpen(false)}
       />
 
       {/* Main Body */}
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="flex-1 flex flex-col min-w-0 w-full overflow-x-hidden">
         <TopBar
           currentTabLabel={getTabLabel(currentTab)}
           onOpenNotifications={() => setNotificationDrawerOpen(true)}
@@ -157,9 +161,10 @@ export default function PlatformDashboardPage() {
           onNavigate={(targetTab, itemData) => {
             setSelectedTab({ role: activeRole, tab: targetTab, itemData });
           }}
+          onToggleMobileSidebar={() => setMobileSidebarOpen(!mobileSidebarOpen)}
         />
 
-        <main className="flex-1 overflow-y-auto">
+        <main className="flex-1 min-w-0 w-full overflow-y-auto">
           {currentTab === "my_orders" || currentTab === "buyer_returns_refunds" ? (
             <BuyerOrdersView
               onNavigateToBrowse={() => setSelectedTab({ role: activeRole, tab: "marketplace_browse" })}
@@ -234,6 +239,10 @@ export default function PlatformDashboardPage() {
             <BuyerEnquiriesView
               onNavigateToBrowse={() => setSelectedTab({ role: activeRole, tab: "marketplace_browse" })}
             />
+          ) : currentTab === "buyer_finance_insurance" ? (
+            <BuyerFinanceInsuranceView
+              onNavigateToBrowse={() => setSelectedTab({ role: activeRole, tab: "marketplace_browse" })}
+            />
           ) : currentTab === "marketplace_browse" ? (
             <MarketplaceBrowseView
               initialVehicleId={activeItemData?.type === "marketplace_vehicle" ? activeItemData.id : undefined}
@@ -252,6 +261,12 @@ export default function PlatformDashboardPage() {
               <SellerInventoryView />
             ) : (
               <Phase2SellerOnboardingView initialTab="my_application" />
+            )
+          ) : currentTab === "admin_finance_insurance" ? (
+            canAccessApprovals ? (
+              <AdminFinanceInsuranceManagementView />
+            ) : (
+              <MarketplaceBrowseView />
             )
           ) : currentTab === "seller_advertising" ? (
             isSellerOrWorkshop ? (

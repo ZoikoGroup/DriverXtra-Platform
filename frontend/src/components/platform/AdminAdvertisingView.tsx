@@ -28,6 +28,7 @@ import {
   FileText,
   HelpCircle,
   ChevronRight,
+  RefreshCw,
 } from "lucide-react";
 
 export default function AdminAdvertisingView() {
@@ -205,61 +206,76 @@ export default function AdminAdvertisingView() {
   };
 
   return (
-    <div className="space-y-6 animate-in fade-in duration-200">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-2xl font-black text-white">Advertising Moderation & Oversight</h1>
-            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-400/10 text-amber-400 border border-amber-400/20">
-              Staff Only
-            </span>
+    <div className="p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6 animate-in fade-in duration-200">
+      {/* Header Banner */}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl sm:rounded-3xl p-5 sm:p-6 lg:p-8 text-white shadow-xl relative overflow-hidden">
+        <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-5 sm:gap-6">
+          <div>
+            <div className="flex items-center gap-2 mb-1.5">
+              <div className="w-8 h-8 rounded-lg bg-amber-400/10 border border-amber-400/30 flex items-center justify-center text-amber-400 shrink-0">
+                <ShieldCheck className="w-4 h-4" />
+              </div>
+              <h1 className="text-xl sm:text-2xl font-black text-white tracking-tight">Advertising Moderation & Oversight</h1>
+              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-400/10 text-amber-400 border border-amber-400/20">
+                Staff Only
+              </span>
+            </div>
+            <p className="text-xs sm:text-sm text-slate-400 max-w-2xl mt-1">
+              Authoritative staff review for sponsored listings, digital service tax compliance, and revenue reporting.
+            </p>
           </div>
-          <p className="text-xs text-slate-400 mt-1">
-            Authoritative staff review for sponsored listings, digital service tax compliance, and revenue reporting.
-          </p>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={() => fetchData()}
+              disabled={loading}
+              className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs inline-flex items-center justify-center gap-2 transition border border-slate-700"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin text-amber-400" : ""}`} />
+              <span>Refresh Queue</span>
+            </button>
+          </div>
         </div>
       </div>
 
       {/* Overview Cards */}
       {overview && (
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-          <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+          <div className="p-4 sm:p-5 rounded-2xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
             <div className="flex items-center justify-between text-slate-400">
               <span className="text-[11px] font-semibold uppercase tracking-wider">Total Ad Revenue</span>
-              <DollarSign className="w-4 h-4 text-emerald-400" />
+              <DollarSign className="w-4 h-4 text-emerald-400 shrink-0" />
             </div>
-            <p className="text-2xl font-black text-emerald-400 mt-2">
+            <p className="text-xl sm:text-2xl font-black text-emerald-400 mt-2 truncate">
               £ {(overview.total_revenue_minor / 100).toFixed(2)}
             </p>
-            <span className="text-[10px] text-slate-500">Gross advertising billed</span>
+            <span className="text-[10px] text-slate-500 block truncate">Gross advertising billed</span>
           </div>
 
-          <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
+          <div className="p-4 sm:p-5 rounded-2xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
             <div className="flex items-center justify-between text-slate-400">
               <span className="text-[11px] font-semibold uppercase tracking-wider">Pending Review</span>
-              <Clock className="w-4 h-4 text-amber-400" />
+              <Clock className="w-4 h-4 text-amber-400 shrink-0" />
             </div>
-            <p className="text-2xl font-black text-amber-400 mt-2">{overview.pending_approval}</p>
-            <span className="text-[10px] text-slate-500">Requires staff decision</span>
+            <p className="text-xl sm:text-2xl font-black text-amber-400 mt-2 truncate">{overview.pending_approval}</p>
+            <span className="text-[10px] text-slate-500 block truncate">Requires staff decision</span>
           </div>
 
-          <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
+          <div className="p-4 sm:p-5 rounded-2xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
             <div className="flex items-center justify-between text-slate-400">
               <span className="text-[11px] font-semibold uppercase tracking-wider">Active Campaigns</span>
-              <Megaphone className="w-4 h-4 text-blue-400" />
+              <Megaphone className="w-4 h-4 text-blue-400 shrink-0" />
             </div>
-            <p className="text-2xl font-black text-white mt-2">{overview.active_campaigns}</p>
-            <span className="text-[10px] text-slate-500">Currently serving in feed</span>
+            <p className="text-xl sm:text-2xl font-black text-white mt-2 truncate">{overview.active_campaigns}</p>
+            <span className="text-[10px] text-slate-500 block truncate">Currently serving in feed</span>
           </div>
 
-          <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
+          <div className="p-4 sm:p-5 rounded-2xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
             <div className="flex items-center justify-between text-slate-400">
               <span className="text-[11px] font-semibold uppercase tracking-wider">CTR & Interactions</span>
-              <TrendingUp className="w-4 h-4 text-purple-400" />
+              <TrendingUp className="w-4 h-4 text-purple-400 shrink-0" />
             </div>
-            <p className="text-2xl font-black text-purple-300 mt-2">{overview.overall_ctr_percent}%</p>
-            <span className="text-[10px] text-slate-500">
+            <p className="text-xl sm:text-2xl font-black text-purple-300 mt-2 truncate">{overview.overall_ctr_percent}%</p>
+            <span className="text-[10px] text-slate-500 block truncate">
               {overview.total_clicks.toLocaleString()} clicks / {overview.total_impressions.toLocaleString()} views
             </span>
           </div>
@@ -267,9 +283,9 @@ export default function AdminAdvertisingView() {
       )}
 
       {/* Filter and Search Bar */}
-      <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-slate-500 mr-1 font-medium">Review Status:</span>
+      <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs">
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1 md:pb-0 flex-nowrap sm:flex-wrap">
+          <span className="text-slate-500 mr-1 font-medium shrink-0">Review Status:</span>
           {[
             { id: "PENDING_APPROVAL", label: "Pending Review" },
             { id: "ACTIVE", label: "Active" },
@@ -282,7 +298,7 @@ export default function AdminAdvertisingView() {
             <button
               key={st.id}
               onClick={() => setStatusFilter(st.id)}
-              className={`px-3 py-1.5 rounded-lg font-semibold transition ${
+              className={`px-3 py-1.5 rounded-lg font-semibold transition shrink-0 ${
                 statusFilter === st.id
                   ? "bg-amber-400 text-slate-950 shadow"
                   : "bg-slate-950 text-slate-400 hover:text-white border border-slate-800"
@@ -293,17 +309,15 @@ export default function AdminAdvertisingView() {
           ))}
         </div>
 
-        <div className="flex items-center gap-2">
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 absolute left-2.5 top-2.5 text-slate-500" />
-            <input
-              type="text"
-              placeholder="Search seller or title..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white placeholder-slate-600 focus:outline-none focus:border-amber-400 text-xs w-48"
-            />
-          </div>
+        <div className="relative w-full md:w-64 shrink-0">
+          <Search className="w-3.5 h-3.5 absolute left-2.5 top-2.5 text-slate-500" />
+          <input
+            type="text"
+            placeholder="Search seller or title..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white placeholder-slate-600 focus:outline-none focus:border-amber-400 text-xs"
+          />
         </div>
       </div>
 
@@ -314,23 +328,23 @@ export default function AdminAdvertisingView() {
           <span className="text-xs">Loading campaign moderation queue...</span>
         </div>
       ) : campaigns.length === 0 ? (
-        <div className="py-16 text-center rounded-2xl border border-dashed border-slate-800 bg-slate-950/40 p-8 space-y-2">
-          <CheckCircle2 className="w-10 h-10 text-emerald-400 mx-auto" />
+        <div className="py-12 sm:py-16 min-h-[220px] flex flex-col items-center justify-center text-center rounded-2xl border border-dashed border-slate-800 bg-slate-950/40 p-6 sm:p-8 space-y-2">
+          <CheckCircle2 className="w-10 h-10 text-emerald-400" />
           <h3 className="text-sm font-bold text-white">Moderation Queue Clear</h3>
-          <p className="text-xs text-slate-500">No campaigns found matching current filters.</p>
+          <p className="text-xs text-slate-500 max-w-sm">No campaigns found matching current filters.</p>
         </div>
       ) : (
         <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
+            <table className="w-full min-w-[850px] text-left text-xs">
               <thead className="bg-slate-950/80 text-slate-400 uppercase tracking-wider font-semibold border-b border-slate-800">
                 <tr>
-                  <th className="py-3 px-4">Campaign & Seller</th>
-                  <th className="py-3 px-4">Target & Tax Regime</th>
-                  <th className="py-3 px-4">Budget & Days</th>
-                  <th className="py-3 px-4">Listings</th>
-                  <th className="py-3 px-4">Status</th>
-                  <th className="py-3 px-4 text-right">Moderation Actions</th>
+                  <th className="py-3 px-4 min-w-[200px]">Campaign & Seller</th>
+                  <th className="py-3 px-4 min-w-[140px]">Target & Tax Regime</th>
+                  <th className="py-3 px-4 min-w-[130px]">Budget & Days</th>
+                  <th className="py-3 px-4 min-w-[110px]">Listings</th>
+                  <th className="py-3 px-4 min-w-[110px]">Status</th>
+                  <th className="py-3 px-4 min-w-[150px] text-right">Moderation Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">

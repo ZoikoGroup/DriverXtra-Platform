@@ -3537,6 +3537,31 @@ export const api = {
       });
     },
 
+    async getBulkUploadJobImageErrors(
+      id: string,
+      params?: { error_code?: string; page?: number; page_size?: number }
+    ): Promise<PaginatedBulkUploadImageErrors> {
+      const query = new URLSearchParams();
+      if (params?.error_code) query.set("error_code", params.error_code);
+      if (params?.page) query.set("page", String(params.page));
+      if (params?.page_size) query.set("page_size", String(params.page_size));
+      const qs = query.toString();
+      return apiRequest<PaginatedBulkUploadImageErrors>(
+        `/marketplace/bulk-upload/${id}/image-errors/${qs ? `?${qs}` : ""}`,
+        {
+          method: "GET",
+          requiresAuth: true,
+        }
+      );
+    },
+
+    async exportBulkUploadJobImageErrors(id: string): Promise<Blob> {
+      return apiRequestBlob(`/marketplace/bulk-upload/${id}/export-image-errors/`, {
+        method: "GET",
+        requiresAuth: true,
+      });
+    },
+
     async retryBulkUploadJob(id: string): Promise<{ detail: string; job_id: string; unresolved_errors: number }> {
       return apiRequest<{ detail: string; job_id: string; unresolved_errors: number }>(`/marketplace/bulk-upload/${id}/retry/`, {
         method: "POST",
@@ -3933,6 +3958,424 @@ export const api = {
         method: "GET",
         requiresAuth: true,
       });
+    },
+
+    // Phase 7: B2B Purchase Orders
+    async listPurchaseOrders(params?: PurchaseOrderListParams): Promise<PaginatedPurchaseOrders> {
+      const query = new URLSearchParams();
+      if (params?.organisation_id) query.set("organisation_id", params.organisation_id);
+      if (params?.status) query.set("status", params.status);
+      if (params?.search) query.set("search", params.search);
+      if (params?.page) query.set("page", String(params.page));
+      if (params?.page_size) query.set("page_size", String(params.page_size));
+      const qs = query.toString();
+      return apiRequest<PaginatedPurchaseOrders>(`/marketplace/b2b/purchase-orders/${qs ? `?${qs}` : ""}`, {
+        method: "GET",
+        requiresAuth: true,
+      });
+    },
+
+    async getPurchaseOrder(id: string): Promise<PurchaseOrder> {
+      return apiRequest<PurchaseOrder>(`/marketplace/b2b/purchase-orders/${id}/`, {
+        method: "GET",
+        requiresAuth: true,
+      });
+    },
+
+    async createPurchaseOrder(data: { organisation_id?: string; notes?: string; currency?: string }): Promise<PurchaseOrder> {
+      return apiRequest<PurchaseOrder>("/marketplace/b2b/purchase-orders/", {
+        method: "POST",
+        requiresAuth: true,
+        body: JSON.stringify(data),
+      });
+    },
+
+    async updatePurchaseOrder(id: string, data: { notes?: string }): Promise<PurchaseOrder> {
+      return apiRequest<PurchaseOrder>(`/marketplace/b2b/purchase-orders/${id}/`, {
+        method: "PATCH",
+        requiresAuth: true,
+        body: JSON.stringify(data),
+      });
+    },
+
+    async deletePurchaseOrder(id: string): Promise<void> {
+      return apiRequest<void>(`/marketplace/b2b/purchase-orders/${id}/`, {
+        method: "DELETE",
+        requiresAuth: true,
+      });
+    },
+
+    async addPurchaseOrderItem(
+      id: string,
+      data: { listing_id: string; item_type: "PART" | "VEHICLE"; quantity: number }
+    ): Promise<PurchaseOrder> {
+      return apiRequest<PurchaseOrder>(`/marketplace/b2b/purchase-orders/${id}/items/`, {
+        method: "POST",
+        requiresAuth: true,
+        body: JSON.stringify(data),
+      });
+    },
+
+    async updatePurchaseOrderItem(
+      id: string,
+      itemId: string,
+      data: { quantity: number }
+    ): Promise<PurchaseOrder> {
+      return apiRequest<PurchaseOrder>(`/marketplace/b2b/purchase-orders/${id}/items/${itemId}/`, {
+        method: "PATCH",
+        requiresAuth: true,
+        body: JSON.stringify(data),
+      });
+    },
+
+    async removePurchaseOrderItem(id: string, itemId: string): Promise<PurchaseOrder> {
+      return apiRequest<PurchaseOrder>(`/marketplace/b2b/purchase-orders/${id}/items/${itemId}/`, {
+        method: "DELETE",
+        requiresAuth: true,
+      });
+    },
+
+    async submitPurchaseOrder(id: string): Promise<PurchaseOrder> {
+      return apiRequest<PurchaseOrder>(`/marketplace/b2b/purchase-orders/${id}/submit/`, {
+        method: "POST",
+        requiresAuth: true,
+      });
+    },
+
+    async approvePurchaseOrder(id: string, data?: { notes?: string }): Promise<PurchaseOrder> {
+      return apiRequest<PurchaseOrder>(`/marketplace/b2b/purchase-orders/${id}/approve/`, {
+        method: "POST",
+        requiresAuth: true,
+        body: JSON.stringify(data || {}),
+      });
+    },
+
+    async rejectPurchaseOrder(id: string, data: { reason: string }): Promise<PurchaseOrder> {
+      return apiRequest<PurchaseOrder>(`/marketplace/b2b/purchase-orders/${id}/reject/`, {
+        method: "POST",
+        requiresAuth: true,
+        body: JSON.stringify(data),
+      });
+    },
+
+    async cancelPurchaseOrder(id: string, data?: { reason?: string }): Promise<PurchaseOrder> {
+      return apiRequest<PurchaseOrder>(`/marketplace/b2b/purchase-orders/${id}/cancel/`, {
+        method: "POST",
+        requiresAuth: true,
+        body: JSON.stringify(data || {}),
+      });
+    },
+
+    async convertPurchaseOrderToOrder(
+      id: string,
+      data?: ConvertPurchaseOrderPayload
+    ): Promise<{ purchase_order: PurchaseOrder; order_id: string; order_number: string; total_amount: string }> {
+      return apiRequest<{ purchase_order: PurchaseOrder; order_id: string; order_number: string; total_amount: string }>(
+        `/marketplace/b2b/purchase-orders/${id}/convert-to-order/`,
+        {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(data || {}),
+        }
+      );
+    },
+
+    async downloadPurchaseOrderPDF(id: string): Promise<Blob> {
+      return apiRequestBlob(`/marketplace/b2b/purchase-orders/${id}/pdf/`, {
+        method: "GET",
+        requiresAuth: true,
+      });
+    },
+
+    // Phase 7: B2B Trade Credit & Invoices
+    async getDealerTradeCreditAccount(organisationId?: string): Promise<DealerCreditAccount> {
+      const qs = organisationId ? `?organisation_id=${organisationId}` : "";
+      return apiRequest<DealerCreditAccount>(`/marketplace/b2b/trade-credit/${qs}`, {
+        method: "GET",
+        requiresAuth: true,
+      });
+    },
+
+    async requestTradeCreditLimit(data: CreditLimitRequestPayload): Promise<{
+      credit_account: DealerCreditAccount;
+      approval_request?: ApprovalRequestItem | Record<string, unknown> | null;
+      message: string;
+    }> {
+      return apiRequest<{
+        credit_account: DealerCreditAccount;
+        approval_request?: ApprovalRequestItem | Record<string, unknown> | null;
+        message: string;
+      }>("/marketplace/b2b/trade-credit/request-limit/", {
+        method: "POST",
+        requiresAuth: true,
+        body: JSON.stringify(data),
+      });
+    },
+
+    async getTradeCreditLedger(params?: {
+      organisation_id?: string;
+      page?: number;
+      page_size?: number;
+    }): Promise<PaginatedCreditLedgerEntries> {
+      const query = new URLSearchParams();
+      if (params?.organisation_id) query.set("organisation_id", params.organisation_id);
+      if (params?.page) query.set("page", String(params.page));
+      if (params?.page_size) query.set("page_size", String(params.page_size));
+      const qs = query.toString();
+      return apiRequest<PaginatedCreditLedgerEntries>(`/marketplace/b2b/trade-credit/ledger/${qs ? `?${qs}` : ""}`, {
+        method: "GET",
+        requiresAuth: true,
+      });
+    },
+
+    async listB2BInvoices(params?: B2BInvoiceListParams): Promise<PaginatedB2BInvoices> {
+      const query = new URLSearchParams();
+      if (params?.organisation_id) query.set("organisation_id", params.organisation_id);
+      if (params?.status) query.set("status", params.status);
+      if (params?.search) query.set("search", params.search);
+      if (params?.page) query.set("page", String(params.page));
+      if (params?.page_size) query.set("page_size", String(params.page_size));
+      const qs = query.toString();
+      return apiRequest<PaginatedB2BInvoices>(`/marketplace/b2b/invoices/${qs ? `?${qs}` : ""}`, {
+        method: "GET",
+        requiresAuth: true,
+      });
+    },
+
+    async getB2BInvoice(id: string): Promise<B2BInvoice> {
+      return apiRequest<B2BInvoice>(`/marketplace/b2b/invoices/${id}/`, {
+        method: "GET",
+        requiresAuth: true,
+      });
+    },
+
+    async downloadB2BInvoicePDF(id: string): Promise<Blob> {
+      return apiRequestBlob(`/marketplace/b2b/invoices/${id}/pdf/`, {
+        method: "GET",
+        requiresAuth: true,
+      });
+    },
+
+    // Phase 7: B2B Finance Accounts Receivable
+    async getAccountsReceivableOverview(): Promise<AccountsReceivableMetrics> {
+      return apiRequest<AccountsReceivableMetrics>("/marketplace/b2b/finance/ar-overview/", {
+        method: "GET",
+        requiresAuth: true,
+      });
+    },
+
+    async listFinanceCreditAccounts(params?: {
+      status?: string;
+      search?: string;
+      page?: number;
+      page_size?: number;
+    }): Promise<PaginatedFinanceCreditAccounts> {
+      const query = new URLSearchParams();
+      if (params?.status) query.set("status", params.status);
+      if (params?.search) query.set("search", params.search);
+      if (params?.page) query.set("page", String(params.page));
+      if (params?.page_size) query.set("page_size", String(params.page_size));
+      const qs = query.toString();
+      return apiRequest<PaginatedFinanceCreditAccounts>(`/marketplace/b2b/finance/credit-accounts/${qs ? `?${qs}` : ""}`, {
+        method: "GET",
+        requiresAuth: true,
+      });
+    },
+
+    async approveCreditLimit(
+      id: string,
+      data: CreditLimitApprovalPayload
+    ): Promise<{ credit_account: DealerCreditAccount; message: string }> {
+      return apiRequest<{ credit_account: DealerCreditAccount; message: string }>(
+        `/marketplace/b2b/finance/credit-accounts/${id}/approve/`,
+        {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(data),
+        }
+      );
+    },
+
+    async rejectCreditLimit(
+      id: string,
+      data: CreditLimitRejectionPayload
+    ): Promise<{ credit_account: DealerCreditAccount; message: string }> {
+      return apiRequest<{ credit_account: DealerCreditAccount; message: string }>(
+        `/marketplace/b2b/finance/credit-accounts/${id}/reject/`,
+        {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(data),
+        }
+      );
+    },
+
+    async suspendCreditAccount(
+      id: string,
+      data: { reason: string }
+    ): Promise<{ credit_account: DealerCreditAccount; message: string }> {
+      return apiRequest<{ credit_account: DealerCreditAccount; message: string }>(
+        `/marketplace/b2b/finance/credit-accounts/${id}/suspend/`,
+        {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(data),
+        }
+      );
+    },
+
+    async reactivateCreditAccount(
+      id: string,
+      data?: { notes?: string }
+    ): Promise<{ credit_account: DealerCreditAccount; message: string }> {
+      return apiRequest<{ credit_account: DealerCreditAccount; message: string }>(
+        `/marketplace/b2b/finance/credit-accounts/${id}/reactivate/`,
+        {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(data || {}),
+        }
+      );
+    },
+
+    async recordInvoicePayment(
+      data: RecordInvoicePaymentPayload
+    ): Promise<{
+      status: string;
+      payment: InvoicePayment;
+      invoice: {
+        id: string;
+        invoice_number: string;
+        status: InvoiceStatus;
+        amount_paid: string;
+        outstanding_balance: string;
+      };
+      credit_account: {
+        id: string;
+        available_credit: string;
+        outstanding_balance: string;
+      };
+      message: string;
+    }> {
+      return apiRequest<{
+        status: string;
+        payment: InvoicePayment;
+        invoice: {
+          id: string;
+          invoice_number: string;
+          status: InvoiceStatus;
+          amount_paid: string;
+          outstanding_balance: string;
+        };
+        credit_account: {
+          id: string;
+          available_credit: string;
+          outstanding_balance: string;
+        };
+        message: string;
+      }>("/marketplace/b2b/finance/payments/", {
+        method: "POST",
+        requiresAuth: true,
+        body: JSON.stringify(data),
+      });
+    },
+  },
+
+  b2b: {
+    getDealerStatus(organisationId?: string) {
+      return api.marketplace.getDealerStatus(organisationId);
+    },
+    getDealerTiers() {
+      return api.marketplace.getDealerTiers();
+    },
+    getB2BPriceQuote(payload: { listing_id: string; listing_type: "PART" | "VEHICLE"; quantity: number; organisation_id?: string }) {
+      return api.marketplace.getB2BPriceQuote(payload);
+    },
+    getListingVolumeDiscounts(listingId: string) {
+      return api.marketplace.getListingVolumeDiscounts(listingId);
+    },
+    listPurchaseOrders(params?: PurchaseOrderListParams) {
+      return api.marketplace.listPurchaseOrders(params);
+    },
+    getPurchaseOrder(id: string) {
+      return api.marketplace.getPurchaseOrder(id);
+    },
+    createPurchaseOrder(data: { organisation_id?: string; notes?: string; currency?: string }) {
+      return api.marketplace.createPurchaseOrder(data);
+    },
+    updatePurchaseOrder(id: string, data: { notes?: string }) {
+      return api.marketplace.updatePurchaseOrder(id, data);
+    },
+    deletePurchaseOrder(id: string) {
+      return api.marketplace.deletePurchaseOrder(id);
+    },
+    addPurchaseOrderItem(id: string, data: { listing_id: string; item_type: "PART" | "VEHICLE"; quantity: number }) {
+      return api.marketplace.addPurchaseOrderItem(id, data);
+    },
+    updatePurchaseOrderItem(id: string, itemId: string, data: { quantity: number }) {
+      return api.marketplace.updatePurchaseOrderItem(id, itemId, data);
+    },
+    removePurchaseOrderItem(id: string, itemId: string) {
+      return api.marketplace.removePurchaseOrderItem(id, itemId);
+    },
+    submitPurchaseOrder(id: string) {
+      return api.marketplace.submitPurchaseOrder(id);
+    },
+    approvePurchaseOrder(id: string, data?: { notes?: string }) {
+      return api.marketplace.approvePurchaseOrder(id, data);
+    },
+    rejectPurchaseOrder(id: string, data: { reason: string }) {
+      return api.marketplace.rejectPurchaseOrder(id, data);
+    },
+    cancelPurchaseOrder(id: string, data?: { reason?: string }) {
+      return api.marketplace.cancelPurchaseOrder(id, data);
+    },
+    convertPurchaseOrderToOrder(id: string, data?: ConvertPurchaseOrderPayload) {
+      return api.marketplace.convertPurchaseOrderToOrder(id, data);
+    },
+    downloadPurchaseOrderPDF(id: string) {
+      return api.marketplace.downloadPurchaseOrderPDF(id);
+    },
+    // Trade Credit & Invoices
+    getTradeCreditAccount(organisationId?: string) {
+      return api.marketplace.getDealerTradeCreditAccount(organisationId);
+    },
+    requestTradeCreditLimit(data: CreditLimitRequestPayload) {
+      return api.marketplace.requestTradeCreditLimit(data);
+    },
+    getTradeCreditLedger(params?: { organisation_id?: string; page?: number; page_size?: number }) {
+      return api.marketplace.getTradeCreditLedger(params);
+    },
+    listInvoices(params?: B2BInvoiceListParams) {
+      return api.marketplace.listB2BInvoices(params);
+    },
+    getInvoice(id: string) {
+      return api.marketplace.getB2BInvoice(id);
+    },
+    downloadInvoicePDF(id: string) {
+      return api.marketplace.downloadB2BInvoicePDF(id);
+    },
+    // Finance AR
+    getAccountsReceivableOverview() {
+      return api.marketplace.getAccountsReceivableOverview();
+    },
+    listFinanceCreditAccounts(params?: { status?: string; search?: string; page?: number; page_size?: number }) {
+      return api.marketplace.listFinanceCreditAccounts(params);
+    },
+    approveCreditLimit(id: string, data: CreditLimitApprovalPayload) {
+      return api.marketplace.approveCreditLimit(id, data);
+    },
+    rejectCreditLimit(id: string, data: CreditLimitRejectionPayload) {
+      return api.marketplace.rejectCreditLimit(id, data);
+    },
+    suspendCreditAccount(id: string, data: { reason: string }) {
+      return api.marketplace.suspendCreditAccount(id, data);
+    },
+    reactivateCreditAccount(id: string, data?: { notes?: string }) {
+      return api.marketplace.reactivateCreditAccount(id, data);
+    },
+    recordInvoicePayment(data: RecordInvoicePaymentPayload) {
+      return api.marketplace.recordInvoicePayment(data);
     },
   },
 
@@ -4882,6 +5325,202 @@ export const api = {
     },
     acceptQuote(id: string, payload: { terms_hash: string; consent_notice_version: string }): Promise<CommercialQuote> {
       return apiRequest<CommercialQuote>(`/commercial/quotes/${id}/accept/`, { method: "POST", body: JSON.stringify(payload) });
+    },
+  },
+
+  // Phase 7: Finance & Insurance Enquiry Management and Partner Referrals
+  financeInsurance: {
+    buyer: {
+      async listFinanceEnquiries(params?: { status?: string; page?: number; page_size?: number }): Promise<PaginatedFinanceEnquiries> {
+        const query = new URLSearchParams();
+        if (params?.status && params.status !== "ALL") query.set("status", params.status);
+        if (params?.page) query.set("page", String(params.page));
+        if (params?.page_size) query.set("page_size", String(params.page_size));
+        const qs = query.toString();
+        return apiRequest<PaginatedFinanceEnquiries>(`/marketplace/finance-enquiries/${qs ? `?${qs}` : ""}`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async getFinanceEnquiry(id: string): Promise<VehicleFinanceEnquiry> {
+        return apiRequest<VehicleFinanceEnquiry>(`/marketplace/finance-enquiries/${id}/`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async createFinanceEnquiry(data: CreateFinanceEnquiryPayload): Promise<VehicleFinanceEnquiry> {
+        return apiRequest<VehicleFinanceEnquiry>("/marketplace/finance-enquiries/", {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(data),
+        });
+      },
+      async cancelFinanceEnquiry(id: string, reason?: string): Promise<{ status: string; message: string; enquiry: VehicleFinanceEnquiry }> {
+        return apiRequest<{ status: string; message: string; enquiry: VehicleFinanceEnquiry }>(`/marketplace/finance-enquiries/${id}/cancel/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify({ reason: reason || "" }),
+        });
+      },
+      async listInsuranceEnquiries(params?: { status?: string; page?: number; page_size?: number }): Promise<PaginatedInsuranceEnquiries> {
+        const query = new URLSearchParams();
+        if (params?.status && params.status !== "ALL") query.set("status", params.status);
+        if (params?.page) query.set("page", String(params.page));
+        if (params?.page_size) query.set("page_size", String(params.page_size));
+        const qs = query.toString();
+        return apiRequest<PaginatedInsuranceEnquiries>(`/marketplace/insurance-enquiries/${qs ? `?${qs}` : ""}`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async getInsuranceEnquiry(id: string): Promise<VehicleInsuranceEnquiry> {
+        return apiRequest<VehicleInsuranceEnquiry>(`/marketplace/insurance-enquiries/${id}/`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async createInsuranceEnquiry(data: CreateInsuranceEnquiryPayload): Promise<VehicleInsuranceEnquiry> {
+        return apiRequest<VehicleInsuranceEnquiry>("/marketplace/insurance-enquiries/", {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(data),
+        });
+      },
+      async cancelInsuranceEnquiry(id: string, reason?: string): Promise<{ status: string; message: string; enquiry: VehicleInsuranceEnquiry }> {
+        return apiRequest<{ status: string; message: string; enquiry: VehicleInsuranceEnquiry }>(`/marketplace/insurance-enquiries/${id}/cancel/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify({ reason: reason || "" }),
+        });
+      },
+    },
+    staff: {
+      async getMetrics(): Promise<FinanceInsuranceMetrics> {
+        return apiRequest<FinanceInsuranceMetrics>("/marketplace/admin/fi/metrics/", {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async listPartners(params?: { partner_type?: string; is_active?: boolean; search?: string; page?: number; page_size?: number }): Promise<PaginatedFIPartners> {
+        const query = new URLSearchParams();
+        if (params?.partner_type && params.partner_type !== "ALL") query.set("partner_type", params.partner_type);
+        if (params?.is_active !== undefined) query.set("is_active", String(params.is_active));
+        if (params?.search) query.set("search", params.search);
+        if (params?.page) query.set("page", String(params.page));
+        if (params?.page_size) query.set("page_size", String(params.page_size));
+        const qs = query.toString();
+        return apiRequest<PaginatedFIPartners>(`/marketplace/admin/partners/${qs ? `?${qs}` : ""}`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async getPartner(id: string): Promise<FinanceInsurancePartner> {
+        return apiRequest<FinanceInsurancePartner>(`/marketplace/admin/partners/${id}/`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async createPartner(data: CreatePartnerPayload): Promise<FinanceInsurancePartner> {
+        return apiRequest<FinanceInsurancePartner>("/marketplace/admin/partners/", {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(data),
+        });
+      },
+      async updatePartner(id: string, data: Partial<CreatePartnerPayload>): Promise<FinanceInsurancePartner> {
+        return apiRequest<FinanceInsurancePartner>(`/marketplace/admin/partners/${id}/`, {
+          method: "PATCH",
+          requiresAuth: true,
+          body: JSON.stringify(data),
+        });
+      },
+      async togglePartnerStatus(id: string, isActive?: boolean, reason?: string): Promise<{ status: string; message: string; partner: FinanceInsurancePartner }> {
+        return apiRequest<{ status: string; message: string; partner: FinanceInsurancePartner }>(`/marketplace/admin/partners/${id}/toggle-status/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify({ is_active: isActive, reason: reason || "" }),
+        });
+      },
+      async listFinanceEnquiries(params?: { status?: string; partner_id?: string; search?: string; page?: number; page_size?: number }): Promise<PaginatedFinanceEnquiries> {
+        const query = new URLSearchParams();
+        if (params?.status && params.status !== "ALL") query.set("status", params.status);
+        if (params?.partner_id) query.set("partner_id", params.partner_id);
+        if (params?.search) query.set("search", params.search);
+        if (params?.page) query.set("page", String(params.page));
+        if (params?.page_size) query.set("page_size", String(params.page_size));
+        const qs = query.toString();
+        return apiRequest<PaginatedFinanceEnquiries>(`/marketplace/admin/finance-enquiries/${qs ? `?${qs}` : ""}`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async getFinanceEnquiry(id: string): Promise<VehicleFinanceEnquiry> {
+        return apiRequest<VehicleFinanceEnquiry>(`/marketplace/admin/finance-enquiries/${id}/`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async assignFinancePartner(id: string, data: AssignPartnerPayload): Promise<{ status: string; message: string; enquiry: VehicleFinanceEnquiry }> {
+        return apiRequest<{ status: string; message: string; enquiry: VehicleFinanceEnquiry }>(`/marketplace/admin/finance-enquiries/${id}/assign/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(data),
+        });
+      },
+      async referFinancePartner(id: string, notes?: string): Promise<{ status: string; message: string; enquiry: VehicleFinanceEnquiry }> {
+        return apiRequest<{ status: string; message: string; enquiry: VehicleFinanceEnquiry }>(`/marketplace/admin/finance-enquiries/${id}/refer/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify({ notes: notes || "" }),
+        });
+      },
+      async updateFinanceStatus(id: string, data: UpdateEnquiryStatusPayload): Promise<{ status: string; message: string; enquiry: VehicleFinanceEnquiry }> {
+        return apiRequest<{ status: string; message: string; enquiry: VehicleFinanceEnquiry }>(`/marketplace/admin/finance-enquiries/${id}/update-status/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(data),
+        });
+      },
+      async listInsuranceEnquiries(params?: { status?: string; partner_id?: string; search?: string; page?: number; page_size?: number }): Promise<PaginatedInsuranceEnquiries> {
+        const query = new URLSearchParams();
+        if (params?.status && params.status !== "ALL") query.set("status", params.status);
+        if (params?.partner_id) query.set("partner_id", params.partner_id);
+        if (params?.search) query.set("search", params.search);
+        if (params?.page) query.set("page", String(params.page));
+        if (params?.page_size) query.set("page_size", String(params.page_size));
+        const qs = query.toString();
+        return apiRequest<PaginatedInsuranceEnquiries>(`/marketplace/admin/insurance-enquiries/${qs ? `?${qs}` : ""}`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async getInsuranceEnquiry(id: string): Promise<VehicleInsuranceEnquiry> {
+        return apiRequest<VehicleInsuranceEnquiry>(`/marketplace/admin/insurance-enquiries/${id}/`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async assignInsurancePartner(id: string, data: AssignPartnerPayload): Promise<{ status: string; message: string; enquiry: VehicleInsuranceEnquiry }> {
+        return apiRequest<{ status: string; message: string; enquiry: VehicleInsuranceEnquiry }>(`/marketplace/admin/insurance-enquiries/${id}/assign/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(data),
+        });
+      },
+      async referInsurancePartner(id: string, notes?: string): Promise<{ status: string; message: string; enquiry: VehicleInsuranceEnquiry }> {
+        return apiRequest<{ status: string; message: string; enquiry: VehicleInsuranceEnquiry }>(`/marketplace/admin/insurance-enquiries/${id}/refer/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify({ notes: notes || "" }),
+        });
+      },
+      async updateInsuranceStatus(id: string, data: UpdateEnquiryStatusPayload): Promise<{ status: string; message: string; enquiry: VehicleInsuranceEnquiry }> {
+        return apiRequest<{ status: string; message: string; enquiry: VehicleInsuranceEnquiry }>(`/marketplace/admin/insurance-enquiries/${id}/update-status/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(data),
+        });
+      },
     },
   },
 };
@@ -7992,11 +8631,19 @@ export interface BulkUploadJob {
   duplicate_policy: "SKIP" | "FAIL_ROW";
   filename: string;
   file_size_bytes: number;
+  image_archive?: string | null;
+  image_archive_size_bytes?: number;
+  image_status?: "NONE" | "PENDING" | "PROCESSING" | "COMPLETED" | "PARTIALLY_FAILED" | "FAILED";
   total_rows: number;
   processed_rows: number;
   successful_rows: number;
   failed_rows: number;
   duplicate_rows: number;
+  total_images?: number;
+  processed_images?: number;
+  matched_images?: number;
+  unmatched_images?: number;
+  failed_images?: number;
   progress_percentage: number;
   is_finished: boolean;
   started_at?: string | null;
@@ -8017,6 +8664,17 @@ export interface BulkUploadRowError {
   created_at: string;
 }
 
+export interface BulkUploadImageError {
+  id: string;
+  job: string;
+  filename: string;
+  matched_identifier?: string;
+  error_code: string;
+  error_message: string;
+  file_size_bytes: number;
+  created_at: string;
+}
+
 export interface PaginatedBulkUploadJobs {
   count: number;
   next?: string | null;
@@ -8029,6 +8687,13 @@ export interface PaginatedBulkUploadRowErrors {
   next?: string | null;
   previous?: string | null;
   results: BulkUploadRowError[];
+}
+
+export interface PaginatedBulkUploadImageErrors {
+  count: number;
+  next?: string | null;
+  previous?: string | null;
+  results: BulkUploadImageError[];
 }
 
 export interface BulkUploadListParams {
@@ -8392,3 +9057,562 @@ export interface DealerEligibilityStatus {
   custom_discount_cap?: number | null;
 }
 
+// Phase 7: B2B Purchase Order Types
+export type PurchaseOrderStatus =
+  | "DRAFT"
+  | "SUBMITTED"
+  | "APPROVED"
+  | "REJECTED"
+  | "FULFILLED"
+  | "CANCELLED";
+
+export type PurchaseOrderItemType = "PART" | "VEHICLE";
+
+export interface ConvertPurchaseOrderPayload {
+  shipping_name?: string;
+  shipping_phone?: string;
+  shipping_address_line1?: string;
+  shipping_address_line2?: string;
+  shipping_city?: string;
+  shipping_postal_code?: string;
+  shipping_country?: string;
+  notes?: string;
+  [key: string]: unknown;
+}
+
+export interface PricingRuleSnapshot {
+  rule_id?: string;
+  name?: string;
+  rule_type?: string;
+  discount_percentage?: string | number;
+  fixed_price?: string | number;
+  min_quantity?: number;
+  tier_code?: string;
+  [key: string]: unknown;
+}
+
+export interface PurchaseOrderItem {
+  id: string;
+  item_type: PurchaseOrderItemType;
+  part_listing?: string | null;
+  part_name?: string | null;
+  vehicle_listing?: string | null;
+  vehicle_title?: string | null;
+  title: string;
+  sku_or_mpn: string;
+  quantity: number;
+  retail_unit_price: string;
+  unit_price: string;
+  discount_amount: string;
+  subtotal_amount: string;
+  tax_rate: string;
+  tax_amount: string;
+  total_amount: string;
+  pricing_tier?: string;
+  pricing_rule_snapshot?: PricingRuleSnapshot | Record<string, unknown>;
+  image_url?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PurchaseOrder {
+  id: string;
+  po_number: string;
+  organisation: string;
+  organisation_name?: string;
+  organisation_country?: string;
+  created_by?: string;
+  created_by_email?: string;
+  status: PurchaseOrderStatus;
+  currency: string;
+  subtotal_amount: string;
+  tax_amount: string;
+  total_amount: string;
+  total_discount_amount: string;
+  notes?: string;
+  submitted_at?: string | null;
+  approved_by?: string | null;
+  approved_by_email?: string | null;
+  approved_at?: string | null;
+  approval_notes?: string;
+  rejected_by?: string | null;
+  rejected_by_email?: string | null;
+  rejected_at?: string | null;
+  rejection_reason?: string;
+  cancelled_at?: string | null;
+  cancellation_reason?: string;
+  fulfilled_at?: string | null;
+  order?: string | null;
+  order_number?: string | null;
+  item_count?: number;
+  items?: PurchaseOrderItem[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PaginatedPurchaseOrders {
+  count: number;
+  next: string | null;
+  previous: string | null;
+  results: PurchaseOrder[];
+}
+
+export interface PurchaseOrderListParams {
+  organisation_id?: string;
+  status?: string;
+  search?: string;
+  page?: number;
+  page_size?: number;
+}
+
+// Phase 7: B2B Trade Credit, Invoices & Accounts Receivable Types
+export type CreditAccountStatus = "PENDING_APPROVAL" | "ACTIVE" | "SUSPENDED" | "CLOSED";
+export type PaymentTerms = "PREPAID" | "NET_15" | "NET_30" | "NET_60";
+export type CreditLedgerEntryType =
+  | "LIMIT_GRANTED"
+  | "LIMIT_ADJUSTED"
+  | "ORDER_RESERVATION"
+  | "ORDER_CONSUMPTION"
+  | "ORDER_RELEASE"
+  | "PAYMENT_RECEIVED"
+  | "REFUND_ADJUSTMENT"
+  | "LIMIT_REVOKED";
+
+export type InvoiceStatus =
+  | "DRAFT"
+  | "ISSUED"
+  | "PARTIALLY_PAID"
+  | "PAID"
+  | "OVERDUE"
+  | "CANCELLED";
+
+export interface DealerCreditAccount {
+  id: string;
+  dealer_organisation: string;
+  organisation_name: string;
+  account_number: string;
+  status: CreditAccountStatus;
+  credit_limit: string;
+  available_credit: string;
+  reserved_credit: string;
+  outstanding_balance: string;
+  currency: string;
+  payment_terms: PaymentTerms;
+  payment_terms_display?: string;
+  credit_utilization_percentage: number;
+  approved_by?: string | null;
+  approved_by_email?: string | null;
+  approved_at?: string | null;
+  approval_notes?: string;
+  rejection_reason?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreditLedgerEntry {
+  id: string;
+  credit_account: string;
+  entry_type: CreditLedgerEntryType;
+  entry_type_display?: string;
+  amount: string;
+  balance_before: string;
+  balance_after: string;
+  reference_order?: string | null;
+  reference_order_number?: string | null;
+  reference_invoice?: string | null;
+  reference_invoice_number?: string | null;
+  performed_by?: string | null;
+  performed_by_email?: string | null;
+  description: string;
+  created_at: string;
+}
+
+export interface PaginatedCreditLedgerEntries {
+  count: number;
+  next: string | null;
+  previous: string | null;
+  results: CreditLedgerEntry[];
+}
+
+export interface InvoicePayment {
+  id: string;
+  invoice: string;
+  amount: string;
+  payment_date: string;
+  payment_reference: string;
+  recorded_by?: string | null;
+  recorded_by_email?: string | null;
+  notes?: string;
+  created_at: string;
+}
+
+export interface B2BInvoiceLineItem {
+  title: string;
+  sku_or_mpn: string;
+  quantity: number;
+  unit_price: string;
+  subtotal: string;
+  tax_amount: string;
+  total: string;
+}
+
+export interface TaxBreakdownSnapshot {
+  tax_regime?: string;
+  tax_rate_percent?: string | number;
+  tax_type?: string;
+  cgst_rate?: string | number;
+  cgst_amount?: string | number;
+  sgst_rate?: string | number;
+  sgst_amount?: string | number;
+  igst_rate?: string | number;
+  igst_amount?: string | number;
+  vat_rate?: string | number;
+  vat_amount?: string | number;
+  total_tax?: string | number;
+  [key: string]: unknown;
+}
+
+export interface B2BInvoice {
+  id: string;
+  invoice_number: string;
+  dealer_organisation: string;
+  organisation_name: string;
+  order?: string | null;
+  order_number?: string | null;
+  purchase_order?: string | null;
+  purchase_order_number?: string | null;
+  credit_account?: string | null;
+  status: InvoiceStatus;
+  currency: string;
+  issue_date: string;
+  due_date: string;
+  payment_terms: PaymentTerms;
+  subtotal_amount: string;
+  tax_amount: string;
+  total_amount: string;
+  amount_paid: string;
+  outstanding_balance: string;
+  line_items_snapshot?: B2BInvoiceLineItem[];
+  tax_breakdown_snapshot?: TaxBreakdownSnapshot | Record<string, unknown>;
+  remittance_instructions?: string;
+  notes?: string;
+  payments?: InvoicePayment[];
+  is_overdue: boolean;
+  days_overdue: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PaginatedB2BInvoices {
+  count: number;
+  next: string | null;
+  previous: string | null;
+  results: B2BInvoice[];
+}
+
+export interface B2BInvoiceListParams {
+  organisation_id?: string;
+  status?: string;
+  search?: string;
+  page?: number;
+  page_size?: number;
+}
+
+export interface PaginatedFinanceCreditAccounts {
+  count: number;
+  next: string | null;
+  previous: string | null;
+  results: DealerCreditAccount[];
+}
+
+export interface CreditLimitRequestPayload {
+  requested_credit_limit: string | number;
+  payment_terms?: PaymentTerms;
+  notes?: string;
+  organisation_id?: string;
+}
+
+export interface CreditLimitApprovalPayload {
+  approved_credit_limit?: string | number;
+  payment_terms?: PaymentTerms;
+  notes?: string;
+}
+
+export interface CreditLimitRejectionPayload {
+  rejection_reason: string;
+  notes?: string;
+}
+
+export interface RecordInvoicePaymentPayload {
+  invoice_id: string;
+  amount: string | number;
+  payment_reference?: string;
+  notes?: string;
+}
+
+export interface AccountsReceivableMetrics {
+  total_receivables: string;
+  total_overdue: string;
+  total_paid_last_30_days: string;
+  active_credit_accounts: number;
+  pending_approval_accounts: number;
+  suspended_accounts: number;
+  average_credit_utilization: number;
+  aging_buckets: {
+    current: string;
+    days_1_30: string;
+    days_31_60: string;
+    days_61_90: string;
+    days_90_plus: string;
+  };
+}
+
+// ==========================================
+// Phase 7: Finance & Insurance Types
+// ==========================================
+
+export type FinanceInsurancePartnerType = "FINANCE" | "INSURANCE" | "BOTH";
+
+export type EnquiryStatus =
+  | "SUBMITTED"
+  | "UNDER_REVIEW"
+  | "ASSIGNED"
+  | "REFERRED"
+  | "PARTNER_RESPONDED"
+  | "IN_PROGRESS"
+  | "APPROVED"
+  | "REJECTED"
+  | "COMPLETED"
+  | "CANCELLED";
+
+export type EmploymentStatus =
+  | "EMPLOYED"
+  | "SELF_EMPLOYED"
+  | "BUSINESS_OWNER"
+  | "RETIRED"
+  | "OTHER";
+
+export type InsuranceType =
+  | "COMPREHENSIVE"
+  | "THIRD_PARTY_FIRE_THEFT"
+  | "THIRD_PARTY_ONLY"
+  | "GAP_INSURANCE";
+
+export type VehicleUsage =
+  | "PERSONAL"
+  | "COMMUTE"
+  | "BUSINESS"
+  | "COMMERCIAL";
+
+export interface VehicleListingCompact {
+  id: string;
+  title: string;
+  year?: number;
+  make?: { id: string; name: string } | null;
+  model?: string;
+  asking_price?: string;
+  currency?: string;
+  primary_image_url?: string;
+  vin?: string;
+  registration_number?: string;
+  status?: string;
+}
+
+export interface FinanceInsurancePartner {
+  id: string;
+  name: string;
+  partner_type: FinanceInsurancePartnerType;
+  partner_type_display?: string;
+  contact_name: string;
+  contact_email: string;
+  contact_phone?: string;
+  website?: string;
+  supported_countries?: string[];
+  supported_products?: string[];
+  is_active: boolean;
+  api_endpoint?: string;
+  notes?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EnquiryActivityMetadata {
+  rejection_reason?: string;
+  cancellation_reason?: string;
+  partner_quote?: Record<string, unknown>;
+  quote_amount?: string | number;
+  quote_reference?: string;
+  [key: string]: unknown;
+}
+
+export interface PartnerQuoteDetails {
+  quote_reference?: string;
+  quote_amount?: string | number;
+  monthly_repayment?: string | number;
+  interest_rate_apr?: string | number;
+  annual_premium?: string | number;
+  excess_amount?: string | number;
+  valid_until?: string;
+  notes?: string;
+  terms_and_conditions?: string;
+  [key: string]: unknown;
+}
+
+export interface EnquiryReferralActivity {
+  id: string;
+  actor_email?: string;
+  actor_role?: string;
+  from_status?: EnquiryStatus | null;
+  to_status: EnquiryStatus;
+  action_type: string;
+  partner_name?: string;
+  notes?: string;
+  metadata?: EnquiryActivityMetadata | Record<string, unknown>;
+  created_at: string;
+}
+
+export interface VehicleFinanceEnquiry {
+  id: string;
+  enquiry_number: string;
+  buyer_id?: string;
+  buyer_email?: string;
+  listing: VehicleListingCompact;
+  requested_loan_amount: string;
+  loan_tenure_months: number;
+  down_payment_amount: string;
+  currency: string;
+  employment_status?: EmploymentStatus;
+  annual_income_range?: string;
+  buyer_notes?: string;
+  buyer_phone?: string;
+  status: EnquiryStatus;
+  status_display?: string;
+  assigned_partner?: FinanceInsurancePartner | null;
+  assigned_partner_name?: string;
+  assigned_by_email?: string;
+  assigned_at?: string | null;
+  referred_at?: string | null;
+  partner_responded_at?: string | null;
+  partner_quote_details?: PartnerQuoteDetails | Record<string, unknown> | null;
+  buyer_visible_remarks?: string;
+  cancellation_reason?: string;
+  cancelled_at?: string | null;
+  staff_internal_notes?: string;
+  activities?: EnquiryReferralActivity[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VehicleInsuranceEnquiry {
+  id: string;
+  enquiry_number: string;
+  buyer_id?: string;
+  buyer_email?: string;
+  listing: VehicleListingCompact;
+  insurance_type: InsuranceType;
+  insurance_type_display?: string;
+  vehicle_usage: VehicleUsage;
+  vehicle_usage_display?: string;
+  estimated_annual_mileage: number;
+  coverage_start_date?: string | null;
+  driver_license_years: number;
+  no_claims_bonus_years: number;
+  currency: string;
+  buyer_notes?: string;
+  buyer_phone?: string;
+  status: EnquiryStatus;
+  status_display?: string;
+  assigned_partner?: FinanceInsurancePartner | null;
+  assigned_partner_name?: string;
+  assigned_by_email?: string;
+  assigned_at?: string | null;
+  referred_at?: string | null;
+  partner_responded_at?: string | null;
+  partner_quote_details?: PartnerQuoteDetails | Record<string, unknown> | null;
+  buyer_visible_remarks?: string;
+  cancellation_reason?: string;
+  cancelled_at?: string | null;
+  staff_internal_notes?: string;
+  activities?: EnquiryReferralActivity[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PaginatedFinanceEnquiries {
+  count: number;
+  next: string | null;
+  previous: string | null;
+  results: VehicleFinanceEnquiry[];
+}
+
+export interface PaginatedInsuranceEnquiries {
+  count: number;
+  next: string | null;
+  previous: string | null;
+  results: VehicleInsuranceEnquiry[];
+}
+
+export interface PaginatedFIPartners {
+  count: number;
+  next: string | null;
+  previous: string | null;
+  results: FinanceInsurancePartner[];
+}
+
+export interface CreateFinanceEnquiryPayload {
+  listing_id: string;
+  requested_loan_amount: string | number;
+  loan_tenure_months: number;
+  down_payment_amount: string | number;
+  employment_status?: EmploymentStatus;
+  annual_income_range?: string;
+  buyer_notes?: string;
+  buyer_phone?: string;
+}
+
+export interface CreateInsuranceEnquiryPayload {
+  listing_id: string;
+  insurance_type: InsuranceType;
+  vehicle_usage: VehicleUsage;
+  estimated_annual_mileage?: number;
+  coverage_start_date?: string;
+  driver_license_years?: number;
+  no_claims_bonus_years?: number;
+  buyer_notes?: string;
+  buyer_phone?: string;
+}
+
+export interface CreatePartnerPayload {
+  name: string;
+  partner_type: FinanceInsurancePartnerType;
+  contact_name: string;
+  contact_email: string;
+  contact_phone?: string;
+  website?: string;
+  supported_countries?: string[];
+  supported_products?: string[];
+  is_active?: boolean;
+  api_endpoint?: string;
+  notes?: string;
+}
+
+export interface AssignPartnerPayload {
+  partner_id: string;
+  notes?: string;
+}
+
+export interface UpdateEnquiryStatusPayload {
+  new_status: EnquiryStatus;
+  partner_quote_details?: PartnerQuoteDetails | Record<string, unknown>;
+  staff_internal_notes?: string;
+  buyer_visible_remarks?: string;
+}
+
+export interface FinanceInsuranceMetrics {
+  total_finance_enquiries: number;
+  total_insurance_enquiries: number;
+  active_partners_count: number;
+  finance_status_counts: Record<string, number>;
+  insurance_status_counts: Record<string, number>;
+  recent_activity_count: number;
+}

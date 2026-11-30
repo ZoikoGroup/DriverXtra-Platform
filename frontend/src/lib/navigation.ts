@@ -40,6 +40,7 @@ export const BUYER_NAV_ITEMS: NavItem[] = [
   { id: "buyer_returns_refunds", label: "My Returns & Refunds", icon: RotateCcw, badge: "Returns" },
   { id: "favourites", label: "Saved Items", icon: Heart, badge: "Saved" },
   { id: "my_enquiries", label: "My Enquiries", icon: MessageSquare, badge: "Direct" },
+  { id: "buyer_finance_insurance", label: "Finance & Insurance Enquiries", icon: Landmark, badge: "F&I" },
   { id: "garage", label: "My Garage", icon: Layers, badge: "Vehicles" },
   { id: "seller_onboarding", label: "Apply to sell / Apply as workshop", icon: FileCheck2, badge: "Apply" },
   { id: "organisations", label: "Organisations & Teams", icon: Building2 },
@@ -70,6 +71,7 @@ export const WORKSHOP_NAV_ITEMS: NavItem[] = [
 export const ADMIN_NAV_ITEMS: NavItem[] = [
   { id: "admin_overview", label: "Admin Overview", icon: LayoutDashboard, badge: "Live" },
   { id: "admin_marketplace_review", label: "Marketplace Moderation", icon: ShieldCheck, badge: "Review" },
+  { id: "admin_finance_insurance", label: "F&I Enquiries & Partners", icon: Landmark, badge: "F&I" },
   { id: "admin_advertising", label: "Advertising Oversight", icon: Megaphone, badge: "Ads" },
   { id: "admin_sellers", label: "Seller Management", icon: Store, badge: "Sellers" },
   { id: "admin_workshops", label: "Workshop Management", icon: Wrench, badge: "Workshops" },
@@ -104,6 +106,7 @@ export function getStaffNavItems(user?: PrototypeUser | null): NavItem[] {
 
   if (hasPerm("finance.payout") || staffRoleCode === "FINANCE_OFFICER") {
     staffItems.push({ id: "admin_approvals", label: "Finance & Approvals", icon: CheckCircle2, badge: "Approvals" });
+    staffItems.push({ id: "admin_finance_insurance", label: "F&I Enquiries & Partners", icon: Landmark, badge: "F&I" });
   }
 
   if (hasPerm("support.ticket.manage") || staffRoleCode === "SUPPORT_AGENT") {
@@ -168,7 +171,10 @@ export function isTabAllowedForRole(tabId: string, activeRole: string, user?: Pr
   const normRole = (activeRole || "").toUpperCase();
 
   // Common universal profile tabs
-  if (tabId === "profile" || tabId === "organisations") {
+  if (
+    tabId === "profile" ||
+    tabId === "organisations"
+  ) {
     return true;
   }
 
@@ -178,7 +184,8 @@ export function isTabAllowedForRole(tabId: string, activeRole: string, user?: Pr
       ADMIN_NAV_ITEMS.some((i) => i.id === tabId) ||
       tabId === "admin_approvals" ||
       tabId === "admin_workshop_oversight" ||
-      tabId === "seller_reviews"
+      tabId === "seller_reviews" ||
+      tabId === "admin_finance_insurance"
     );
   }
 
@@ -213,6 +220,8 @@ export const TAB_LABELS: Record<string, string> = {
   buyer_returns_refunds: "My Returns & Refunds",
   favourites: "Saved Vehicles & Spare Parts",
   my_enquiries: "Direct Dealership Enquiries",
+  buyer_finance_insurance: "Finance & Insurance Enquiries",
+  admin_finance_insurance: "Finance & Insurance Partner Directory & Enquiries",
   seller_inventory: "Seller Inventory Management",
   seller_orders: "Customer Orders & Returns",
   seller_disputes: "Customer Disputes & Mediation",

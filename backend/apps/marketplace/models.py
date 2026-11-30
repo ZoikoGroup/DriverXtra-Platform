@@ -539,6 +539,7 @@ class OrderStatusChoices(models.TextChoices):
 class PaymentMethodChoices(models.TextChoices):
     ONLINE = 'ONLINE', 'Online Payment'
     COD = 'COD', 'Cash on Delivery'
+    TRADE_CREDIT = 'TRADE_CREDIT', 'Pay by Approved Trade Credit'
 
 
 class PaymentStatusChoices(models.TextChoices):
@@ -2623,6 +2624,15 @@ class BulkUploadDuplicatePolicy(models.TextChoices):
     UPDATE = 'UPDATE', 'Update Existing (Stock/Price for Parts)'
 
 
+class BulkUploadImageStatusChoices(models.TextChoices):
+    NONE = 'NONE', 'No Archive'
+    PENDING = 'PENDING', 'Pending Extraction'
+    PROCESSING = 'PROCESSING', 'Processing Images'
+    COMPLETED = 'COMPLETED', 'Images Processed'
+    PARTIALLY_FAILED = 'PARTIALLY_FAILED', 'Completed with Errors'
+    FAILED = 'FAILED', 'Failed'
+
+
 class BulkUploadJob(BaseUUIDModel):
     """Tracks asynchronous dealer bulk inventory import operations."""
 
@@ -2673,6 +2683,16 @@ class BulkUploadJob(BaseUUIDModel):
         default=0,
         help_text="Uploaded file size in bytes.",
     )
+    image_archive = models.FileField(
+        upload_to='uploads/bulk_image_archives/%Y/%m/',
+        blank=True,
+        null=True,
+        help_text="Optional ZIP archive containing product images.",
+    )
+    image_archive_size_bytes = models.PositiveIntegerField(
+        default=0,
+        help_text="Uploaded ZIP archive file size in bytes.",
+    )
     total_rows = models.PositiveIntegerField(
         default=0,
         help_text="Total number of data rows parsed from the file.",
@@ -2692,6 +2712,33 @@ class BulkUploadJob(BaseUUIDModel):
     duplicate_rows = models.PositiveIntegerField(
         default=0,
         help_text="Number of duplicate rows skipped or updated.",
+    )
+    total_images = models.PositiveIntegerField(
+        default=0,
+        help_text="Total number of image entries detected in ZIP archive.",
+    )
+    processed_images = models.PositiveIntegerField(
+        default=0,
+        help_text="Number of archive images processed.",
+    )
+    matched_images = models.PositiveIntegerField(
+        default=0,
+        help_text="Number of images successfully matched to inventory listings.",
+    )
+    unmatched_images = models.PositiveIntegerField(
+        default=0,
+        help_text="Number of archive images with no matching inventory record.",
+    )
+    failed_images = models.PositiveIntegerField(
+        default=0,
+        help_text="Number of archive images that failed extraction, validation, or storage.",
+    )
+    image_status = models.CharField(
+        max_length=20,
+        choices=BulkUploadImageStatusChoices.choices,
+        default=BulkUploadImageStatusChoices.NONE,
+        db_index=True,
+        help_text="Processing status of the attached image archive.",
     )
     started_at = models.DateTimeField(
         null=True,
@@ -2793,6 +2840,50 @@ class BulkUploadRowError(BaseUUIDModel):
 
     def __str__(self):
         return f"RowError Job {self.job_id} Row {self.row_number}: {self.field_name or 'General'} - {self.error_code}"
+
+
+class BulkUploadImageError(BaseUUIDModel):
+    """Stores granular image-specific extraction and validation errors from ZIP archive processing."""
+
+    job = models.ForeignKey(
+        BulkUploadJob,
+        on_delete=models.CASCADE,
+        related_name='image_errors',
+        help_text="Associated bulk upload job.",
+    )
+    filename = models.CharField(
+        max_length=255,
+        help_text="Filename or path of the image entry inside the ZIP archive.",
+    )
+    matched_identifier = models.CharField(
+        max_length=100,
+        blank=True,
+        default='',
+        help_text="Detected inventory identifier (VIN, registration, MPN, SKU) if parsed.",
+    )
+    error_code = models.CharField(
+        max_length=50,
+        help_text="Machine-readable image error classification code.",
+    )
+    error_message = models.TextField(
+        help_text="Detailed description of why this image failed.",
+    )
+    file_size_bytes = models.PositiveIntegerField(
+        default=0,
+        help_text="Uncompressed size of the image entry in bytes.",
+    )
+
+    class Meta:
+        verbose_name = 'Bulk Upload Image Error'
+        verbose_name_plural = 'Bulk Upload Image Errors'
+        ordering = ['created_at']
+        indexes = [
+            models.Index(fields=['job', 'error_code']),
+            models.Index(fields=['job', 'created_at']),
+        ]
+
+    def __str__(self):
+        return f"ImageError Job {self.job_id} [{self.error_code}]: {self.filename}"
 
 
 # =============================================================================
@@ -3701,3 +3792,1065 @@ class DealerPricingRule(BaseUUIDModel):
         return True
 
 
+# =============================================================================
+# Phase 7: B2B Purchase Order (PO) Management
+# =============================================================================
+
+class PurchaseOrderStatusChoices(models.TextChoices):
+    DRAFT = 'DRAFT', 'Draft'
+    SUBMITTED = 'SUBMITTED', 'Submitted'
+    APPROVED = 'APPROVED', 'Approved'
+    REJECTED = 'REJECTED', 'Rejected'
+    FULFILLED = 'FULFILLED', 'Fulfilled'
+    CANCELLED = 'CANCELLED', 'Cancelled'
+
+
+class PurchaseOrderItemTypeChoices(models.TextChoices):
+    PART = 'PART', 'Spare Part'
+    VEHICLE = 'VEHICLE', 'Vehicle'
+
+
+class PurchaseOrder(BaseUUIDModel):
+    """
+    B2B Purchase Order created by verified dealer organisations to acquire
+    vehicles and spare parts under negotiated dealer pricing and volume discounts.
+    """
+
+    po_number = models.CharField(
+        max_length=50,
+        unique=True,
+        db_index=True,
+        help_text="Unique authoritative PO identifier (e.g. DX-PO-YYYYMMDD-XXXX).",
+    )
+    organisation = models.ForeignKey(
+        'organisations.Organisation',
+        on_delete=models.CASCADE,
+        related_name='purchase_orders',
+        db_index=True,
+        help_text="Dealer organisation on whose behalf the PO is placed.",
+    )
+    created_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        related_name='created_purchase_orders',
+        help_text="Dealer user who drafted/created the PO.",
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=PurchaseOrderStatusChoices.choices,
+        default=PurchaseOrderStatusChoices.DRAFT,
+        db_index=True,
+    )
+    currency = models.CharField(
+        max_length=10,
+        default='GBP',
+        help_text="Authoritative currency code (e.g. GBP, INR).",
+    )
+
+    # Financial breakdown
+    subtotal_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Total pre-tax taxable amount across all line items.",
+    )
+    tax_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Total applicable statutory indirect tax.",
+    )
+    total_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Final grand total payable (subtotal + tax).",
+    )
+    total_discount_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Aggregate B2B dealer and volume discount savings.",
+    )
+
+    notes = models.TextField(blank=True, default='', help_text="Dealer purchase order notes or delivery instructions.")
+
+    # Lifecycle & Approval timestamps
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    approved_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='approved_purchase_orders',
+        help_text="Authorised organisation manager or staff who approved the PO.",
+    )
+    approved_at = models.DateTimeField(null=True, blank=True)
+    approval_notes = models.TextField(blank=True, default='')
+
+    rejected_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='rejected_purchase_orders',
+    )
+    rejected_at = models.DateTimeField(null=True, blank=True)
+    rejection_reason = models.TextField(blank=True, default='', help_text="Mandatory explanation if the PO is rejected.")
+
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    cancellation_reason = models.TextField(blank=True, default='')
+
+    fulfilled_at = models.DateTimeField(null=True, blank=True)
+    order = models.OneToOneField(
+        'marketplace.Order',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='purchase_order',
+        help_text="Marketplace order generated when the PO is converted to order.",
+    )
+    approval_request = models.ForeignKey(
+        'identity.ApprovalRequest',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='purchase_orders',
+        help_text="Linked Maker-Checker approval request where dual-authorisation applies.",
+    )
+
+    class Meta:
+        verbose_name = 'B2B Purchase Order'
+        verbose_name_plural = 'B2B Purchase Orders'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['organisation', 'status']),
+            models.Index(fields=['organisation', '-created_at']),
+            models.Index(fields=['po_number']),
+            models.Index(fields=['status']),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(subtotal_amount__gte=0),
+                name='po_subtotal_non_negative',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(tax_amount__gte=0),
+                name='po_tax_non_negative',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(total_amount__gte=0),
+                name='po_total_non_negative',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.po_number} - {self.organisation.name} ({self.status}) - {self.currency} {self.total_amount}"
+
+
+class PurchaseOrderItem(BaseUUIDModel):
+    """
+    Individual vehicle or spare-part line item within a B2B Purchase Order.
+    Stores immutable pricing, discount, and tax snapshots.
+    """
+
+    purchase_order = models.ForeignKey(
+        PurchaseOrder,
+        on_delete=models.CASCADE,
+        related_name='items',
+        help_text="Parent Purchase Order.",
+    )
+    item_type = models.CharField(
+        max_length=20,
+        choices=PurchaseOrderItemTypeChoices.choices,
+        default=PurchaseOrderItemTypeChoices.PART,
+    )
+    part_listing = models.ForeignKey(
+        SparePartListing,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='po_items',
+    )
+    vehicle_listing = models.ForeignKey(
+        VehicleListing,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='po_items',
+    )
+    title = models.CharField(max_length=255)
+    sku_or_mpn = models.CharField(max_length=100, blank=True, default='')
+
+    quantity = models.PositiveIntegerField(default=1)
+
+    retail_unit_price = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Retail list unit price before dealer discount.",
+    )
+    unit_price = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Effective dealer unit price after discount.",
+    )
+    discount_amount = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Per-unit discount savings.",
+    )
+    subtotal_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Taxable amount (unit_price * quantity).",
+    )
+    tax_rate = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Applicable indirect tax rate percentage.",
+    )
+    tax_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Calculated line item tax.",
+    )
+    total_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Line item grand total (subtotal + tax).",
+    )
+
+    pricing_tier = models.CharField(max_length=50, blank=True, default='')
+    pricing_rule_snapshot = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Immutable snapshot of the applied B2B pricing rule.",
+    )
+
+    class Meta:
+        verbose_name = 'Purchase Order Item'
+        verbose_name_plural = 'Purchase Order Items'
+        ordering = ['created_at']
+        indexes = [
+            models.Index(fields=['purchase_order', 'item_type']),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(quantity__gte=1),
+                name='po_item_quantity_positive',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(unit_price__gte=0),
+                name='po_item_unit_price_non_negative',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(subtotal_amount__gte=0),
+                name='po_item_subtotal_non_negative',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(total_amount__gte=0),
+                name='po_item_total_non_negative',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.title} x {self.quantity} ({self.purchase_order.po_number})"
+
+
+class CreditAccountStatusChoices(models.TextChoices):
+    PENDING_APPROVAL = 'PENDING_APPROVAL', 'Pending Approval'
+    ACTIVE = 'ACTIVE', 'Active'
+    SUSPENDED = 'SUSPENDED', 'Suspended'
+    CLOSED = 'CLOSED', 'Closed'
+
+
+class PaymentTermsChoices(models.TextChoices):
+    PREPAID = 'PREPAID', 'Prepaid'
+    NET_15 = 'NET_15', 'Net 15 Days'
+    NET_30 = 'NET_30', 'Net 30 Days'
+    NET_60 = 'NET_60', 'Net 60 Days'
+
+
+class CreditLedgerEntryTypeChoices(models.TextChoices):
+    LIMIT_APPROVED = 'LIMIT_APPROVED', 'Credit Limit Approved'
+    LIMIT_ADJUSTED = 'LIMIT_ADJUSTED', 'Credit Limit Adjusted'
+    CREDIT_RESERVED = 'CREDIT_RESERVED', 'Credit Reserved for Order'
+    CREDIT_CONSUMED = 'CREDIT_CONSUMED', 'Credit Consumed by Order'
+    CREDIT_RELEASED = 'CREDIT_RELEASED', 'Credit Released'
+    PAYMENT_RECEIVED = 'PAYMENT_RECEIVED', 'Payment Received'
+    REFUND_ADJUSTMENT = 'REFUND_ADJUSTMENT', 'Refund or Credit Adjustment'
+
+
+class InvoiceStatusChoices(models.TextChoices):
+    DRAFT = 'DRAFT', 'Draft'
+    ISSUED = 'ISSUED', 'Issued'
+    PARTIALLY_PAID = 'PARTIALLY_PAID', 'Partially Paid'
+    PAID = 'PAID', 'Paid'
+    OVERDUE = 'OVERDUE', 'Overdue'
+    CANCELLED = 'CANCELLED', 'Cancelled'
+
+
+class DealerCreditAccount(BaseUUIDModel):
+    dealer_organisation = models.OneToOneField(
+        'DealerOrganisationProfile',
+        on_delete=models.CASCADE,
+        related_name='credit_account',
+    )
+    account_number = models.CharField(
+        max_length=64,
+        unique=True,
+        db_index=True,
+        help_text="Unique credit account number (e.g. DX-CR-YYYYMMDD-XXXX)",
+    )
+    credit_limit = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Approved maximum trade credit limit.",
+    )
+    available_credit = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Currently available trade credit.",
+    )
+    reserved_credit = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Credit reserved for pending/in-flight checkout orders.",
+    )
+    outstanding_balance = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Total outstanding unpaid invoice balance.",
+    )
+    currency = models.CharField(max_length=10, default='GBP')
+    status = models.CharField(
+        max_length=30,
+        choices=CreditAccountStatusChoices.choices,
+        default=CreditAccountStatusChoices.PENDING_APPROVAL,
+        db_index=True,
+    )
+    payment_terms = models.CharField(
+        max_length=20,
+        choices=PaymentTermsChoices.choices,
+        default=PaymentTermsChoices.PREPAID,
+    )
+
+    # Requested limit (if pending review or requested increase)
+    requested_credit_limit = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+    )
+    requested_payment_terms = models.CharField(
+        max_length=20,
+        choices=PaymentTermsChoices.choices,
+        default=PaymentTermsChoices.PREPAID,
+        blank=True,
+    )
+    request_reason = models.TextField(blank=True, default='')
+
+    # Review / Approval fields
+    approval_request = models.ForeignKey(
+        'identity.ApprovalRequest',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='credit_accounts',
+    )
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='approved_credit_accounts',
+    )
+    approved_at = models.DateTimeField(null=True, blank=True)
+    approval_notes = models.TextField(blank=True, default='')
+    rejected_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='rejected_credit_accounts',
+    )
+    rejected_at = models.DateTimeField(null=True, blank=True)
+    rejection_reason = models.TextField(blank=True, default='')
+
+    class Meta:
+        verbose_name = 'Dealer Credit Account'
+        verbose_name_plural = 'Dealer Credit Accounts'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['dealer_organisation', 'status']),
+            models.Index(fields=['account_number']),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(credit_limit__gte=0),
+                name='credit_limit_non_negative',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(available_credit__gte=0),
+                name='available_credit_non_negative',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(reserved_credit__gte=0),
+                name='reserved_credit_non_negative',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(outstanding_balance__gte=0),
+                name='outstanding_balance_non_negative',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.account_number} ({self.dealer_organisation.organisation.name}) - {self.status}"
+
+
+class CreditLedgerEntry(BaseUUIDModel):
+    credit_account = models.ForeignKey(
+        DealerCreditAccount,
+        on_delete=models.CASCADE,
+        related_name='ledger_entries',
+    )
+    entry_type = models.CharField(
+        max_length=30,
+        choices=CreditLedgerEntryTypeChoices.choices,
+        db_index=True,
+    )
+    amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        help_text="Transaction magnitude.",
+    )
+    balance_after = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        help_text="Available credit balance after this entry.",
+    )
+    outstanding_after = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Total outstanding unpaid balance after this entry.",
+    )
+    currency = models.CharField(max_length=10, default='GBP')
+    order = models.ForeignKey(
+        'Order',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='credit_ledger_entries',
+    )
+    invoice = models.ForeignKey(
+        'B2BInvoice',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='credit_ledger_entries',
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='credit_ledger_actions',
+    )
+    reference = models.CharField(max_length=100, blank=True, default='')
+    notes = models.TextField(blank=True, default='')
+
+    class Meta:
+        verbose_name = 'Credit Ledger Entry'
+        verbose_name_plural = 'Credit Ledger Entries'
+        ordering = ['created_at']
+        indexes = [
+            models.Index(fields=['credit_account', 'entry_type', 'created_at']),
+            models.Index(fields=['order']),
+            models.Index(fields=['invoice']),
+        ]
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding and self.pk:
+            from apps.marketplace.models import ImmutableRecordError
+            raise ImmutableRecordError("CreditLedgerEntry records are strictly immutable and cannot be updated.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        from apps.marketplace.models import ImmutableRecordError
+        raise ImmutableRecordError("CreditLedgerEntry records are strictly immutable and cannot be deleted.")
+
+    def __str__(self):
+        return f"{self.entry_type} {self.amount} {self.currency} ({self.credit_account.account_number})"
+
+
+class B2BInvoice(BaseUUIDModel):
+    invoice_number = models.CharField(
+        max_length=64,
+        unique=True,
+        db_index=True,
+        help_text="Unique invoice number (e.g. DX-INV-YYYYMMDD-XXXX)",
+    )
+    dealer_organisation = models.ForeignKey(
+        'DealerOrganisationProfile',
+        on_delete=models.CASCADE,
+        related_name='invoices',
+    )
+    credit_account = models.ForeignKey(
+        DealerCreditAccount,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='invoices',
+    )
+    order = models.OneToOneField(
+        'Order',
+        on_delete=models.PROTECT,
+        related_name='b2b_invoice',
+    )
+    purchase_order = models.ForeignKey(
+        'PurchaseOrder',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='invoices',
+    )
+    invoice_date = models.DateTimeField(default=timezone.now)
+    due_date = models.DateTimeField()
+    payment_terms = models.CharField(
+        max_length=20,
+        choices=PaymentTermsChoices.choices,
+        default=PaymentTermsChoices.NET_30,
+    )
+    currency = models.CharField(max_length=10, default='GBP')
+
+    # Financial breakdown
+    subtotal_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+    )
+    discount_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+    )
+    tax_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+    )
+    total_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+    )
+    amount_paid = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+    )
+    outstanding_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+    )
+
+    status = models.CharField(
+        max_length=30,
+        choices=InvoiceStatusChoices.choices,
+        default=InvoiceStatusChoices.ISSUED,
+        db_index=True,
+    )
+
+    # Billing party snapshot
+    billing_name = models.CharField(max_length=255, blank=True, default='')
+    billing_email = models.EmailField(blank=True, default='')
+    billing_phone = models.CharField(max_length=50, blank=True, default='')
+    billing_address_line1 = models.CharField(max_length=255, blank=True, default='')
+    billing_city = models.CharField(max_length=100, blank=True, default='')
+    billing_state = models.CharField(max_length=100, blank=True, default='')
+    billing_postal_code = models.CharField(max_length=30, blank=True, default='')
+    billing_country = models.CharField(max_length=100, blank=True, default='')
+    billing_tax_id = models.CharField(max_length=100, blank=True, default='')
+
+    tax_breakdown = models.JSONField(default=dict, blank=True)
+    item_snapshots = models.JSONField(default=list, blank=True)
+    notes = models.TextField(blank=True, default='')
+    paid_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = 'B2B Invoice'
+        verbose_name_plural = 'B2B Invoices'
+        ordering = ['-invoice_date']
+        indexes = [
+            models.Index(fields=['dealer_organisation', 'status']),
+            models.Index(fields=['invoice_number']),
+            models.Index(fields=['due_date']),
+            models.Index(fields=['status', 'due_date']),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(total_amount__gte=0),
+                name='invoice_total_non_negative',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(amount_paid__gte=0),
+                name='invoice_amount_paid_non_negative',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(outstanding_amount__gte=0),
+                name='invoice_outstanding_non_negative',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.invoice_number} ({self.total_amount} {self.currency}) - {self.status}"
+
+
+class InvoicePayment(BaseUUIDModel):
+    invoice = models.ForeignKey(
+        B2BInvoice,
+        on_delete=models.CASCADE,
+        related_name='payments',
+    )
+    amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+    )
+    currency = models.CharField(max_length=10, default='GBP')
+    payment_method = models.CharField(
+        max_length=50,
+        default='BANK_TRANSFER',
+        help_text="e.g. BANK_TRANSFER, STRIPE, RAZORPAY, MANUAL, CREDIT_ADJUSTMENT",
+    )
+    payment_reference = models.CharField(
+        max_length=100,
+        help_text="Bank reference, gateway payment ID, or receipt number.",
+    )
+    paid_at = models.DateTimeField(default=timezone.now)
+    recorded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='recorded_invoice_payments',
+    )
+    notes = models.TextField(blank=True, default='')
+
+    class Meta:
+        verbose_name = 'Invoice Payment'
+        verbose_name_plural = 'Invoice Payments'
+        ordering = ['-paid_at']
+        indexes = [
+            models.Index(fields=['invoice', 'paid_at']),
+            models.Index(fields=['payment_reference']),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(amount__gt=0),
+                name='invoice_payment_amount_positive',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.amount} {self.currency} for {self.invoice.invoice_number} ({self.payment_reference})"
+
+
+# =============================================================================
+# Phase 7: Finance & Insurance Partner Referral and Enquiry System
+# =============================================================================
+
+class FinanceInsurancePartnerTypeChoices(models.TextChoices):
+    FINANCE = 'FINANCE', 'Finance Provider'
+    INSURANCE = 'INSURANCE', 'Insurance Provider'
+    BOTH = 'BOTH', 'Finance & Insurance Provider'
+
+
+class EnquiryStatusChoices(models.TextChoices):
+    SUBMITTED = 'SUBMITTED', 'Submitted'
+    UNDER_REVIEW = 'UNDER_REVIEW', 'Under Review'
+    ASSIGNED = 'ASSIGNED', 'Assigned to Partner'
+    REFERRED = 'REFERRED', 'Referred to Partner'
+    PARTNER_RESPONDED = 'PARTNER_RESPONDED', 'Partner Responded'
+    IN_PROGRESS = 'IN_PROGRESS', 'In Progress'
+    APPROVED = 'APPROVED', 'Approved by Partner'
+    REJECTED = 'REJECTED', 'Rejected by Partner'
+    COMPLETED = 'COMPLETED', 'Completed'
+    CANCELLED = 'CANCELLED', 'Cancelled'
+
+
+class EmploymentStatusChoices(models.TextChoices):
+    FULL_TIME = 'FULL_TIME', 'Employed (Full-Time)'
+    PART_TIME = 'PART_TIME', 'Employed (Part-Time)'
+    SELF_EMPLOYED = 'SELF_EMPLOYED', 'Self-Employed / Business Owner'
+    RETIRED = 'RETIRED', 'Retired'
+    OTHER = 'OTHER', 'Other'
+
+
+class InsuranceTypeChoices(models.TextChoices):
+    COMPREHENSIVE = 'COMPREHENSIVE', 'Comprehensive'
+    THIRD_PARTY = 'THIRD_PARTY', 'Third Party Only'
+    THIRD_PARTY_FIRE_THEFT = 'THIRD_PARTY_FIRE_THEFT', 'Third Party, Fire & Theft'
+    GAP_INSURANCE = 'GAP_INSURANCE', 'GAP Insurance'
+
+
+class VehicleUsageChoices(models.TextChoices):
+    PERSONAL = 'PERSONAL', 'Social, Domestic & Pleasure'
+    COMMUTE = 'COMMUTE', 'Commuting to Work'
+    BUSINESS = 'BUSINESS', 'Business Use'
+    COMMERCIAL = 'COMMERCIAL', 'Commercial / Delivery'
+
+
+class FinanceInsurancePartner(BaseUUIDModel):
+    name = models.CharField(max_length=255, unique=True)
+    partner_type = models.CharField(
+        max_length=20,
+        choices=FinanceInsurancePartnerTypeChoices.choices,
+        default=FinanceInsurancePartnerTypeChoices.FINANCE,
+        db_index=True,
+    )
+    company_registration_number = models.CharField(max_length=50, blank=True, default='')
+    contact_name = models.CharField(max_length=150, blank=True, default='')
+    contact_email = models.EmailField(db_index=True)
+    contact_phone = models.CharField(max_length=30, blank=True, default='')
+    website = models.URLField(blank=True, default='')
+    supported_countries = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="Supported ISO country codes, e.g. ['GB', 'IN']. Empty means all countries.",
+    )
+    supported_products = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="List of supported financial or insurance product codes.",
+    )
+    is_active = models.BooleanField(
+        default=True,
+        db_index=True,
+        help_text="Disabled partners cannot receive new referrals.",
+    )
+    organisation = models.ForeignKey(
+        Organisation,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='fi_partner_profiles',
+        help_text="Optional linked platform organisation.",
+    )
+    notes = models.TextField(blank=True, default='')
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='created_fi_partners',
+    )
+
+    class Meta:
+        verbose_name = 'Finance & Insurance Partner'
+        verbose_name_plural = 'Finance & Insurance Partners'
+        ordering = ['name']
+        indexes = [
+            models.Index(fields=['partner_type', 'is_active']),
+        ]
+
+    def __str__(self):
+        status_str = "Active" if self.is_active else "Disabled"
+        return f"{self.name} ({self.get_partner_type_display()}) [{status_str}]"
+
+    def can_receive_referrals(self, product_code: str = '', country_code: str = '') -> bool:
+        if not self.is_active:
+            return False
+        if country_code and self.supported_countries:
+            if country_code.upper() not in [c.upper() for c in self.supported_countries]:
+                return False
+        if product_code and self.supported_products:
+            if product_code not in self.supported_products:
+                return False
+        return True
+
+
+class VehicleFinanceEnquiry(BaseUUIDModel):
+    enquiry_number = models.CharField(max_length=32, unique=True, db_index=True)
+    buyer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='finance_enquiries',
+    )
+    listing = models.ForeignKey(
+        VehicleListing,
+        on_delete=models.PROTECT,
+        related_name='finance_enquiries',
+    )
+    requested_loan_amount = models.DecimalField(max_digits=12, decimal_places=2)
+    loan_tenure_months = models.IntegerField(
+        default=36,
+        help_text="Requested loan tenure in months (e.g. 12, 24, 36, 48, 60)",
+    )
+    down_payment_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        blank=True,
+    )
+    currency = models.CharField(max_length=10, default='GBP')
+    employment_status = models.CharField(
+        max_length=30,
+        choices=EmploymentStatusChoices.choices,
+        default=EmploymentStatusChoices.FULL_TIME,
+        blank=True,
+    )
+    annual_income_range = models.CharField(max_length=50, blank=True, default='')
+    buyer_notes = models.TextField(blank=True, default='')
+    buyer_phone = models.CharField(max_length=30, blank=True, default='')
+    status = models.CharField(
+        max_length=30,
+        choices=EnquiryStatusChoices.choices,
+        default=EnquiryStatusChoices.SUBMITTED,
+        db_index=True,
+    )
+    assigned_partner = models.ForeignKey(
+        FinanceInsurancePartner,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='assigned_finance_enquiries',
+    )
+    assigned_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='assigned_finance_enquiries_staff',
+    )
+    assigned_at = models.DateTimeField(null=True, blank=True)
+    referred_at = models.DateTimeField(null=True, blank=True)
+    partner_responded_at = models.DateTimeField(null=True, blank=True)
+    partner_quote_details = models.JSONField(default=dict, blank=True)
+    staff_internal_notes = models.TextField(
+        blank=True,
+        default='',
+        help_text="Strictly staff-only internal notes. Never exposed to buyer.",
+    )
+    buyer_visible_remarks = models.TextField(
+        blank=True,
+        default='',
+        help_text="Status remarks and updates visible to the buyer.",
+    )
+    cancellation_reason = models.TextField(blank=True, default='')
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = 'Vehicle Finance Enquiry'
+        verbose_name_plural = 'Vehicle Finance Enquiries'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['buyer', '-created_at']),
+            models.Index(fields=['listing', '-created_at']),
+            models.Index(fields=['status', '-created_at']),
+            models.Index(fields=['assigned_partner', 'status']),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(requested_loan_amount__gt=0),
+                name='finance_enquiry_loan_amount_positive',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(down_payment_amount__gte=0),
+                name='finance_enquiry_down_payment_non_negative',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(loan_tenure_months__gte=6),
+                name='finance_enquiry_tenure_min_6_months',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.enquiry_number} - {self.listing.title} ({self.buyer.email})"
+
+    @classmethod
+    def generate_enquiry_number(cls) -> str:
+        date_str = timezone.now().strftime("%Y%m%d")
+        unique_suffix = uuid.uuid4().hex[:6].upper()
+        return f"DX-FIN-{date_str}-{unique_suffix}"
+
+    def can_be_cancelled(self) -> bool:
+        return self.status not in (
+            EnquiryStatusChoices.APPROVED,
+            EnquiryStatusChoices.REJECTED,
+            EnquiryStatusChoices.COMPLETED,
+            EnquiryStatusChoices.CANCELLED,
+        )
+
+
+class VehicleInsuranceEnquiry(BaseUUIDModel):
+    enquiry_number = models.CharField(max_length=32, unique=True, db_index=True)
+    buyer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='insurance_enquiries',
+    )
+    listing = models.ForeignKey(
+        VehicleListing,
+        on_delete=models.PROTECT,
+        related_name='insurance_enquiries',
+    )
+    insurance_type = models.CharField(
+        max_length=30,
+        choices=InsuranceTypeChoices.choices,
+        default=InsuranceTypeChoices.COMPREHENSIVE,
+    )
+    vehicle_usage = models.CharField(
+        max_length=30,
+        choices=VehicleUsageChoices.choices,
+        default=VehicleUsageChoices.PERSONAL,
+    )
+    estimated_annual_mileage = models.IntegerField(default=10000, blank=True)
+    coverage_start_date = models.DateField(null=True, blank=True)
+    driver_license_years = models.IntegerField(default=5, blank=True)
+    no_claims_bonus_years = models.IntegerField(default=3, blank=True)
+    buyer_notes = models.TextField(blank=True, default='')
+    buyer_phone = models.CharField(max_length=30, blank=True, default='')
+    status = models.CharField(
+        max_length=30,
+        choices=EnquiryStatusChoices.choices,
+        default=EnquiryStatusChoices.SUBMITTED,
+        db_index=True,
+    )
+    assigned_partner = models.ForeignKey(
+        FinanceInsurancePartner,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='assigned_insurance_enquiries',
+    )
+    assigned_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='assigned_insurance_enquiries_staff',
+    )
+    assigned_at = models.DateTimeField(null=True, blank=True)
+    referred_at = models.DateTimeField(null=True, blank=True)
+    partner_responded_at = models.DateTimeField(null=True, blank=True)
+    partner_quote_details = models.JSONField(default=dict, blank=True)
+    staff_internal_notes = models.TextField(
+        blank=True,
+        default='',
+        help_text="Strictly staff-only internal notes. Never exposed to buyer.",
+    )
+    buyer_visible_remarks = models.TextField(
+        blank=True,
+        default='',
+        help_text="Status remarks and updates visible to the buyer.",
+    )
+    cancellation_reason = models.TextField(blank=True, default='')
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = 'Vehicle Insurance Enquiry'
+        verbose_name_plural = 'Vehicle Insurance Enquiries'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['buyer', '-created_at']),
+            models.Index(fields=['listing', '-created_at']),
+            models.Index(fields=['status', '-created_at']),
+            models.Index(fields=['assigned_partner', 'status']),
+        ]
+
+    def __str__(self):
+        return f"{self.enquiry_number} - {self.listing.title} ({self.buyer.email})"
+
+    @classmethod
+    def generate_enquiry_number(cls) -> str:
+        date_str = timezone.now().strftime("%Y%m%d")
+        unique_suffix = uuid.uuid4().hex[:6].upper()
+        return f"DX-INS-{date_str}-{unique_suffix}"
+
+    def can_be_cancelled(self) -> bool:
+        return self.status not in (
+            EnquiryStatusChoices.APPROVED,
+            EnquiryStatusChoices.REJECTED,
+            EnquiryStatusChoices.COMPLETED,
+            EnquiryStatusChoices.CANCELLED,
+        )
+
+
+class EnquiryReferralActivity(BaseUUIDModel):
+    class ActivityTypeChoices(models.TextChoices):
+        STATUS_CHANGED = 'STATUS_CHANGED', 'Status Changed'
+        PARTNER_ASSIGNED = 'PARTNER_ASSIGNED', 'Partner Assigned'
+        PARTNER_REASSIGNED = 'PARTNER_REASSIGNED', 'Partner Reassigned'
+        REFERRED = 'REFERRED', 'Referred to Partner'
+        PARTNER_RESPONSE_RECORDED = 'PARTNER_RESPONSE_RECORDED', 'Partner Response Recorded'
+        INTERNAL_NOTE_ADDED = 'INTERNAL_NOTE_ADDED', 'Internal Note Added'
+        BUYER_REMARK_ADDED = 'BUYER_REMARK_ADDED', 'Buyer Remark Added'
+        CANCELLED = 'CANCELLED', 'Enquiry Cancelled'
+
+    finance_enquiry = models.ForeignKey(
+        VehicleFinanceEnquiry,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='activities',
+    )
+    insurance_enquiry = models.ForeignKey(
+        VehicleInsuranceEnquiry,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='activities',
+    )
+    activity_type = models.CharField(
+        max_length=50,
+        choices=ActivityTypeChoices.choices,
+        default=ActivityTypeChoices.STATUS_CHANGED,
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='enquiry_activities',
+    )
+    from_status = models.CharField(max_length=30, blank=True, default='')
+    to_status = models.CharField(max_length=30, blank=True, default='')
+    partner = models.ForeignKey(
+        FinanceInsurancePartner,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='referral_activities',
+    )
+    notes = models.TextField(blank=True, default='')
+    is_internal = models.BooleanField(
+        default=True,
+        help_text="If True, activity is internal staff only and hidden from buyer.",
+    )
+
+    class Meta:
+        verbose_name = 'Enquiry Referral Activity'
+        verbose_name_plural = 'Enquiry Referral Activities'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['finance_enquiry', '-created_at']),
+            models.Index(fields=['insurance_enquiry', '-created_at']),
+            models.Index(fields=['partner', '-created_at']),
+        ]
+
+    def __str__(self):
+        ref = self.finance_enquiry.enquiry_number if self.finance_enquiry else (self.insurance_enquiry.enquiry_number if self.insurance_enquiry else 'N/A')
+        return f"{self.activity_type} on {ref} at {self.created_at}"

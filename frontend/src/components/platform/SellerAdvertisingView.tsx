@@ -426,28 +426,33 @@ export default function SellerAdvertisingView() {
   };
 
   return (
-    <div className="space-y-6 animate-in fade-in duration-200">
-      {/* View Header */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-2xl font-black text-white">Sponsored Listings & Ads</h1>
-            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-400/10 text-amber-400 border border-amber-400/20">
-              Phase 7.2
-            </span>
+    <div className="p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6 animate-in fade-in duration-200">
+      {/* Header Banner */}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl sm:rounded-3xl p-5 sm:p-6 lg:p-8 text-white shadow-xl relative overflow-hidden">
+        <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-5 sm:gap-6">
+          <div>
+            <div className="flex items-center gap-2 mb-1.5">
+              <div className="w-8 h-8 rounded-lg bg-amber-400/10 border border-amber-400/30 flex items-center justify-center text-amber-400 shrink-0">
+                <Megaphone className="w-4 h-4" />
+              </div>
+              <h1 className="text-xl sm:text-2xl font-black text-white tracking-tight">Sponsored Listings & Ads</h1>
+              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-400/10 text-amber-400 border border-amber-400/20">
+                Phase 7.2
+              </span>
+            </div>
+            <p className="text-xs sm:text-sm text-slate-400 max-w-2xl mt-1">
+              Drive high-intent buyer traffic to your vehicle and spare-part listings with prominent sponsored placements.
+            </p>
           </div>
-          <p className="text-xs text-slate-400 mt-1">
-            Drive high-intent buyer traffic to your vehicle and spare-part listings with prominent sponsored placements.
-          </p>
-        </div>
 
-        <button
-          onClick={() => setIsCreateOpen(true)}
-          className="px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs flex items-center gap-2 transition shadow-lg shadow-amber-400/10"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Create New Campaign</span>
-        </button>
+          <button
+            onClick={() => setIsCreateOpen(true)}
+            className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs inline-flex items-center justify-center gap-2 transition shadow-lg shadow-amber-400/10 shrink-0"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Create New Campaign</span>
+          </button>
+        </div>
       </div>
 
       {/* Global Success Notification */}
@@ -467,82 +472,82 @@ export default function SellerAdvertisingView() {
       )}
 
       {/* KPI Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-        <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
+      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 sm:gap-4">
+        <div className="p-3.5 sm:p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
           <div className="flex items-center justify-between text-slate-400">
-            <span className="text-[11px] font-semibold uppercase tracking-wider">Total Ad Spend</span>
-            <Wallet className="w-4 h-4 text-amber-400" />
+            <span className="text-[11px] font-semibold uppercase tracking-wider truncate">Total Ad Spend</span>
+            <Wallet className="w-4 h-4 text-amber-400 shrink-0" />
           </div>
           <div className="mt-2">
-            <span className="text-xl font-bold text-white">
+            <span className="text-lg sm:text-xl font-bold text-white block truncate">
               £ {(totalSpendMinor / 100).toFixed(2)}
             </span>
-            <span className="text-[10px] text-slate-500 block">Across all campaigns</span>
+            <span className="text-[10px] text-slate-500 block truncate">Across all campaigns</span>
           </div>
         </div>
 
-        <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
+        <div className="p-3.5 sm:p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
           <div className="flex items-center justify-between text-slate-400">
-            <span className="text-[11px] font-semibold uppercase tracking-wider">Active Campaigns</span>
-            <Play className="w-4 h-4 text-emerald-400" />
+            <span className="text-[11px] font-semibold uppercase tracking-wider truncate">Active Campaigns</span>
+            <Play className="w-4 h-4 text-emerald-400 shrink-0" />
           </div>
           <div className="mt-2">
-            <span className="text-xl font-bold text-emerald-400">{activeCount}</span>
-            <span className="text-[10px] text-slate-500 block">Currently serving</span>
+            <span className="text-lg sm:text-xl font-bold text-emerald-400 block truncate">{activeCount}</span>
+            <span className="text-[10px] text-slate-500 block truncate">Currently serving</span>
           </div>
         </div>
 
-        <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
+        <div className="p-3.5 sm:p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
           <div className="flex items-center justify-between text-slate-400">
-            <span className="text-[11px] font-semibold uppercase tracking-wider">Impressions</span>
-            <Eye className="w-4 h-4 text-blue-400" />
+            <span className="text-[11px] font-semibold uppercase tracking-wider truncate">Impressions</span>
+            <Eye className="w-4 h-4 text-blue-400 shrink-0" />
           </div>
           <div className="mt-2">
-            <span className="text-xl font-bold text-white">{totalImpressions.toLocaleString()}</span>
-            <span className="text-[10px] text-slate-500 block">De-duplicated views</span>
+            <span className="text-lg sm:text-xl font-bold text-white block truncate">{totalImpressions.toLocaleString()}</span>
+            <span className="text-[10px] text-slate-500 block truncate">De-duplicated views</span>
           </div>
         </div>
 
-        <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
+        <div className="p-3.5 sm:p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
           <div className="flex items-center justify-between text-slate-400">
-            <span className="text-[11px] font-semibold uppercase tracking-wider">Total Clicks</span>
-            <MousePointerClick className="w-4 h-4 text-indigo-400" />
+            <span className="text-[11px] font-semibold uppercase tracking-wider truncate">Total Clicks</span>
+            <MousePointerClick className="w-4 h-4 text-indigo-400 shrink-0" />
           </div>
           <div className="mt-2">
-            <span className="text-xl font-bold text-white">{totalClicks.toLocaleString()}</span>
-            <span className="text-[10px] text-slate-500 block">Qualified interactions</span>
+            <span className="text-lg sm:text-xl font-bold text-white block truncate">{totalClicks.toLocaleString()}</span>
+            <span className="text-[10px] text-slate-500 block truncate">Qualified interactions</span>
           </div>
         </div>
 
-        <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
+        <div className="p-3.5 sm:p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
           <div className="flex items-center justify-between text-slate-400">
-            <span className="text-[11px] font-semibold uppercase tracking-wider">Average CTR</span>
-            <Percent className="w-4 h-4 text-amber-400" />
+            <span className="text-[11px] font-semibold uppercase tracking-wider truncate">Average CTR</span>
+            <Percent className="w-4 h-4 text-amber-400 shrink-0" />
           </div>
           <div className="mt-2">
-            <span className="text-xl font-bold text-amber-400">{overallCtr}%</span>
-            <span className="text-[10px] text-slate-500 block">Click-through rate</span>
+            <span className="text-lg sm:text-xl font-bold text-amber-400 block truncate">{overallCtr}%</span>
+            <span className="text-[10px] text-slate-500 block truncate">Click-through rate</span>
           </div>
         </div>
 
-        <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
+        <div className="p-3.5 sm:p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
           <div className="flex items-center justify-between text-slate-400">
-            <span className="text-[11px] font-semibold uppercase tracking-wider">Remaining Budget</span>
-            <TrendingUp className="w-4 h-4 text-emerald-400" />
+            <span className="text-[11px] font-semibold uppercase tracking-wider truncate">Remaining Budget</span>
+            <TrendingUp className="w-4 h-4 text-emerald-400 shrink-0" />
           </div>
           <div className="mt-2">
-            <span className="text-xl font-bold text-white">
+            <span className="text-lg sm:text-xl font-bold text-white block truncate">
               £ {(remainingBudgetMinor / 100).toFixed(2)}
             </span>
-            <span className="text-[10px] text-slate-500 block">Committed unspent</span>
+            <span className="text-[10px] text-slate-500 block truncate">Committed unspent</span>
           </div>
         </div>
       </div>
 
       {/* Filters Row */}
-      <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-slate-500 mr-1 font-medium">Status:</span>
+      <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1 lg:pb-0 flex-nowrap sm:flex-wrap">
+          <span className="text-slate-500 mr-1 font-medium shrink-0">Status:</span>
           {[
             { id: "ALL", label: "All" },
             { id: "ACTIVE", label: "Active" },
@@ -556,7 +561,7 @@ export default function SellerAdvertisingView() {
             <button
               key={st.id}
               onClick={() => setStatusFilter(st.id)}
-              className={`px-3 py-1.5 rounded-lg font-semibold transition ${
+              className={`px-3 py-1.5 rounded-lg font-semibold transition shrink-0 ${
                 statusFilter === st.id
                   ? "bg-amber-400 text-slate-950 shadow"
                   : "bg-slate-950 text-slate-400 hover:text-white border border-slate-800"
@@ -567,13 +572,13 @@ export default function SellerAdvertisingView() {
           ))}
         </div>
 
-        <div className="flex items-center gap-2">
-          <span className="text-slate-500 font-medium">Type:</span>
+        <div className="flex items-center gap-2 shrink-0 pt-2 lg:pt-0 border-t border-slate-800 lg:border-t-0">
+          <span className="text-slate-500 font-medium shrink-0">Type:</span>
           {["ALL", "VEHICLES", "SPARE_PARTS"].map((tp) => (
             <button
               key={tp}
               onClick={() => setTypeFilter(tp)}
-              className={`px-3 py-1.5 rounded-lg font-semibold transition ${
+              className={`px-3 py-1.5 rounded-lg font-semibold transition shrink-0 ${
                 typeFilter === tp
                   ? "bg-slate-800 text-amber-400 border border-amber-400/30"
                   : "bg-slate-950 text-slate-400 hover:text-white border border-slate-800"
@@ -611,15 +616,15 @@ export default function SellerAdvertisingView() {
       ) : (
         <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
+            <table className="w-full min-w-[780px] text-left text-xs">
               <thead className="bg-slate-950/80 text-slate-400 uppercase tracking-wider font-semibold border-b border-slate-800">
                 <tr>
-                  <th className="py-3 px-4">Campaign Title & Type</th>
-                  <th className="py-3 px-4">Schedule & Duration</th>
-                  <th className="py-3 px-4">Budget & Spend</th>
-                  <th className="py-3 px-4">Performance</th>
-                  <th className="py-3 px-4">Status</th>
-                  <th className="py-3 px-4 text-right">Actions</th>
+                  <th className="py-3 px-4 min-w-[200px]">Campaign Title & Type</th>
+                  <th className="py-3 px-4 min-w-[130px]">Schedule & Duration</th>
+                  <th className="py-3 px-4 min-w-[120px]">Budget & Spend</th>
+                  <th className="py-3 px-4 min-w-[140px]">Performance</th>
+                  <th className="py-3 px-4 min-w-[110px]">Status</th>
+                  <th className="py-3 px-4 min-w-[130px] text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">
@@ -774,8 +779,8 @@ export default function SellerAdvertisingView() {
 
       {/* ANALYTICS DRAWER / MODAL */}
       {selectedAnalytics && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-200">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-3xl overflow-hidden shadow-2xl flex flex-col max-h-[85vh]">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-200">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-3xl overflow-hidden shadow-2xl flex flex-col max-h-[90vh]">
             <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between bg-slate-950/50">
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 rounded-xl bg-amber-400/10 border border-amber-400/30 flex items-center justify-center text-amber-400">

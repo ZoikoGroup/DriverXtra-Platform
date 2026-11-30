@@ -2201,6 +2201,8 @@ class OrderCheckoutView(views.APIView):
                     country=shipping_country,
                     currency=currency,
                     amount=grand_total,
+                    user=buyer,
+                    organisation_id=b2b_org_id or (str(dealer_org.id) if dealer_org else None),
                 )
 
                 # Authoritative statutory order-level tax engine determination & immutable snapshot
@@ -2385,6 +2387,27 @@ class OrderCheckoutView(views.APIView):
                             status=status.HTTP_400_BAD_REQUEST,
                         )
 
+                # Trade Credit Eligibility & Availability Check
+                credit_account = None
+                if payment_method == PaymentMethodChoices.TRADE_CREDIT:
+                    from apps.marketplace.trade_credit_service import TradeCreditService
+                    target_org_id = b2b_org_id or (str(dealer_org.id) if dealer_org else None)
+                    is_credit_eligible, credit_reason, credit_account = TradeCreditService.check_trade_credit_eligibility(
+                        user=buyer,
+                        organisation_id=target_org_id,
+                        amount=grand_total,
+                        currency=currency,
+                    )
+                    if not is_credit_eligible:
+                        return Response(
+                            {
+                                "status": "error",
+                                "code": "INSUFFICIENT_TRADE_CREDIT",
+                                "error": f"Trade credit payment is not available: {credit_reason}",
+                            },
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+
                 # ENG-01 fail-closed guard: never create an order (or reserve stock) for an online payment
                 # that cannot be taken for this destination and currency.
                 if payment_method == PaymentMethodChoices.ONLINE:
@@ -2423,20 +2446,32 @@ class OrderCheckoutView(views.APIView):
                             status=status.HTTP_409_CONFLICT,
                         )
 
-                # 6. Order Creation with PENDING_CONFIRMATION status
+                # 6. Order Creation
                 order_number = f"DX-ORD-{timezone.now().strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
                 cod_status = (
                     CODCollectionStatusChoices.PENDING
                     if payment_method == PaymentMethodChoices.COD
                     else CODCollectionStatusChoices.NOT_APPLICABLE
                 )
+                initial_order_status = (
+                    OrderStatusChoices.CONFIRMED
+                    if payment_method == PaymentMethodChoices.TRADE_CREDIT
+                    else OrderStatusChoices.PENDING_CONFIRMATION
+                )
+                initial_payment_status = (
+                    PaymentStatusChoices.PAID
+                    if payment_method == PaymentMethodChoices.TRADE_CREDIT
+                    else PaymentStatusChoices.PENDING
+                )
                 order = Order.objects.create(
                     buyer=buyer,
                     order_number=order_number,
                     idempotency_key=idempotency_key or None,
-                    status=OrderStatusChoices.PENDING_CONFIRMATION,
+                    status=initial_order_status,
                     payment_method=payment_method,
-                    payment_status=PaymentStatusChoices.PENDING,
+                    payment_status=initial_payment_status,
+                    paid_at=timezone.now() if payment_method == PaymentMethodChoices.TRADE_CREDIT else None,
+                    payment_reference=f"TC-{order_number}" if payment_method == PaymentMethodChoices.TRADE_CREDIT else "",
                     cod_collection_status=cod_status,
                     currency=currency,
                     place_of_supply=effective_place_of_supply,
@@ -2508,6 +2543,15 @@ class OrderCheckoutView(views.APIView):
                     },
                 )
 
+                # Consume trade credit & issue B2B invoice if checked out with trade credit
+                if payment_method == PaymentMethodChoices.TRADE_CREDIT and credit_account:
+                    from apps.marketplace.trade_credit_service import TradeCreditService
+                    TradeCreditService.reserve_and_consume_credit_for_order(
+                        account=credit_account,
+                        order=order,
+                        actor=buyer,
+                    )
+
                 payment_session = None
                 try:
                     payment_session = PaymentService.create_payment_session(order)
@@ -2522,9 +2566,13 @@ class OrderCheckoutView(views.APIView):
                     {
                         "status": "success",
                         "message": (
-                            "Order created successfully. Awaiting payment/confirmation."
-                            if payment_method == PaymentMethodChoices.ONLINE
-                            else "Order created successfully with Cash on Delivery."
+                            "Order created and confirmed successfully using approved B2B Trade Credit."
+                            if payment_method == PaymentMethodChoices.TRADE_CREDIT
+                            else (
+                                "Order created successfully. Awaiting payment/confirmation."
+                                if payment_method == PaymentMethodChoices.ONLINE
+                                else "Order created successfully with Cash on Delivery."
+                            )
                         ),
                         "order": OrderSerializer(order).data,
                         "payment_session": payment_session,
@@ -2646,6 +2694,11 @@ class BuyerOrderCancelView(views.APIView):
                         actor=request.user,
                         note=f"Buyer cancellation for order {order.order_number}",
                     )
+
+            # Release trade credit if applicable
+            if order.payment_method == PaymentMethodChoices.TRADE_CREDIT:
+                from apps.marketplace.trade_credit_service import TradeCreditService
+                TradeCreditService.release_credit_for_cancelled_order(order, actor=request.user, reason="Cancelled by buyer")
 
             record_audit_entry(
                 event_type="marketplace.order.buyer_cancelled",
@@ -3194,6 +3247,8 @@ class AvailablePaymentMethodsView(views.APIView):
             country=country or None,
             currency=currency,
             amount=amount,
+            user=request.user,
+            organisation_id=request.query_params.get('organisation_id'),
         )
         return Response({
             "status": "success",
@@ -6521,14 +6576,17 @@ from django.http import HttpResponse
 from apps.marketplace.models import (
     BulkUploadJob,
     BulkUploadRowError,
+    BulkUploadImageError,
     BulkUploadTypeChoices,
     BulkUploadStatusChoices,
     BulkUploadDuplicatePolicy,
+    BulkUploadImageStatusChoices,
 )
 from apps.marketplace.serializers import (
     BulkUploadJobSerializer,
     BulkUploadSubmitSerializer,
     BulkUploadRowErrorSerializer,
+    BulkUploadImageErrorSerializer,
 )
 from apps.marketplace.tasks import (
     dispatch_bulk_upload_job,
@@ -6537,6 +6595,7 @@ from apps.marketplace.tasks import (
 from apps.marketplace.bulk_upload_service import (
     generate_csv_template,
     generate_error_csv,
+    generate_image_error_csv,
 )
 
 
@@ -6609,6 +6668,7 @@ class BulkUploadListCreateView(generics.ListCreateAPIView):
                 raise PermissionDenied("Only organisation OWNER or ADMIN may create bulk uploads for this organisation.")
 
         uploaded_file = data['file']
+        image_archive = data.get('image_archive')
         upload_type = data['upload_type']
         duplicate_policy = data.get('duplicate_policy', BulkUploadDuplicatePolicy.SKIP.value)
 
@@ -6621,6 +6681,9 @@ class BulkUploadListCreateView(generics.ListCreateAPIView):
                 file=uploaded_file,
                 filename=uploaded_file.name,
                 file_size_bytes=uploaded_file.size,
+                image_archive=image_archive,
+                image_archive_size_bytes=image_archive.size if image_archive else 0,
+                image_status=BulkUploadImageStatusChoices.PENDING if image_archive else BulkUploadImageStatusChoices.NONE,
                 status=BulkUploadStatusChoices.PENDING,
             )
 
@@ -6635,6 +6698,8 @@ class BulkUploadListCreateView(generics.ListCreateAPIView):
                     "upload_type": upload_type,
                     "filename": uploaded_file.name,
                     "file_size": uploaded_file.size,
+                    "has_image_archive": bool(image_archive),
+                    "image_archive_name": image_archive.name if image_archive else None,
                     "organisation_id": str(organisation.id) if organisation else None,
                     "duplicate_policy": duplicate_policy,
                 },
@@ -6724,6 +6789,71 @@ class BulkUploadErrorExportView(views.APIView):
         csv_content = generate_error_csv(job)
         response = HttpResponse(csv_content, content_type='text/csv; charset=utf-8')
         filename = f"bulk_upload_errors_{job.id}.csv"
+        response['Content-Disposition'] = f'attachment; filename="{filename}"'
+        return response
+
+
+class BulkUploadImageErrorPagination(PageNumberPagination):
+    """Custom pagination for bulk upload image errors."""
+    page_size = 50
+    page_size_query_param = 'page_size'
+    max_page_size = 200
+
+
+class BulkUploadImageErrorListView(generics.ListAPIView):
+    """Paginated list of image-specific errors for a bulk upload job.
+
+    GET /api/v1/marketplace/bulk-upload/<id>/image-errors/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+    serializer_class = BulkUploadImageErrorSerializer
+    pagination_class = BulkUploadImageErrorPagination
+
+    def get_queryset(self):
+        job_id = self.kwargs.get('id')
+        user = self.request.user
+
+        job_qs = BulkUploadJob.objects.filter(id=job_id)
+        if not (user.is_staff or user.has_role('ADMIN')):
+            job_qs = job_qs.filter(
+                Q(seller=user) | Q(organisation__memberships__user=user, organisation__memberships__is_active=True)
+            ).distinct()
+
+        job = job_qs.first()
+        if not job:
+            raise Http404("Bulk upload job not found.")
+
+        queryset = BulkUploadImageError.objects.filter(job=job).order_by('created_at', 'id')
+
+        error_code = self.request.query_params.get('error_code')
+        if error_code:
+            queryset = queryset.filter(error_code__iexact=error_code.strip())
+
+        return queryset
+
+
+class BulkUploadImageErrorExportView(views.APIView):
+    """Download CSV file of all image processing errors.
+
+    GET /api/v1/marketplace/bulk-upload/<id>/export-image-errors/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, id):
+        user = request.user
+        job_qs = BulkUploadJob.objects.filter(id=id)
+        if not (user.is_staff or user.has_role('ADMIN')):
+            job_qs = job_qs.filter(
+                Q(seller=user) | Q(organisation__memberships__user=user, organisation__memberships__is_active=True)
+            ).distinct()
+
+        job = job_qs.first()
+        if not job:
+            raise Http404("Bulk upload job not found.")
+
+        csv_content = generate_image_error_csv(job)
+        response = HttpResponse(csv_content, content_type='text/csv; charset=utf-8')
+        filename = f"bulk_upload_image_errors_{job.id}.csv"
         response['Content-Disposition'] = f'attachment; filename="{filename}"'
         return response
 
