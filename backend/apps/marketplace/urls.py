@@ -180,6 +180,42 @@ from apps.marketplace.finance_insurance_views import (
     StaffInsuranceEnquiryReferView,
     StaffInsuranceEnquiryStatusUpdateView,
 )
+from apps.marketplace.b2b_views import (
+    DealerTierListCreateView,
+    DealerPricingRuleListCreateView,
+    DealerPricingRuleDetailView,
+    DealerEligibilityStatusView,
+    DealerOrganisationTierAssignView,
+    B2BPriceQuoteView,
+    ListingVolumeDiscountsView,
+    DealerApplicationSubmitView,
+    DealerApplicationMeView,
+    AdminDealerApplicationListView,
+    AdminDealerApplicationDetailView,
+    AdminDealerApplicationReviewView,
+    PurchaseOrderListCreateView,
+    PurchaseOrderDetailView,
+    PurchaseOrderItemAddView,
+    PurchaseOrderItemDetailView,
+    PurchaseOrderSubmitView,
+    PurchaseOrderApproveView,
+    PurchaseOrderRejectView,
+    PurchaseOrderCancelView,
+    PurchaseOrderConvertToOrderView,
+    PurchaseOrderPDFView,
+    DealerTradeCreditAccountView,
+    DealerCreditLedgerListView,
+    DealerInvoiceListView,
+    DealerInvoiceDetailView,
+    DealerInvoicePDFView,
+    FinanceAccountsReceivableOverviewView,
+    FinanceCreditAccountListView,
+    FinanceCreditLimitApproveView,
+    FinanceCreditLimitRejectView,
+    FinanceCreditAccountSuspendView,
+    FinanceCreditAccountReactivateView,
+    FinanceInvoicePaymentRecordView,
+)
 
 urlpatterns = [
     # 0. Media / Image Uploads
@@ -429,5 +465,48 @@ urlpatterns = [
     path('admin/insurance-enquiries/<uuid:pk>/assign/', StaffInsuranceEnquiryAssignView.as_view(), name='admin-insurance-enquiry-assign'),
     path('admin/insurance-enquiries/<uuid:pk>/refer/', StaffInsuranceEnquiryReferView.as_view(), name='admin-insurance-enquiry-refer'),
     path('admin/insurance-enquiries/<uuid:pk>/update-status/', StaffInsuranceEnquiryStatusUpdateView.as_view(), name='admin-insurance-enquiry-status-update'),
+
+    # Phase 7.3: Dealer B2B Pricing and Volume Discounts
+    path('b2b/tiers/', DealerTierListCreateView.as_view(), name='marketplace-b2b-tiers'),
+    path('b2b/pricing-rules/', DealerPricingRuleListCreateView.as_view(), name='marketplace-b2b-pricing-rules'),
+    path('b2b/pricing-rules/<uuid:pk>/', DealerPricingRuleDetailView.as_view(), name='marketplace-b2b-pricing-rule-detail'),
+    path('b2b/dealer-status/', DealerEligibilityStatusView.as_view(), name='marketplace-b2b-dealer-status'),
+    path('b2b/organisations/<uuid:pk>/tier/', DealerOrganisationTierAssignView.as_view(), name='marketplace-b2b-org-tier-assign'),
+    path('b2b/quote/', B2BPriceQuoteView.as_view(), name='marketplace-b2b-price-quote'),
+    path('b2b/listings/<uuid:pk>/volume-discounts/', ListingVolumeDiscountsView.as_view(), name='marketplace-b2b-listing-volume-discounts'),
+
+    # Phase 7.1: Dealer Onboarding, Verification Applications & Admin Review
+    path('b2b/applications/', DealerApplicationSubmitView.as_view(), name='marketplace-b2b-applications'),
+    path('b2b/applications/me/', DealerApplicationMeView.as_view(), name='marketplace-b2b-applications-me'),
+    path('b2b/admin/applications/', AdminDealerApplicationListView.as_view(), name='marketplace-b2b-admin-applications'),
+    path('b2b/admin/applications/<uuid:pk>/', AdminDealerApplicationDetailView.as_view(), name='marketplace-b2b-admin-application-detail'),
+    path('b2b/admin/applications/<uuid:pk>/review/', AdminDealerApplicationReviewView.as_view(), name='marketplace-b2b-admin-application-review'),
+
+    # Phase 7: B2B Purchase Orders
+    path('b2b/purchase-orders/', PurchaseOrderListCreateView.as_view(), name='marketplace-b2b-purchase-orders-list-create'),
+    path('b2b/purchase-orders/<uuid:pk>/', PurchaseOrderDetailView.as_view(), name='marketplace-b2b-purchase-orders-detail'),
+    path('b2b/purchase-orders/<uuid:pk>/items/', PurchaseOrderItemAddView.as_view(), name='marketplace-b2b-purchase-orders-item-add'),
+    path('b2b/purchase-orders/<uuid:pk>/items/<uuid:item_pk>/', PurchaseOrderItemDetailView.as_view(), name='marketplace-b2b-purchase-orders-item-detail'),
+    path('b2b/purchase-orders/<uuid:pk>/submit/', PurchaseOrderSubmitView.as_view(), name='marketplace-b2b-purchase-orders-submit'),
+    path('b2b/purchase-orders/<uuid:pk>/approve/', PurchaseOrderApproveView.as_view(), name='marketplace-b2b-purchase-orders-approve'),
+    path('b2b/purchase-orders/<uuid:pk>/reject/', PurchaseOrderRejectView.as_view(), name='marketplace-b2b-purchase-orders-reject'),
+    path('b2b/purchase-orders/<uuid:pk>/cancel/', PurchaseOrderCancelView.as_view(), name='marketplace-b2b-purchase-orders-cancel'),
+    path('b2b/purchase-orders/<uuid:pk>/convert-to-order/', PurchaseOrderConvertToOrderView.as_view(), name='marketplace-b2b-purchase-orders-convert-to-order'),
+    path('b2b/purchase-orders/<uuid:pk>/pdf/', PurchaseOrderPDFView.as_view(), name='marketplace-b2b-purchase-orders-pdf'),
+
+    # Phase 7: B2B Trade Credit & Invoices
+    path('b2b/trade-credit/account/', DealerTradeCreditAccountView.as_view(), name='marketplace-b2b-trade-credit-account'),
+    path('b2b/trade-credit/request/', DealerTradeCreditAccountView.as_view(), name='marketplace-b2b-trade-credit-request'),
+    path('b2b/trade-credit/ledger/', DealerCreditLedgerListView.as_view(), name='marketplace-b2b-trade-credit-ledger'),
+    path('b2b/invoices/', DealerInvoiceListView.as_view(), name='marketplace-b2b-invoices-list'),
+    path('b2b/invoices/<uuid:pk>/', DealerInvoiceDetailView.as_view(), name='marketplace-b2b-invoices-detail'),
+    path('b2b/invoices/<uuid:pk>/pdf/', DealerInvoicePDFView.as_view(), name='marketplace-b2b-invoices-pdf'),
+    path('b2b/finance/receivables/', FinanceAccountsReceivableOverviewView.as_view(), name='marketplace-b2b-finance-receivables'),
+    path('b2b/finance/credit-accounts/', FinanceCreditAccountListView.as_view(), name='marketplace-b2b-finance-credit-accounts'),
+    path('b2b/finance/credit-accounts/<uuid:pk>/approve/', FinanceCreditLimitApproveView.as_view(), name='marketplace-b2b-finance-credit-account-approve'),
+    path('b2b/finance/credit-accounts/<uuid:pk>/reject/', FinanceCreditLimitRejectView.as_view(), name='marketplace-b2b-finance-credit-account-reject'),
+    path('b2b/finance/credit-accounts/<uuid:pk>/suspend/', FinanceCreditAccountSuspendView.as_view(), name='marketplace-b2b-finance-credit-account-suspend'),
+    path('b2b/finance/credit-accounts/<uuid:pk>/reactivate/', FinanceCreditAccountReactivateView.as_view(), name='marketplace-b2b-finance-credit-account-reactivate'),
+    path('b2b/finance/invoices/<uuid:pk>/record-payment/', FinanceInvoicePaymentRecordView.as_view(), name='marketplace-b2b-finance-invoice-record-payment'),
 ]
 

@@ -4068,7 +4068,7 @@ export const api = {
 
     async convertPurchaseOrderToOrder(
       id: string,
-      data?: Record<string, any>
+      data?: ConvertPurchaseOrderPayload
     ): Promise<{ purchase_order: PurchaseOrder; order_id: string; order_number: string; total_amount: string }> {
       return apiRequest<{ purchase_order: PurchaseOrder; order_id: string; order_number: string; total_amount: string }>(
         `/marketplace/b2b/purchase-orders/${id}/convert-to-order/`,
@@ -4098,12 +4098,12 @@ export const api = {
 
     async requestTradeCreditLimit(data: CreditLimitRequestPayload): Promise<{
       credit_account: DealerCreditAccount;
-      approval_request: any;
+      approval_request?: ApprovalRequestItem | Record<string, unknown> | null;
       message: string;
     }> {
       return apiRequest<{
         credit_account: DealerCreditAccount;
-        approval_request: any;
+        approval_request?: ApprovalRequestItem | Record<string, unknown> | null;
         message: string;
       }>("/marketplace/b2b/trade-credit/request-limit/", {
         method: "POST",
@@ -4330,7 +4330,7 @@ export const api = {
     cancelPurchaseOrder(id: string, data?: { reason?: string }) {
       return api.marketplace.cancelPurchaseOrder(id, data);
     },
-    convertPurchaseOrderToOrder(id: string, data?: Record<string, any>) {
+    convertPurchaseOrderToOrder(id: string, data?: ConvertPurchaseOrderPayload) {
       return api.marketplace.convertPurchaseOrderToOrder(id, data);
     },
     downloadPurchaseOrderPDF(id: string) {
@@ -9068,6 +9068,29 @@ export type PurchaseOrderStatus =
 
 export type PurchaseOrderItemType = "PART" | "VEHICLE";
 
+export interface ConvertPurchaseOrderPayload {
+  shipping_name?: string;
+  shipping_phone?: string;
+  shipping_address_line1?: string;
+  shipping_address_line2?: string;
+  shipping_city?: string;
+  shipping_postal_code?: string;
+  shipping_country?: string;
+  notes?: string;
+  [key: string]: unknown;
+}
+
+export interface PricingRuleSnapshot {
+  rule_id?: string;
+  name?: string;
+  rule_type?: string;
+  discount_percentage?: string | number;
+  fixed_price?: string | number;
+  min_quantity?: number;
+  tier_code?: string;
+  [key: string]: unknown;
+}
+
 export interface PurchaseOrderItem {
   id: string;
   item_type: PurchaseOrderItemType;
@@ -9086,7 +9109,7 @@ export interface PurchaseOrderItem {
   tax_amount: string;
   total_amount: string;
   pricing_tier?: string;
-  pricing_rule_snapshot?: Record<string, any>;
+  pricing_rule_snapshot?: PricingRuleSnapshot | Record<string, unknown>;
   image_url?: string;
   created_at: string;
   updated_at: string;
@@ -9233,6 +9256,22 @@ export interface B2BInvoiceLineItem {
   total: string;
 }
 
+export interface TaxBreakdownSnapshot {
+  tax_regime?: string;
+  tax_rate_percent?: string | number;
+  tax_type?: string;
+  cgst_rate?: string | number;
+  cgst_amount?: string | number;
+  sgst_rate?: string | number;
+  sgst_amount?: string | number;
+  igst_rate?: string | number;
+  igst_amount?: string | number;
+  vat_rate?: string | number;
+  vat_amount?: string | number;
+  total_tax?: string | number;
+  [key: string]: unknown;
+}
+
 export interface B2BInvoice {
   id: string;
   invoice_number: string;
@@ -9254,7 +9293,7 @@ export interface B2BInvoice {
   amount_paid: string;
   outstanding_balance: string;
   line_items_snapshot?: B2BInvoiceLineItem[];
-  tax_breakdown_snapshot?: Record<string, any>;
+  tax_breakdown_snapshot?: TaxBreakdownSnapshot | Record<string, unknown>;
   remittance_instructions?: string;
   notes?: string;
   payments?: InvoicePayment[];
@@ -9397,6 +9436,28 @@ export interface FinanceInsurancePartner {
   updated_at: string;
 }
 
+export interface EnquiryActivityMetadata {
+  rejection_reason?: string;
+  cancellation_reason?: string;
+  partner_quote?: Record<string, unknown>;
+  quote_amount?: string | number;
+  quote_reference?: string;
+  [key: string]: unknown;
+}
+
+export interface PartnerQuoteDetails {
+  quote_reference?: string;
+  quote_amount?: string | number;
+  monthly_repayment?: string | number;
+  interest_rate_apr?: string | number;
+  annual_premium?: string | number;
+  excess_amount?: string | number;
+  valid_until?: string;
+  notes?: string;
+  terms_and_conditions?: string;
+  [key: string]: unknown;
+}
+
 export interface EnquiryReferralActivity {
   id: string;
   actor_email?: string;
@@ -9406,7 +9467,7 @@ export interface EnquiryReferralActivity {
   action_type: string;
   partner_name?: string;
   notes?: string;
-  metadata?: Record<string, any>;
+  metadata?: EnquiryActivityMetadata | Record<string, unknown>;
   created_at: string;
 }
 
@@ -9432,7 +9493,7 @@ export interface VehicleFinanceEnquiry {
   assigned_at?: string | null;
   referred_at?: string | null;
   partner_responded_at?: string | null;
-  partner_quote_details?: Record<string, any> | null;
+  partner_quote_details?: PartnerQuoteDetails | Record<string, unknown> | null;
   buyer_visible_remarks?: string;
   cancellation_reason?: string;
   cancelled_at?: string | null;
@@ -9467,7 +9528,7 @@ export interface VehicleInsuranceEnquiry {
   assigned_at?: string | null;
   referred_at?: string | null;
   partner_responded_at?: string | null;
-  partner_quote_details?: Record<string, any> | null;
+  partner_quote_details?: PartnerQuoteDetails | Record<string, unknown> | null;
   buyer_visible_remarks?: string;
   cancellation_reason?: string;
   cancelled_at?: string | null;
@@ -9542,7 +9603,7 @@ export interface AssignPartnerPayload {
 
 export interface UpdateEnquiryStatusPayload {
   new_status: EnquiryStatus;
-  partner_quote_details?: Record<string, any>;
+  partner_quote_details?: PartnerQuoteDetails | Record<string, unknown>;
   staff_internal_notes?: string;
   buyer_visible_remarks?: string;
 }
