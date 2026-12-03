@@ -1625,10 +1625,10 @@ class WorkshopTaxAuthorizationService:
         actor: User,
         reason: str = "",
     ) -> WorkshopProfile:
-        from apps.workshops.permissions import is_platform_admin_or_staff
+        from apps.workshops.permissions import can_manage_workshop_tax
 
-        if not (actor and is_platform_admin_or_staff(actor)):
-            raise PermissionDenied("Only authorized platform administrators and staff can modify workshop tax collection permissions.")
+        if not (actor and can_manage_workshop_tax(actor)):
+            raise PermissionDenied("Only authorized platform administrators and staff with 'workshop.tax.manage' can modify workshop tax collection permissions.")
 
         if authorized and not workshop.is_tax_registered:
             raise DjangoValidationError("Cannot authorize tax collection for a workshop that is not tax registered.")
@@ -1834,7 +1834,7 @@ class WorkshopReviewService:
         """
         Allows authorized workshop staff or organisation members to post a public response.
         """
-        from apps.workshops.permissions import is_platform_admin_or_staff
+        from apps.workshops.permissions import is_effective_platform_admin
         from apps.organisations.models import OrganisationMembership
         workshop = review.workshop
         is_org_member = False
@@ -1847,7 +1847,7 @@ class WorkshopReviewService:
         if not is_org_member and workshop.organisation and workshop.organisation.created_by_id == user.id:
             is_org_member = True
 
-        if not (is_org_member or is_platform_admin_or_staff(user)):
+        if not (is_org_member or is_effective_platform_admin(user)):
             raise PermissionDenied("You do not have permission to reply on behalf of this workshop.")
 
         text = (reply_text or '').strip()

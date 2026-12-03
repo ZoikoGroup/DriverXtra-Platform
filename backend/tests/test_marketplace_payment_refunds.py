@@ -218,7 +218,8 @@ def test_stripe_provider_issue_refund():
         currency='INR',
     )
     assert success is False
-    assert "only supports GBP" in err_msg
+    assert "does not support currency 'INR'" in err_msg
+    assert "GBP" in err_msg
 
 
 # =============================================================================

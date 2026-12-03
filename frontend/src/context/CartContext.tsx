@@ -9,6 +9,7 @@ import React, {
   useMemo,
 } from "react";
 import { api, ApiError } from "@/lib/api/client";
+import { getCountryConfig } from "@/lib/currencies";
 
 const CART_STORAGE_KEY = "dx_shopping_cart_v1";
 
@@ -469,14 +470,16 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       }
 
       try {
+        const countryConf = getCountryConfig(targetCountry);
         const isUK =
+          countryConf?.code === "GB" ||
           targetCountry.toLowerCase().includes("kingdom") ||
           targetCountry.toLowerCase() === "uk" ||
           targetCountry.toLowerCase() === "gb";
         const targetCurrency =
-          options?.currency || (isUK ? "GBP" : "INR");
+          options?.currency || (countryConf ? countryConf.currency : (isUK ? "GBP" : "INR"));
         const targetSupply =
-          options?.place_of_supply || (isUK ? "London" : "MH");
+          options?.place_of_supply || (isUK ? "London" : countryConf?.code === "IN" ? "MH" : "International");
 
         // Call official backend calculation endpoint: POST /api/v1/marketplace/orders/calculate/
         const payload = {

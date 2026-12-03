@@ -29,26 +29,23 @@ logger = logging.getLogger(__name__)
 
 
 def _is_staff_or_admin(user) -> bool:
-    if not user or not user.is_authenticated:
-        return False
-    return bool(
-        user.is_superuser
-        or user.is_staff
-        or getattr(user, 'role', '') in ('STAFF', 'ADMIN')
-        or (hasattr(user, 'has_role') and (user.has_role('STAFF') or user.has_role('ADMIN')))
-    )
+    return _can_moderate_reviews(user)
 
 
 def _can_moderate_reviews(user) -> bool:
     """Review moderation requires the 'review.moderate' permission.
 
-    Platform ADMIN / superusers hold every permission. Review authors' own edit/delete
-    paths are checked separately and are not affected by this permission.
+    Platform ADMIN / superusers operating in ADMIN context hold every permission.
     """
     if not user or not user.is_authenticated:
         return False
-    if user.is_superuser or (hasattr(user, 'has_role') and user.has_role('ADMIN')):
+    if hasattr(user, 'is_effective_admin'):
+        if user.is_effective_admin:
+            return True
+    elif user.is_superuser or (hasattr(user, 'has_role') and user.has_role('ADMIN')):
         return True
+    if not getattr(user, 'is_platform_staff', False):
+        return False
     return bool(hasattr(user, 'has_permission') and user.has_permission('review.moderate'))
 
 

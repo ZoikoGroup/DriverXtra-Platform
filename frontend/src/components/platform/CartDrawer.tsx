@@ -40,8 +40,21 @@ import {
   PlatformOrder,
   PaymentMethodOption,
   PaymentSessionResponse,
+  DeliveryAddress,
+  AddressLabelType,
 } from "@/lib/api/client";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
+import {
+  SUPPORTED_COUNTRIES,
+  INDIAN_STATES,
+  UK_REGIONS,
+  getCountryConfig,
+  getCurrencyForCountry as getRegistryCurrency,
+  formatCurrencyAmount,
+  isCountryCheckoutSupported,
+  getCheckoutEligibilityMessage,
+} from "@/lib/currencies";
+import AddressBookSection from "./AddressBookSection";
 
 // ENG-01 / ENG-03: the buyer must choose a delivery country explicitly. There is no implicit default country.
 const DELIVERY_COUNTRY_REQUIRED_MESSAGE = "Please select a delivery country to continue.";
@@ -70,6 +83,13 @@ function getApiErrorBody(err: unknown): Record<string, unknown> | null {
     return err.details as Record<string, unknown>;
   }
   return null;
+}
+
+function generateNewIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && crypto.randomUUID) {
+    return crypto.randomUUID();
+  }
+  return `dx-idem-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
 }
 
 interface RazorpaySuccessResponse {
@@ -201,43 +221,6 @@ interface AuthoritativeCalculation {
   items: CalculatedItem[];
 }
 
-const INDIAN_STATES = [
-  { code: "MH", name: "Maharashtra (MH)" },
-  { code: "DL", name: "Delhi (DL)" },
-  { code: "KA", name: "Karnataka (KA)" },
-  { code: "TN", name: "Tamil Nadu (TN)" },
-  { code: "TS", name: "Telangana (TS)" },
-  { code: "GJ", name: "Gujarat (GJ)" },
-  { code: "UP", name: "Uttar Pradesh (UP)" },
-  { code: "HR", name: "Haryana (HR)" },
-  { code: "WB", name: "West Bengal (WB)" },
-  { code: "RJ", name: "Rajasthan (RJ)" },
-  { code: "KL", name: "Kerala (KL)" },
-  { code: "AP", name: "Andhra Pradesh (AP)" },
-  { code: "MP", name: "Madhya Pradesh (MP)" },
-  { code: "PB", name: "Punjab (PB)" },
-  { code: "BR", name: "Bihar (BR)" },
-  { code: "OR", name: "Odisha (OR)" },
-  { code: "AS", name: "Assam (AS)" },
-  { code: "CH", name: "Chandigarh (CH)" },
-  { code: "GA", name: "Goa (GA)" },
-  { code: "UK", name: "Uttarakhand (UK)" },
-  { code: "JH", name: "Jharkhand (JH)" },
-];
-
-const UK_REGIONS = [
-  { code: "London", name: "Greater London" },
-  { code: "South East", name: "South East England" },
-  { code: "North West", name: "North West England" },
-  { code: "West Midlands", name: "West Midlands" },
-  { code: "Yorkshire", name: "Yorkshire and the Humber" },
-  { code: "Scotland", name: "Scotland" },
-  { code: "Wales", name: "Wales" },
-  { code: "Northern Ireland", name: "Northern Ireland" },
-  { code: "East Midlands", name: "East Midlands" },
-  { code: "South West", name: "South West England" },
-];
-
 function loadRazorpayScript(): Promise<boolean> {
   return new Promise((resolve) => {
     if (typeof window === "undefined") {
@@ -261,36 +244,6 @@ function loadRazorpayScript(): Promise<boolean> {
     const script = document.createElement("script");
     script.id = "razorpay-checkout-js";
     script.src = "https://checkout.razorpay.com/v1/checkout.js";
-    script.async = true;
-    script.onload = () => resolve(true);
-    script.onerror = () => resolve(false);
-    document.body.appendChild(script);
-  });
-}
-
-function loadStripeScript(): Promise<boolean> {
-  return new Promise((resolve) => {
-    if (typeof window === "undefined") {
-      resolve(false);
-      return;
-    }
-    if (window.Stripe) {
-      resolve(true);
-      return;
-    }
-    const existing = document.getElementById("stripe-js");
-    if (existing) {
-      if (window.Stripe) {
-        resolve(true);
-      } else {
-        existing.addEventListener("load", () => resolve(true));
-        existing.addEventListener("error", () => resolve(false));
-      }
-      return;
-    }
-    const script = document.createElement("script");
-    script.id = "stripe-js";
-    script.src = "https://js.stripe.com/v3/";
     script.async = true;
     script.onload = () => resolve(true);
     script.onerror = () => resolve(false);
@@ -349,32 +302,63 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
   }));
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
+  // Saved Delivery Address State (Stage 2B)
+  const [savedAddresses, setSavedAddresses] = useState<DeliveryAddress[]>([]);
+  const [selectedAddressId, setSelectedAddressId] = useState<string | null>(null);
+  const [entryMode, setEntryMode] = useState<"saved" | "manual">("manual");
+  const [saveManualAddress, setSaveManualAddress] = useState<boolean>(false); // unchecked by default
+  const [manualAddressLabel, setManualAddressLabel] = useState<AddressLabelType>("HOME");
+  const [manualCustomLabel, setManualCustomLabel] = useState<string>("");
+  const [addressRefreshKey, setAddressRefreshKey] = useState<number>(0);
+
+  const selectedAddressIdRef = React.useRef<string | null>(null);
+  const hasAutoAppliedDefaultRef = React.useRef<boolean>(false);
+  const userExplicitEntryModeRef = React.useRef<boolean>(false);
+  const shippingCountryRef = React.useRef<string>("");
+  const validateInventoryRef = React.useRef(validateInventory);
+
+  useEffect(() => {
+    selectedAddressIdRef.current = selectedAddressId;
+  }, [selectedAddressId]);
+
+  useEffect(() => {
+    shippingCountryRef.current = shippingForm.shipping_country;
+  }, [shippingForm.shipping_country]);
+
+  useEffect(() => {
+    validateInventoryRef.current = validateInventory;
+  }, [validateInventory]);
+
   // Payment Method & Status
   const [paymentMethod, setPaymentMethod] = useState<"ONLINE" | "COD">("ONLINE");
   const [availableMethods, setAvailableMethods] = useState<PaymentMethodOption[]>([]);
   const [isVerifyingPayment, setIsVerifyingPayment] = useState(false);
   const [paymentVerifiedSuccess, setPaymentVerifiedSuccess] = useState<string | null>(null);
 
-  const getCurrencyForCountry = (country: string): "GBP" | "INR" => {
-    const norm = (country || "").trim().toLowerCase();
-    if (norm.includes("kingdom") || norm === "gb" || norm === "uk") {
-      return "GBP";
-    }
-    return "INR";
+  const getCurrencyForCountry = (country: string): string => {
+    const curr = getRegistryCurrency(country);
+    return curr || "";
   };
 
   const getValidRegionForCountry = (country: string, currentRegion?: string): string => {
-    const isUK = getCurrencyForCountry(country) === "GBP";
-    if (isUK) {
+    const conf = getCountryConfig(country);
+    const countryCode = conf ? conf.code : "";
+    if (countryCode === "GB") {
       const exists = UK_REGIONS.some((r) => r.code === currentRegion);
       return exists ? (currentRegion as string) : "London";
-    } else {
+    } else if (countryCode === "IN") {
       const exists = INDIAN_STATES.some((s) => s.code === currentRegion);
       return exists ? (currentRegion as string) : "MH";
+    } else {
+      return currentRegion || "International";
     }
   };
 
   const hasDeliveryCountry = shippingForm.shipping_country.trim() !== "";
+  const isDeliveryCountryEligible = hasDeliveryCountry
+    ? isCountryCheckoutSupported(shippingForm.shipping_country)
+    : false;
+  const selectedSavedAddress = savedAddresses.find((a) => a.id === selectedAddressId) || null;
 
   // Show the "select a delivery country" validation on the country field and in the checkout banner.
   const flagDeliveryCountryRequired = () => {
@@ -382,12 +366,33 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
     setCheckoutError(DELIVERY_COUNTRY_REQUIRED_MESSAGE);
   };
 
-  // Handles the backend's DELIVERY_COUNTRY_REQUIRED and PAYMENT_METHOD_UNAVAILABLE responses with clear
-  // messages instead of the raw response fields. Returns true when the error was one of these codes.
+  // Handles backend delivery-country, address, and payment method errors clearly.
   const handleCheckoutCodeError = (err: unknown): boolean => {
     const body = getApiErrorBody(err);
     if (body?.code === "DELIVERY_COUNTRY_REQUIRED") {
       flagDeliveryCountryRequired();
+      setStep("shipping");
+      return true;
+    }
+    if (body?.code === "UNSUPPORTED_CHECKOUT_COUNTRY") {
+      const msg =
+        (typeof body.error === "string" && body.error) ||
+        getCheckoutEligibilityMessage(shippingForm.shipping_country);
+      setCalculation(null);
+      setAvailableMethods([]);
+      setCheckoutError(msg);
+      setStep("shipping");
+      return true;
+    }
+    if (body?.code === "ADDRESS_NOT_FOUND") {
+      const msg =
+        (typeof body.error === "string" && body.error) ||
+        "The selected delivery address could not be found. Please choose another address.";
+      setSelectedAddressId(null);
+      setCalculation(null);
+      setAvailableMethods([]);
+      setAddressRefreshKey((k) => k + 1);
+      setCheckoutError(msg);
       setStep("shipping");
       return true;
     }
@@ -402,10 +407,132 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
     return false;
   };
 
+  const applySavedAddress = React.useCallback(
+    (addr: DeliveryAddress | null, options?: { skipValidate?: boolean }) => {
+      if (!addr) {
+        setSelectedAddressId(null);
+        setCalculation(null);
+        setAvailableMethods([]);
+        return;
+      }
+
+      if (!addr.is_checkout_eligible || !isCountryCheckoutSupported(addr.country)) {
+        setCheckoutError(getCheckoutEligibilityMessage(addr.country));
+        return;
+      }
+
+      setSelectedAddressId(addr.id);
+      setEntryMode("saved");
+      setShippingForm({
+        shipping_name: addr.recipient_name,
+        shipping_phone: addr.phone_number,
+        shipping_address_line1: addr.address_line1,
+        shipping_address_line2: addr.address_line2 || "",
+        shipping_city: addr.city,
+        shipping_state: addr.state,
+        shipping_postal_code: addr.postal_code,
+        shipping_country: addr.country,
+      });
+      setFieldErrors({});
+      setCalculation(null);
+      setAvailableMethods([]);
+      setCheckoutError(null);
+      setPriceChangeAlert(null);
+      setIdempotencyKey("");
+      setStep((prev) => (prev === "review" ? "shipping" : prev));
+
+      if (!options?.skipValidate) {
+        const destCurrency = getRegistryCurrency(addr.country);
+        if (destCurrency) {
+          validateInventoryRef.current({
+            country: addr.country,
+            currency: destCurrency,
+            place_of_supply: addr.state,
+          });
+        }
+      }
+    },
+    []
+  );
+
+  const handleAddressesLoaded = React.useCallback(
+    (addresses: DeliveryAddress[]) => {
+      setSavedAddresses(addresses);
+      if (addresses.length === 0) {
+        setSelectedAddressId(null);
+        setEntryMode("manual");
+        return;
+      }
+
+      const currentSelectedId = selectedAddressIdRef.current;
+      if (currentSelectedId) {
+        const stillExists = addresses.find((a) => a.id === currentSelectedId);
+        if (!stillExists || !stillExists.is_checkout_eligible || !isCountryCheckoutSupported(stillExists.country)) {
+          setSelectedAddressId(null);
+          setCalculation(null);
+          setAvailableMethods([]);
+        }
+      }
+
+      // Auto-apply eligible default saved address once on first load (never auto-select unsupported defaults)
+      if (!hasAutoAppliedDefaultRef.current && !userExplicitEntryModeRef.current) {
+        hasAutoAppliedDefaultRef.current = true;
+        setEntryMode("saved");
+        const defaultAddr = addresses.find(
+          (a) => a.is_default && a.is_checkout_eligible && isCountryCheckoutSupported(a.country)
+        );
+        if (defaultAddr && (!shippingCountryRef.current || shippingCountryRef.current === defaultAddr.country)) {
+          applySavedAddress(defaultAddr, { skipValidate: true });
+          const destCurrency = getRegistryCurrency(defaultAddr.country);
+          if (destCurrency) {
+            validateInventoryRef.current({
+              country: defaultAddr.country,
+              currency: destCurrency,
+              place_of_supply: defaultAddr.state,
+            });
+          }
+        }
+      }
+    },
+    [applySavedAddress]
+  );
+
+  // Pre-load saved addresses when drawer opens so eligible default address applies immediately
+  useEffect(() => {
+    if (!isOpen || !user) return;
+    let active = true;
+    api.users.addresses
+      .list()
+      .then((addresses) => {
+        if (!active) return;
+        handleAddressesLoaded(Array.isArray(addresses) ? addresses : []);
+      })
+      .catch(() => {
+        // Non-blocking: AddressBookSection handles explicit loading errors on Step 2
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOpen, user, handleAddressesLoaded]);
+
+  // Reset auto-apply flag when drawer closes or user signs out
+  useEffect(() => {
+    if (!isOpen) {
+      hasAutoAppliedDefaultRef.current = false;
+      userExplicitEntryModeRef.current = false;
+    }
+  }, [isOpen]);
+
   const handleCountryChange = (newCountry: string) => {
     if (!newCountry.trim()) return; // the placeholder is not a country
     const validRegion = getValidRegionForCountry(newCountry, shippingForm.shipping_state);
     const newCurrency = getCurrencyForCountry(newCountry);
+
+    // Clear selected saved address if switching to a different destination country
+    if (selectedSavedAddress && selectedSavedAddress.country !== newCountry) {
+      setSelectedAddressId(null);
+    }
+
     setShippingForm((prev) => ({
       ...prev,
       shipping_country: newCountry,
@@ -415,11 +542,18 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
     setFieldErrors({});
     setCalculation(null);
     setAvailableMethods([]);
-    setCheckoutError(null);
     setPriceChangeAlert(null);
+    setIdempotencyKey("");
     if (step === "review") {
       setStep("shipping");
     }
+
+    if (!isCountryCheckoutSupported(newCountry)) {
+      setCheckoutError(getCheckoutEligibilityMessage(newCountry));
+      return;
+    }
+
+    setCheckoutError(null);
     // Refresh authoritative prices and stock for the new destination country
     validateInventory({
       country: newCountry,
@@ -609,15 +743,35 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
       return;
     }
 
-    if (!activeSession || !activeSession.provider_order_id) {
+    const returnUrl = typeof window !== "undefined"
+      ? `${window.location.origin}/platform?tab=my_orders&stripe_checkout=true&order_id=${encodeURIComponent(order.id)}`
+      : "";
+    const cancelUrl = typeof window !== "undefined"
+      ? `${window.location.origin}/platform?tab=my_orders&stripe_checkout=cancelled&order_id=${encodeURIComponent(order.id)}`
+      : "";
+
+    if (!activeSession || (!activeSession.checkout_url && !activeSession.url)) {
       try {
-        const sessionRes = await api.marketplace.createPaymentSession(order.id);
+        const sessionRes = await api.marketplace.createPaymentSession(order.id, {
+          return_url: returnUrl,
+          cancel_url: cancelUrl,
+        });
         if (sessionRes && sessionRes.payment_session) {
           activeSession = sessionRes.payment_session;
           setPendingSession(activeSession);
         }
       } catch (err: unknown) {
-        console.warn("Could not retrieve fresh Stripe payment session:", err);
+        console.error("Could not retrieve fresh Stripe payment session:", err);
+        const errMsg =
+          err instanceof Error
+            ? err.message
+            : "Failed to initialize Stripe payment session with server.";
+        setIsVerifyingPayment(false);
+        setIsSubmitting(false);
+        setConfirmedOrder(order);
+        setStep("confirmed");
+        setCheckoutError(errMsg);
+        return;
       }
     }
 
@@ -630,94 +784,30 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
       return;
     }
 
-    // In automated testing or test mode environment: verify with server sandbox
-    if (activeSession?.is_test_mode) {
-      try {
-        const verifyRes = await api.marketplace.verifyPayment(order.id, {
-          payment_intent_id: activeSession.provider_order_id,
-          client_secret: activeSession.client_secret,
-          amount: order.total_amount,
-          currency: order.currency,
-        });
-        if (verifyRes.status === "success" && verifyRes.order) {
-          clearCart(); // Cart cleared ONLY on verified success!
-          setIdempotencyKey("");
-          setConfirmedOrder(verifyRes.order);
-          setStep("confirmed");
-          setPaymentVerifiedSuccess("Online payment verified and confirmed via Stripe Sandbox!");
-        } else {
-          setConfirmedOrder(order);
-          setStep("confirmed");
-          setCheckoutError(verifyRes.error || "Stripe payment verification failed.");
-        }
-      } catch (err: unknown) {
-        setConfirmedOrder(order);
-        setStep("confirmed");
-        setCheckoutError(err instanceof Error ? err.message : "Stripe payment verification failed.");
-      } finally {
-        setIsVerifyingPayment(false);
-        setIsSubmitting(false);
-      }
+    const rawUrl = activeSession?.checkout_url || activeSession?.url;
+    const checkoutUrl = typeof rawUrl === "string" ? rawUrl.trim() : "";
+
+    // Validate that the returned URL is a genuine Stripe hosted checkout URL
+    const isStripeHostedUrl =
+      checkoutUrl.startsWith("https://checkout.stripe.com/") ||
+      checkoutUrl.startsWith("https://billing.stripe.com/");
+
+    if (isStripeHostedUrl) {
+      setConfirmedOrder(order);
+      window.location.assign(checkoutUrl);
       return;
     }
 
-    // For live Stripe web checkout:
-    const loaded = await loadStripeScript();
-    if (!loaded || !window.Stripe) {
-      setIsVerifyingPayment(false);
-      setIsSubmitting(false);
-      setConfirmedOrder(order);
-      setStep("confirmed");
-      setCheckoutError("Stripe Checkout SDK could not be loaded directly. You can complete verification in test mode or retry.");
-      return;
-    }
-
-    try {
-      const pubKey = activeSession?.publishable_key || process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY || "pk_test_placeholder_key";
-      const stripeInit = window.Stripe;
-      const stripe = stripeInit ? stripeInit(pubKey) : null;
-      if (!stripe) {
-        throw new Error("Unable to initialize Stripe payment service.");
-      }
-
-      const verifyRes = await api.marketplace.verifyPayment(order.id, {
-        payment_intent_id: activeSession?.provider_order_id,
-        client_secret: activeSession?.client_secret,
-        amount: order.total_amount,
-        currency: order.currency,
-      });
-
-      if (verifyRes.status === "success" && verifyRes.order) {
-        clearCart();
-        setIdempotencyKey("");
-        setConfirmedOrder(verifyRes.order);
-        setStep("confirmed");
-        setPaymentVerifiedSuccess("Online payment verified and confirmed via Stripe!");
-      } else {
-        setConfirmedOrder(order);
-        setStep("confirmed");
-        setCheckoutError(verifyRes.error || "Stripe payment verification failed.");
-      }
-    } catch (e: unknown) {
-      setIsSubmitting(false);
-      setIsVerifyingPayment(false);
-      const desc = e instanceof Error ? e.message : "Payment failed or was declined.";
-      try {
-        await api.marketplace.reportPaymentFailure(order.id, {
-          reason: desc,
-          error_description: desc,
-          payment_id: activeSession?.provider_order_id || "",
-        });
-      } catch (failErr) {
-        console.warn("Could not report payment failure to server:", failErr);
-      }
-      setConfirmedOrder(order);
-      setStep("confirmed");
-      setCheckoutError(`Payment failed: ${desc}. Please retry or choose another payment method.`);
-    } finally {
-      setIsVerifyingPayment(false);
-      setIsSubmitting(false);
-    }
+    setIsVerifyingPayment(false);
+    setIsSubmitting(false);
+    setConfirmedOrder(order);
+    setStep("confirmed");
+    const errorMsg =
+      activeSession?.error ||
+      (checkoutUrl && (checkoutUrl.includes("tab=my_orders") || checkoutUrl.includes("localhost"))
+        ? "Payment gateway returned an invalid loopback URL instead of hosted Stripe Checkout. Please verify Stripe configuration."
+        : "Unable to launch Stripe Checkout: The payment gateway did not return a valid hosted checkout URL. Please try again or contact support.");
+    setCheckoutError(errorMsg);
   };
 
   const handleCancelUnpaidOrder = async () => {
@@ -774,11 +864,14 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
     onClose();
   }, [step, onClose]);
 
-  // Close on Escape key
+  // Close on Escape key (ignore when a modal <dialog> like AddressFormModal is open)
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (e.defaultPrevented || document.querySelector("dialog[open]")) {
+          return;
+        }
         handleClose();
       }
     };
@@ -803,13 +896,6 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
   // Helpers
   const partItems = items.filter((i) => i.listing_type !== "vehicle");
   const hasVehicles = items.some((i) => i.listing_type === "vehicle");
-
-  const generateNewIdempotencyKey = () => {
-    if (typeof crypto !== "undefined" && crypto.randomUUID) {
-      return crypto.randomUUID();
-    }
-    return `dx-idem-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
-  };
 
   const handleBrowseParts = () => {
     onClose();
@@ -843,9 +929,21 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
       return;
     }
 
+    // If the buyer has saved addresses and hasn't picked a country yet on Step 1,
+    // advance straight to Step 2 so they can choose an eligible saved address or enter one.
+    if (!hasDeliveryCountry && savedAddresses.length > 0) {
+      setStep("shipping");
+      return;
+    }
+
     // ENG-01/ENG-03: prices, taxes and payment options depend on the destination; never assume one.
     if (!hasDeliveryCountry) {
       flagDeliveryCountryRequired();
+      return;
+    }
+
+    if (!isCountryCheckoutSupported(shippingForm.shipping_country)) {
+      setCheckoutError(getCheckoutEligibilityMessage(shippingForm.shipping_country));
       return;
     }
 
@@ -863,68 +961,100 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
     setStep("shipping");
   };
 
-  // Step 2 -> Step 3: Validate Shipping Form & Calculate Authoritative Tax
+  // Step 2 -> Step 3: Validate Shipping Form (or Selected Saved Address) & Calculate Authoritative Tax
   const handleProceedToReview = async () => {
     setCheckoutError(null);
     setPriceChangeAlert(null);
 
-    // Validate fields
-    const errors: Record<string, string> = {};
-    if (!shippingForm.shipping_name.trim()) {
-      errors.shipping_name = "Full name is required for delivery.";
-    }
-    const cleanPhone = shippingForm.shipping_phone.replace(/[^0-9+]/g, "");
-    if (!shippingForm.shipping_phone.trim()) {
-      errors.shipping_phone = "Contact phone number is required.";
-    } else if (cleanPhone.length < 7) {
-      errors.shipping_phone = "A valid phone number (at least 7 digits) is required.";
-    }
-    if (!shippingForm.shipping_address_line1.trim()) {
-      errors.shipping_address_line1 = "Delivery street address is required.";
-    }
-    if (!shippingForm.shipping_city.trim()) {
-      errors.shipping_city = "City is required.";
-    }
-    if (!shippingForm.shipping_state.trim()) {
-      errors.shipping_state = "State / Place of supply is required.";
-    }
-    if (!shippingForm.shipping_postal_code.trim()) {
-      errors.shipping_postal_code = "Postal / PIN code is required.";
-    }
-    if (!hasDeliveryCountry) {
-      errors.shipping_country = DELIVERY_COUNTRY_REQUIRED_MESSAGE;
+    const usingSavedAddress = entryMode === "saved" && savedAddresses.length > 0;
+
+    if (usingSavedAddress) {
+      if (!selectedSavedAddress) {
+        setCheckoutError("Please select a saved delivery address or switch to one-time address entry.");
+        return;
+      }
+      if (!selectedSavedAddress.is_checkout_eligible || !isCountryCheckoutSupported(selectedSavedAddress.country)) {
+        setCheckoutError(getCheckoutEligibilityMessage(selectedSavedAddress.country));
+        return;
+      }
+    } else {
+      // Validate manual fields
+      const errors: Record<string, string> = {};
+      if (!shippingForm.shipping_name.trim()) {
+        errors.shipping_name = "Full name is required for delivery.";
+      }
+      const cleanPhone = shippingForm.shipping_phone.replace(/[^0-9+]/g, "");
+      if (!shippingForm.shipping_phone.trim()) {
+        errors.shipping_phone = "Contact phone number is required.";
+      } else if (cleanPhone.length < 7) {
+        errors.shipping_phone = "A valid phone number (at least 7 digits) is required.";
+      }
+      if (!shippingForm.shipping_address_line1.trim()) {
+        errors.shipping_address_line1 = "Delivery street address is required.";
+      }
+      if (!shippingForm.shipping_city.trim()) {
+        errors.shipping_city = "City is required.";
+      }
+      if (!shippingForm.shipping_state.trim()) {
+        errors.shipping_state = "State / Place of supply is required.";
+      }
+      if (!shippingForm.shipping_postal_code.trim()) {
+        errors.shipping_postal_code = "Postal / PIN code is required.";
+      }
+      if (!hasDeliveryCountry) {
+        errors.shipping_country = DELIVERY_COUNTRY_REQUIRED_MESSAGE;
+      } else if (!isCountryCheckoutSupported(shippingForm.shipping_country)) {
+        errors.shipping_country =
+          getCheckoutEligibilityMessage(shippingForm.shipping_country) ||
+          "Checkout is not currently enabled for this destination country.";
+      }
+      if (saveManualAddress && manualAddressLabel === "OTHER" && !manualCustomLabel.trim()) {
+        errors.custom_address_label = "Please provide a custom label (e.g. Garage, Warehouse).";
+      }
+
+      setFieldErrors(errors);
+      if (Object.keys(errors).length > 0) {
+        setCheckoutError(
+          errors.shipping_country && Object.keys(errors).length === 1
+            ? errors.shipping_country
+            : "Please fill in all required shipping and contact details."
+        );
+        return;
+      }
     }
 
-    setFieldErrors(errors);
-    if (Object.keys(errors).length > 0) {
-      setCheckoutError(
-        errors.shipping_country && Object.keys(errors).length === 1
-          ? DELIVERY_COUNTRY_REQUIRED_MESSAGE
-          : "Please fill in all required shipping and contact details."
-      );
-      return;
-    }
-
-    const destCurrency = getCurrencyForCountry(shippingForm.shipping_country);
+    const activeCountry = usingSavedAddress ? selectedSavedAddress!.country : shippingForm.shipping_country.trim();
+    const activeState = usingSavedAddress ? selectedSavedAddress!.state : shippingForm.shipping_state.trim();
+    const destCurrency = getCurrencyForCountry(activeCountry);
 
     setIsCalculating(true);
     try {
-      const payload = {
-        items: partItems.map((i) => ({
-          listing_id: i.listing_id,
-          quantity: i.quantity,
-        })),
-        place_of_supply: shippingForm.shipping_state,
-        shipping_name: shippingForm.shipping_name.trim(),
-        shipping_phone: shippingForm.shipping_phone.trim(),
-        shipping_address_line1: shippingForm.shipping_address_line1.trim(),
-        shipping_address_line2: shippingForm.shipping_address_line2.trim(),
-        shipping_city: shippingForm.shipping_city.trim(),
-        shipping_state: shippingForm.shipping_state.trim(),
-        shipping_postal_code: shippingForm.shipping_postal_code.trim(),
-        shipping_country: shippingForm.shipping_country.trim(), // validated above; no fallback country
-        currency: destCurrency,
-      };
+      const payload = usingSavedAddress
+        ? {
+          items: partItems.map((i) => ({
+            listing_id: i.listing_id,
+            quantity: i.quantity,
+          })),
+          shipping_address_id: selectedSavedAddress!.id,
+          place_of_supply: activeState,
+          currency: destCurrency,
+        }
+        : {
+          items: partItems.map((i) => ({
+            listing_id: i.listing_id,
+            quantity: i.quantity,
+          })),
+          place_of_supply: activeState,
+          shipping_name: shippingForm.shipping_name.trim(),
+          shipping_phone: shippingForm.shipping_phone.trim(),
+          shipping_address_line1: shippingForm.shipping_address_line1.trim(),
+          shipping_address_line2: shippingForm.shipping_address_line2.trim(),
+          shipping_city: shippingForm.shipping_city.trim(),
+          shipping_state: activeState,
+          shipping_postal_code: shippingForm.shipping_postal_code.trim(),
+          shipping_country: activeCountry,
+          currency: destCurrency,
+        };
 
       const res = await api.marketplace.calculateCheckout(payload);
 
@@ -940,7 +1070,7 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
         total_tax_amount: String(res.total_tax_amount || "0.00"),
         total_amount: String(res.total_amount || "0.00"),
         currency: String(res.currency || destCurrency),
-        place_of_supply: String(res.place_of_supply || shippingForm.shipping_state),
+        place_of_supply: String(res.place_of_supply || activeState),
         seller_state: String(res.seller_state || ""),
         total_discount_amount: res.total_discount_amount ? String(res.total_discount_amount) : undefined,
         is_dealer_order: Boolean(res.is_dealer_order),
@@ -985,13 +1115,30 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
   // Step 3 -> Step 4: Final Submit Order
   const handleSubmitOrder = async () => {
     if (!calculation || isSubmitting) return;
-    if (!hasDeliveryCountry) {
+    const usingSavedAddress = entryMode === "saved" && savedAddresses.length > 0 && Boolean(selectedSavedAddress);
+
+    if (entryMode === "saved" && !selectedSavedAddress) {
+      setCheckoutError("Please select a delivery address before submitting your order.");
+      setStep("shipping");
+      return;
+    }
+
+    const activeCountry = usingSavedAddress ? selectedSavedAddress!.country : shippingForm.shipping_country.trim();
+    const activeState = usingSavedAddress ? selectedSavedAddress!.state : shippingForm.shipping_state.trim();
+
+    if (!activeCountry) {
       flagDeliveryCountryRequired();
       setStep("shipping");
       return;
     }
 
-    const destCurrency = getCurrencyForCountry(shippingForm.shipping_country);
+    if (!isCountryCheckoutSupported(activeCountry)) {
+      setCheckoutError(getCheckoutEligibilityMessage(activeCountry));
+      setStep("shipping");
+      return;
+    }
+
+    const destCurrency = getCurrencyForCountry(activeCountry);
     if (calculation.currency !== destCurrency) {
       setCheckoutError(
         `Calculation currency (${calculation.currency}) does not match destination country currency (${destCurrency}). Please review taxes again.`
@@ -1008,29 +1155,52 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
     }
 
     try {
-      const payload = {
+      const basePayload = {
         items: partItems.map((i) => ({
           listing_id: i.listing_id,
           quantity: i.quantity,
         })),
-        place_of_supply: shippingForm.shipping_state,
-        shipping_name: shippingForm.shipping_name.trim(),
-        shipping_phone: shippingForm.shipping_phone.trim(),
-        shipping_address_line1: shippingForm.shipping_address_line1.trim(),
-        shipping_address_line2: shippingForm.shipping_address_line2.trim(),
-        shipping_city: shippingForm.shipping_city.trim(),
-        shipping_state: shippingForm.shipping_state.trim(),
-        shipping_postal_code: shippingForm.shipping_postal_code.trim(),
-        shipping_country: shippingForm.shipping_country.trim(), // guarded above; no fallback country
+        place_of_supply: activeState,
         currency: destCurrency,
         payment_method: paymentMethod,
         expected_total_amount: calculation.total_amount,
         idempotency_key: activeIdempotencyKey,
+        return_url: typeof window !== "undefined" ? `${window.location.origin}/platform?tab=my_orders&stripe_checkout=true` : undefined,
+        cancel_url: typeof window !== "undefined" ? `${window.location.origin}/platform?tab=my_orders&stripe_checkout=cancelled` : undefined,
       };
+
+      const payload = usingSavedAddress
+        ? {
+          ...basePayload,
+          shipping_address_id: selectedSavedAddress!.id,
+        }
+        : {
+          ...basePayload,
+          shipping_name: shippingForm.shipping_name.trim(),
+          shipping_phone: shippingForm.shipping_phone.trim(),
+          shipping_address_line1: shippingForm.shipping_address_line1.trim(),
+          shipping_address_line2: shippingForm.shipping_address_line2.trim(),
+          shipping_city: shippingForm.shipping_city.trim(),
+          shipping_state: activeState,
+          shipping_postal_code: shippingForm.shipping_postal_code.trim(),
+          shipping_country: activeCountry,
+          save_address: saveManualAddress,
+          ...(saveManualAddress
+            ? {
+              address_label: manualAddressLabel,
+              custom_address_label: manualAddressLabel === "OTHER" ? manualCustomLabel.trim() : "",
+            }
+            : {}),
+        };
 
       const res = await api.marketplace.checkout(payload);
 
       if (res.status === "success" && res.order) {
+        if (res.saved_address_id) {
+          setAddressRefreshKey((k) => k + 1);
+          setSaveManualAddress(false);
+          setManualCustomLabel("");
+        }
         setPendingSession(res.payment_session ?? null);
         if (paymentMethod === "COD") {
           // COD order is immediately confirmed without online payment
@@ -1040,7 +1210,7 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
         } else {
           // ONLINE payment: keep cart until verified! Launch provider checkout
           setConfirmedOrder(res.order);
-          const isStripe = res.payment_session?.provider === "STRIPE" || destCurrency === "GBP" || res.order.currency === "GBP";
+          const isStripe = res.payment_session?.provider === "STRIPE" || (res.order.currency && res.order.currency !== "INR") || (destCurrency && destCurrency !== "INR");
           if (isStripe) {
             await openStripeCheckout(res.order, res.payment_session ?? null);
           } else {
@@ -1066,11 +1236,11 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
           setCalculation((prev) =>
             prev
               ? {
-                  ...prev,
-                  total_amount: updatedTotal,
-                  subtotal_taxable_amount: String(details?.subtotal_taxable_amount || prev.subtotal_taxable_amount),
-                  total_tax_amount: String(details?.total_tax_amount || prev.total_tax_amount),
-                }
+                ...prev,
+                total_amount: updatedTotal,
+                subtotal_taxable_amount: String(details?.subtotal_taxable_amount || prev.subtotal_taxable_amount),
+                total_tax_amount: String(details?.total_tax_amount || prev.total_tax_amount),
+              }
               : null
           );
         } else {
@@ -1313,47 +1483,70 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
 
         {/* Destination Country Quick-Switch Banner */}
         {step !== "confirmed" && (
-          <div className="bg-slate-100/90 border-b border-slate-200 px-4 py-2.5 flex items-center justify-between gap-3 text-xs">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <MapPin className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-              <span className="text-slate-600 font-medium">Deliver to:</span>
-              <span
-                id="cart-delivery-country-label"
-                className={`font-black truncate ${hasDeliveryCountry ? "text-slate-900" : "text-rose-600"}`}
-              >
-                {!hasDeliveryCountry
-                  ? "Select a country"
-                  : shippingForm.shipping_country === "United Kingdom"
-                  ? "United Kingdom (GBP £)"
-                  : "India (INR ₹)"}
-              </span>
-            </div>
-            <div className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                id="cart-country-india-btn"
-                onClick={() => handleCountryChange("India")}
-                className={`px-2 py-1 text-[11px] font-bold rounded-lg border transition-all ${
-                  shippingForm.shipping_country === "India"
+          <div className="bg-slate-100/90 border-b border-slate-200 px-4 py-2.5 space-y-1.5 text-xs">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <MapPin className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <span className="text-slate-600 font-medium">Deliver to:</span>
+                <span
+                  id="cart-delivery-country-label"
+                  className={`font-black truncate ${!hasDeliveryCountry
+                    ? "text-rose-600"
+                    : !isDeliveryCountryEligible
+                      ? "text-amber-700"
+                      : "text-slate-900"
+                    }`}
+                >
+                  {!hasDeliveryCountry
+                    ? "Select a country"
+                    : (() => {
+                      const cfg = getCountryConfig(shippingForm.shipping_country);
+                      return cfg ? `${cfg.name} (${cfg.currency} ${cfg.symbol})` : shippingForm.shipping_country;
+                    })()}
+                </span>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  id="cart-country-india-btn"
+                  onClick={() => handleCountryChange("India")}
+                  className={`px-2 py-1 text-[11px] font-bold rounded-lg border transition-all ${shippingForm.shipping_country === "India"
                     ? "bg-amber-500 text-slate-950 border-amber-600 shadow-xs"
                     : "bg-white text-slate-700 border-slate-300 hover:bg-slate-50"
-                }`}
-              >
-                🇮🇳 India
-              </button>
-              <button
-                type="button"
-                id="cart-country-uk-btn"
-                onClick={() => handleCountryChange("United Kingdom")}
-                className={`px-2 py-1 text-[11px] font-bold rounded-lg border transition-all ${
-                  shippingForm.shipping_country === "United Kingdom"
+                    }`}
+                >
+                  🇮🇳 India
+                </button>
+                <button
+                  type="button"
+                  id="cart-country-uk-btn"
+                  onClick={() => handleCountryChange("United Kingdom")}
+                  className={`px-2 py-1 text-[11px] font-bold rounded-lg border transition-all ${shippingForm.shipping_country === "United Kingdom"
                     ? "bg-amber-500 text-slate-950 border-amber-600 shadow-xs"
                     : "bg-white text-slate-700 border-slate-300 hover:bg-slate-50"
-                }`}
-              >
-                🇬🇧 UK
-              </button>
+                    }`}
+                >
+                  🇬🇧 UK
+                </button>
+                <button
+                  type="button"
+                  id="cart-country-us-btn"
+                  onClick={() => handleCountryChange("United States")}
+                  className={`px-2 py-1 text-[11px] font-bold rounded-lg border transition-all ${shippingForm.shipping_country === "United States"
+                    ? "bg-amber-500 text-slate-950 border-amber-600 shadow-xs"
+                    : "bg-white text-slate-700 border-slate-300 hover:bg-slate-50"
+                    }`}
+                >
+                  🇺🇸 US
+                </button>
+              </div>
             </div>
+
+            {hasDeliveryCountry && !isDeliveryCountryEligible && (
+              <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 font-medium">
+                {getCheckoutEligibilityMessage(shippingForm.shipping_country)}
+              </p>
+            )}
           </div>
         )}
 
@@ -1450,242 +1643,431 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
             </>
           )}
 
-          {/* STEP 2: SHIPPING FORM */}
+          {/* STEP 2: DELIVERY ADDRESS SELECTION OR ONE-TIME MANUAL ENTRY */}
           {step === "shipping" && (
-            <div className="space-y-5">
-              <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-xs space-y-4">
-                <div className="flex items-center gap-2 pb-2 border-b border-slate-100">
-                  <div className="w-7 h-7 rounded-lg bg-amber-100 text-amber-800 flex items-center justify-center font-bold">
-                    <Truck className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <h4 className="text-xs font-black text-slate-900 uppercase tracking-wide">
-                      Buyer & Delivery Details
-                    </h4>
-                    <p className="text-[10px] text-slate-500">
-                      Statutory GST and shipping dispatch depend on your destination state
-                    </p>
-                  </div>
+            <div className="space-y-4">
+              {/* Saved Address Selector Mode */}
+              {entryMode === "saved" ? (
+                <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-xs">
+                  <AddressBookSection
+                    mode="select"
+                    selectedAddressId={selectedAddressId}
+                    onSelectAddress={(addr) => {
+                      userExplicitEntryModeRef.current = true;
+                      applySavedAddress(addr);
+                    }}
+                    onAddressesLoaded={handleAddressesLoaded}
+                    onAddressSaved={(saved) => {
+                      setAddressRefreshKey((k) => k + 1);
+                      if (saved.is_checkout_eligible && isCountryCheckoutSupported(saved.country)) {
+                        userExplicitEntryModeRef.current = true;
+                        applySavedAddress(saved);
+                      } else if (selectedAddressId === saved.id) {
+                        setSelectedAddressId(null);
+                        setCalculation(null);
+                        setAvailableMethods([]);
+                        setCheckoutError(getCheckoutEligibilityMessage(saved.country));
+                      }
+                    }}
+                    onAddressDeleted={(deletedId, remaining) => {
+                      setSavedAddresses(remaining);
+                      if (selectedAddressId === deletedId) {
+                        setSelectedAddressId(null);
+                        setCalculation(null);
+                        setAvailableMethods([]);
+                        setPriceChangeAlert(null);
+                        setIdempotencyKey("");
+                      }
+                      if (remaining.length === 0) {
+                        setEntryMode("manual");
+                      }
+                    }}
+                    onUseOneTimeAddress={() => {
+                      userExplicitEntryModeRef.current = true;
+                      setEntryMode("manual");
+                      setSelectedAddressId(null);
+                      setCalculation(null);
+                      setAvailableMethods([]);
+                      setPriceChangeAlert(null);
+                      setIdempotencyKey("");
+                      setCheckoutError(null);
+                    }}
+                    initialCountryForNew={
+                      hasDeliveryCountry ? shippingForm.shipping_country : undefined
+                    }
+                    defaultRecipientName={user?.fullName || shippingForm.shipping_name}
+                    defaultPhoneNumber={shippingForm.shipping_phone}
+                    refreshKey={addressRefreshKey}
+                  />
                 </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
-                  {/* Recipient Full Name */}
-                  <div className="sm:col-span-2 space-y-1">
-                    <label className="font-bold text-slate-700 flex items-center gap-1">
-                      <UserIcon className="w-3 h-3 text-slate-400" />
-                      <span>Full Name / Company Name *</span>
-                    </label>
-                    <input
-                      type="text"
-                      id="shipping-name-input"
-                      value={shippingForm.shipping_name}
-                      onChange={(e) =>
-                        setShippingForm((p) => ({ ...p, shipping_name: e.target.value }))
-                      }
-                      placeholder="e.g. Rahul Sharma"
-                      className={`w-full px-3 py-2 bg-slate-50 rounded-xl border ${
-                        fieldErrors.shipping_name ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
-                      } focus:outline-hidden focus:border-amber-500 text-slate-900`}
-                    />
-                    {fieldErrors.shipping_name && (
-                      <p className="text-[10px] text-rose-600 font-medium">{fieldErrors.shipping_name}</p>
-                    )}
-                  </div>
-
-                  {/* Phone Number */}
-                  <div className="sm:col-span-2 space-y-1">
-                    <label className="font-bold text-slate-700 flex items-center gap-1">
-                      <Phone className="w-3 h-3 text-slate-400" />
-                      <span>Contact Phone Number *</span>
-                    </label>
-                    <input
-                      type="tel"
-                      id="shipping-phone-input"
-                      value={shippingForm.shipping_phone}
-                      onChange={(e) =>
-                        setShippingForm((p) => ({ ...p, shipping_phone: e.target.value }))
-                      }
-                      placeholder="e.g. +91 98765 43210"
-                      className={`w-full px-3 py-2 bg-slate-50 rounded-xl border ${
-                        fieldErrors.shipping_phone ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
-                      } focus:outline-hidden focus:border-amber-500 text-slate-900`}
-                    />
-                    {fieldErrors.shipping_phone && (
-                      <p className="text-[10px] text-rose-600 font-medium">{fieldErrors.shipping_phone}</p>
-                    )}
-                  </div>
-
-                  {/* Street Address Line 1 */}
-                  <div className="sm:col-span-2 space-y-1">
-                    <label className="font-bold text-slate-700 flex items-center gap-1">
-                      <MapPin className="w-3 h-3 text-slate-400" />
-                      <span>Address Line 1 (Street, Building, Flat) *</span>
-                    </label>
-                    <input
-                      type="text"
-                      id="shipping-address1-input"
-                      value={shippingForm.shipping_address_line1}
-                      onChange={(e) =>
-                        setShippingForm((p) => ({ ...p, shipping_address_line1: e.target.value }))
-                      }
-                      placeholder="e.g. 104, Auto Hub Industrial Area, Andheri East"
-                      className={`w-full px-3 py-2 bg-slate-50 rounded-xl border ${
-                        fieldErrors.shipping_address_line1 ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
-                      } focus:outline-hidden focus:border-amber-500 text-slate-900`}
-                    />
-                    {fieldErrors.shipping_address_line1 && (
-                      <p className="text-[10px] text-rose-600 font-medium">{fieldErrors.shipping_address_line1}</p>
-                    )}
-                  </div>
-
-                  {/* Street Address Line 2 */}
-                  <div className="sm:col-span-2 space-y-1">
-                    <label className="font-medium text-slate-600">Address Line 2 (Optional landmark, suite)</label>
-                    <input
-                      type="text"
-                      id="shipping-address2-input"
-                      value={shippingForm.shipping_address_line2}
-                      onChange={(e) =>
-                        setShippingForm((p) => ({ ...p, shipping_address_line2: e.target.value }))
-                      }
-                      placeholder="Near Metro Station Pillar 12"
-                      className="w-full px-3 py-2 bg-slate-50 rounded-xl border border-slate-200 focus:outline-hidden focus:border-amber-500 text-slate-900"
-                    />
-                  </div>
-
-                  {/* City */}
-                  <div className="space-y-1">
-                    <label className="font-bold text-slate-700">City / District *</label>
-                    <input
-                      type="text"
-                      id="shipping-city-input"
-                      value={shippingForm.shipping_city}
-                      onChange={(e) =>
-                        setShippingForm((p) => ({ ...p, shipping_city: e.target.value }))
-                      }
-                      placeholder="e.g. Mumbai"
-                      className={`w-full px-3 py-2 bg-slate-50 rounded-xl border ${
-                        fieldErrors.shipping_city ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
-                      } focus:outline-hidden focus:border-amber-500 text-slate-900`}
-                    />
-                    {fieldErrors.shipping_city && (
-                      <p className="text-[10px] text-rose-600 font-medium">{fieldErrors.shipping_city}</p>
-                    )}
-                  </div>
-
-                  {/* Postal Code */}
-                  <div className="space-y-1">
-                    <label className="font-bold text-slate-700">Postal / PIN Code *</label>
-                    <input
-                      type="text"
-                      id="shipping-postal-input"
-                      value={shippingForm.shipping_postal_code}
-                      onChange={(e) =>
-                        setShippingForm((p) => ({ ...p, shipping_postal_code: e.target.value }))
-                      }
-                      placeholder="e.g. 400069"
-                      className={`w-full px-3 py-2 bg-slate-50 rounded-xl border ${
-                        fieldErrors.shipping_postal_code ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
-                      } focus:outline-hidden focus:border-amber-500 text-slate-900`}
-                    />
-                    {fieldErrors.shipping_postal_code && (
-                      <p className="text-[10px] text-rose-600 font-medium">{fieldErrors.shipping_postal_code}</p>
-                    )}
-                  </div>
-
-                  {/* Country Selection */}
-                  <div className="space-y-1">
-                    <label className="font-bold text-slate-700 flex items-center justify-between">
-                      <span>Destination Country *</span>
-                      <span className="text-[10px] text-amber-600 font-semibold">
-                        {!hasDeliveryCountry
-                          ? ""
-                          : shippingForm.shipping_country === "United Kingdom"
-                          ? "UK (GBP £)"
-                          : "India (INR ₹)"}
-                      </span>
-                    </label>
-                    <select
-                      id="shipping-country-select"
-                      value={shippingForm.shipping_country}
-                      onChange={(e) => handleCountryChange(e.target.value)}
-                      aria-invalid={Boolean(fieldErrors.shipping_country)}
-                      className={`w-full px-3 py-2 bg-slate-50 rounded-xl border focus:outline-hidden focus:border-amber-500 text-slate-900 font-medium ${
-                        fieldErrors.shipping_country ? "border-rose-400" : "border-slate-200"
-                      }`}
-                    >
-                      <option value="" disabled>
-                        Select delivery country…
-                      </option>
-                      <option value="India">🇮🇳 India (INR - ₹)</option>
-                      <option value="United Kingdom">🇬🇧 United Kingdom (GBP - £)</option>
-                    </select>
-                    {fieldErrors.shipping_country && (
-                      <p className="text-[10px] text-rose-600 font-medium">{fieldErrors.shipping_country}</p>
-                    )}
-                  </div>
-
-                  {/* State / Place of Supply / Region */}
-                  <div className="space-y-1">
-                    <label className="font-bold text-slate-700 flex items-center justify-between">
-                      <span>
-                        {!hasDeliveryCountry
-                          ? "State / Region *"
-                          : shippingForm.shipping_country === "United Kingdom"
-                          ? "County / Region *"
-                          : "State (Place of Supply) *"}
-                      </span>
-                      <span className="text-[10px] text-amber-600 font-semibold">
-                        {!hasDeliveryCountry
-                          ? ""
-                          : shippingForm.shipping_country === "United Kingdom"
-                          ? "UK Delivery"
-                          : "Statutory GST"}
-                      </span>
-                    </label>
-                    {!hasDeliveryCountry ? (
-                      <select
-                        id="shipping-state-select"
-                        value=""
-                        disabled
-                        className="w-full px-3 py-2 bg-slate-100 rounded-xl border border-slate-200 text-slate-400 font-medium cursor-not-allowed"
+              ) : (
+                /* Manual / One-Time Address Form Mode */
+                <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-xs space-y-4">
+                  <div className="flex items-start justify-between gap-2 pb-2 border-b border-slate-100">
+                    <div className="flex items-center gap-2">
+                      <div className="w-7 h-7 rounded-lg bg-amber-100 text-amber-800 flex items-center justify-center font-bold shrink-0">
+                        <Truck className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <h4 className="text-xs font-black text-slate-900 uppercase tracking-wide">
+                          {savedAddresses.length > 0 ? "One-Time Delivery Address" : "Buyer & Delivery Details"}
+                        </h4>
+                        <p className="text-[10px] text-slate-500">
+                          Statutory taxes and payment methods depend on your destination
+                        </p>
+                      </div>
+                    </div>
+                    {savedAddresses.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          userExplicitEntryModeRef.current = true;
+                          setEntryMode("saved");
+                          setFieldErrors({});
+                          setCheckoutError(null);
+                          setSaveManualAddress(false);
+                        }}
+                        className="text-[11px] font-bold text-amber-700 hover:text-amber-800 underline shrink-0"
                       >
-                        <option value="">Select a delivery country first</option>
-                      </select>
-                    ) : shippingForm.shipping_country === "United Kingdom" ? (
-                      <select
-                        id="shipping-state-select"
-                        value={shippingForm.shipping_state}
+                        Choose Saved Address
+                      </button>
+                    )}
+                  </div>
+
+                  {hasDeliveryCountry && !isDeliveryCountryEligible && (
+                    <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900">
+                      {getCheckoutEligibilityMessage(shippingForm.shipping_country)}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
+                    {/* Recipient Full Name */}
+                    <div className="sm:col-span-2 space-y-1">
+                      <label htmlFor="shipping-name-input" className="font-bold text-slate-700 flex items-center gap-1">
+                        <UserIcon className="w-3 h-3 text-slate-400" />
+                        <span>Full Name / Company Name *</span>
+                      </label>
+                      <input
+                        type="text"
+                        id="shipping-name-input"
+                        autoComplete="name"
+                        value={shippingForm.shipping_name}
                         onChange={(e) =>
-                          setShippingForm((p) => ({ ...p, shipping_state: e.target.value }))
+                          setShippingForm((p) => ({ ...p, shipping_name: e.target.value }))
                         }
-                        className="w-full px-3 py-2 bg-slate-50 rounded-xl border border-slate-200 focus:outline-hidden focus:border-amber-500 text-slate-900 font-medium"
+                        placeholder="e.g. Rahul Sharma"
+                        className={`w-full px-3 py-2 bg-slate-50 rounded-xl border ${fieldErrors.shipping_name ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
+                          } focus:outline-hidden focus:border-amber-500 text-slate-900`}
+                      />
+                      {fieldErrors.shipping_name && (
+                        <p className="text-[10px] text-rose-600 font-medium">{fieldErrors.shipping_name}</p>
+                      )}
+                    </div>
+
+                    {/* Phone Number */}
+                    <div className="sm:col-span-2 space-y-1">
+                      <label htmlFor="shipping-phone-input" className="font-bold text-slate-700 flex items-center gap-1">
+                        <Phone className="w-3 h-3 text-slate-400" />
+                        <span>Contact Phone Number *</span>
+                      </label>
+                      <input
+                        type="tel"
+                        id="shipping-phone-input"
+                        autoComplete="tel"
+                        value={shippingForm.shipping_phone}
+                        onChange={(e) =>
+                          setShippingForm((p) => ({ ...p, shipping_phone: e.target.value }))
+                        }
+                        placeholder="e.g. +91 98765 43210"
+                        className={`w-full px-3 py-2 bg-slate-50 rounded-xl border ${fieldErrors.shipping_phone ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
+                          } focus:outline-hidden focus:border-amber-500 text-slate-900`}
+                      />
+                      {fieldErrors.shipping_phone && (
+                        <p className="text-[10px] text-rose-600 font-medium">{fieldErrors.shipping_phone}</p>
+                      )}
+                    </div>
+
+                    {/* Street Address Line 1 */}
+                    <div className="sm:col-span-2 space-y-1">
+                      <label htmlFor="shipping-address1-input" className="font-bold text-slate-700 flex items-center gap-1">
+                        <MapPin className="w-3 h-3 text-slate-400" />
+                        <span>Address Line 1 (Street, Building, Flat) *</span>
+                      </label>
+                      <input
+                        type="text"
+                        id="shipping-address1-input"
+                        autoComplete="address-line1"
+                        value={shippingForm.shipping_address_line1}
+                        onChange={(e) =>
+                          setShippingForm((p) => ({ ...p, shipping_address_line1: e.target.value }))
+                        }
+                        placeholder="e.g. 104, Auto Hub Industrial Area, Andheri East"
+                        className={`w-full px-3 py-2 bg-slate-50 rounded-xl border ${fieldErrors.shipping_address_line1 ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
+                          } focus:outline-hidden focus:border-amber-500 text-slate-900`}
+                      />
+                      {fieldErrors.shipping_address_line1 && (
+                        <p className="text-[10px] text-rose-600 font-medium">{fieldErrors.shipping_address_line1}</p>
+                      )}
+                    </div>
+
+                    {/* Street Address Line 2 */}
+                    <div className="sm:col-span-2 space-y-1">
+                      <label htmlFor="shipping-address2-input" className="font-medium text-slate-600">
+                        Address Line 2 (Optional landmark, suite)
+                      </label>
+                      <input
+                        type="text"
+                        id="shipping-address2-input"
+                        autoComplete="address-line2"
+                        value={shippingForm.shipping_address_line2}
+                        onChange={(e) =>
+                          setShippingForm((p) => ({ ...p, shipping_address_line2: e.target.value }))
+                        }
+                        placeholder="Near Metro Station Pillar 12"
+                        className="w-full px-3 py-2 bg-slate-50 rounded-xl border border-slate-200 focus:outline-hidden focus:border-amber-500 text-slate-900"
+                      />
+                    </div>
+
+                    {/* City */}
+                    <div className="space-y-1">
+                      <label htmlFor="shipping-city-input" className="font-bold text-slate-700">
+                        City / District *
+                      </label>
+                      <input
+                        type="text"
+                        id="shipping-city-input"
+                        autoComplete="address-level2"
+                        value={shippingForm.shipping_city}
+                        onChange={(e) =>
+                          setShippingForm((p) => ({ ...p, shipping_city: e.target.value }))
+                        }
+                        placeholder="e.g. Mumbai"
+                        className={`w-full px-3 py-2 bg-slate-50 rounded-xl border ${fieldErrors.shipping_city ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
+                          } focus:outline-hidden focus:border-amber-500 text-slate-900`}
+                      />
+                      {fieldErrors.shipping_city && (
+                        <p className="text-[10px] text-rose-600 font-medium">{fieldErrors.shipping_city}</p>
+                      )}
+                    </div>
+
+                    {/* Postal Code */}
+                    <div className="space-y-1">
+                      <label htmlFor="shipping-postal-input" className="font-bold text-slate-700">
+                        Postal / PIN Code *
+                      </label>
+                      <input
+                        type="text"
+                        id="shipping-postal-input"
+                        autoComplete="postal-code"
+                        value={shippingForm.shipping_postal_code}
+                        onChange={(e) =>
+                          setShippingForm((p) => ({ ...p, shipping_postal_code: e.target.value }))
+                        }
+                        placeholder="e.g. 400069"
+                        className={`w-full px-3 py-2 bg-slate-50 rounded-xl border ${fieldErrors.shipping_postal_code ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
+                          } focus:outline-hidden focus:border-amber-500 text-slate-900`}
+                      />
+                      {fieldErrors.shipping_postal_code && (
+                        <p className="text-[10px] text-rose-600 font-medium">{fieldErrors.shipping_postal_code}</p>
+                      )}
+                    </div>
+
+                    {/* Country Selection */}
+                    <div className="space-y-1">
+                      <label htmlFor="shipping-country-select" className="font-bold text-slate-700 flex items-center justify-between">
+                        <span>Destination Country *</span>
+                        <span className="text-[10px] text-amber-600 font-semibold">
+                          {!hasDeliveryCountry
+                            ? ""
+                            : (() => {
+                              const cfg = getCountryConfig(shippingForm.shipping_country);
+                              return cfg ? `${cfg.name} (${cfg.currency} ${cfg.symbol})` : "";
+                            })()}
+                        </span>
+                      </label>
+                      <select
+                        id="shipping-country-select"
+                        autoComplete="country-name"
+                        value={shippingForm.shipping_country}
+                        onChange={(e) => handleCountryChange(e.target.value)}
+                        aria-invalid={Boolean(fieldErrors.shipping_country)}
+                        className={`w-full px-3 py-2 bg-slate-50 rounded-xl border focus:outline-hidden focus:border-amber-500 text-slate-900 font-medium ${fieldErrors.shipping_country ? "border-rose-400" : "border-slate-200"
+                          }`}
                       >
-                        {UK_REGIONS.map((reg) => (
-                          <option key={reg.code} value={reg.code}>
-                            {reg.name}
+                        <option value="" disabled>
+                          Select delivery country…
+                        </option>
+                        {SUPPORTED_COUNTRIES.map((c) => (
+                          <option key={c.code} value={c.name}>
+                            {c.flag} {c.name} ({c.currency} - {c.symbol})
                           </option>
                         ))}
                       </select>
-                    ) : (
-                      <select
-                        id="shipping-state-select"
-                        value={shippingForm.shipping_state}
-                        onChange={(e) =>
-                          setShippingForm((p) => ({ ...p, shipping_state: e.target.value }))
+                      {fieldErrors.shipping_country && (
+                        <p className="text-[10px] text-rose-600 font-medium">{fieldErrors.shipping_country}</p>
+                      )}
+                    </div>
+
+                    {/* State / Place of Supply / Region */}
+                    <div className="space-y-1">
+                      <label
+                        htmlFor={
+                          !hasDeliveryCountry ||
+                            shippingForm.shipping_country === "United Kingdom" ||
+                            shippingForm.shipping_country === "India"
+                            ? "shipping-state-select"
+                            : "shipping-state-input"
                         }
-                        className="w-full px-3 py-2 bg-slate-50 rounded-xl border border-slate-200 focus:outline-hidden focus:border-amber-500 text-slate-900 font-medium"
+                        className="font-bold text-slate-700 flex items-center justify-between"
                       >
-                        {INDIAN_STATES.map((st) => (
-                          <option key={st.code} value={st.code}>
-                            {st.name}
-                          </option>
-                        ))}
-                      </select>
+                        <span>
+                          {!hasDeliveryCountry
+                            ? "State / Region *"
+                            : shippingForm.shipping_country === "United Kingdom"
+                              ? "County / Region *"
+                              : shippingForm.shipping_country === "India"
+                                ? "State (Place of Supply) *"
+                                : "State / Province / Region *"}
+                        </span>
+                        <span className="text-[10px] text-amber-600 font-semibold">
+                          {!hasDeliveryCountry
+                            ? ""
+                            : shippingForm.shipping_country === "United Kingdom"
+                              ? "UK Delivery"
+                              : shippingForm.shipping_country === "India"
+                                ? "Statutory GST"
+                                : "International"}
+                        </span>
+                      </label>
+                      {!hasDeliveryCountry ? (
+                        <select
+                          id="shipping-state-select"
+                          value=""
+                          disabled
+                          className="w-full px-3 py-2 bg-slate-100 rounded-xl border border-slate-200 text-slate-400 font-medium cursor-not-allowed"
+                        >
+                          <option value="">Select a delivery country first</option>
+                        </select>
+                      ) : shippingForm.shipping_country === "United Kingdom" ? (
+                        <select
+                          id="shipping-state-select"
+                          autoComplete="address-level1"
+                          value={shippingForm.shipping_state}
+                          onChange={(e) =>
+                            setShippingForm((p) => ({ ...p, shipping_state: e.target.value }))
+                          }
+                          className="w-full px-3 py-2 bg-slate-50 rounded-xl border border-slate-200 focus:outline-hidden focus:border-amber-500 text-slate-900 font-medium"
+                        >
+                          {UK_REGIONS.map((reg) => (
+                            <option key={reg.code} value={reg.code}>
+                              {reg.name}
+                            </option>
+                          ))}
+                        </select>
+                      ) : shippingForm.shipping_country === "India" ? (
+                        <select
+                          id="shipping-state-select"
+                          autoComplete="address-level1"
+                          value={shippingForm.shipping_state}
+                          onChange={(e) =>
+                            setShippingForm((p) => ({ ...p, shipping_state: e.target.value }))
+                          }
+                          className="w-full px-3 py-2 bg-slate-50 rounded-xl border border-slate-200 focus:outline-hidden focus:border-amber-500 text-slate-900 font-medium"
+                        >
+                          {INDIAN_STATES.map((st) => (
+                            <option key={st.code} value={st.code}>
+                              {st.name}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          id="shipping-state-input"
+                          type="text"
+                          autoComplete="address-level1"
+                          value={shippingForm.shipping_state}
+                          onChange={(e) =>
+                            setShippingForm((p) => ({ ...p, shipping_state: e.target.value }))
+                          }
+                          placeholder="State / Province / Region"
+                          className="w-full px-3 py-2 bg-slate-50 rounded-xl border border-slate-200 focus:outline-hidden focus:border-amber-500 text-slate-900 font-medium"
+                        />
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Save for future orders checkbox (strictly unchecked by default) */}
+                  <div className="pt-3 border-t border-slate-100 space-y-3">
+                    <label htmlFor="save-manual-address-checkbox" className="flex items-start gap-2.5 cursor-pointer text-xs">
+                      <input
+                        id="save-manual-address-checkbox"
+                        type="checkbox"
+                        checked={saveManualAddress}
+                        onChange={(e) => setSaveManualAddress(e.target.checked)}
+                        className="mt-0.5 rounded accent-amber-500"
+                      />
+                      <div>
+                        <span className="font-bold text-slate-800 block">Save this address for future orders</span>
+                        <span className="text-[11px] text-slate-500">
+                          When checked, this address is saved to your DriverXtra address book after order submission.
+                        </span>
+                      </div>
+                    </label>
+
+                    {saveManualAddress && (
+                      <div className="pl-6 space-y-2">
+                        <div className="flex flex-wrap gap-2 text-xs">
+                          {(
+                            [
+                              { value: "HOME", text: "Home" },
+                              { value: "OFFICE", text: "Office" },
+                              { value: "OTHER", text: "Other" },
+                            ] as const
+                          ).map((opt) => (
+                            <label
+                              key={opt.value}
+                              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border cursor-pointer font-bold ${manualAddressLabel === opt.value
+                                ? "border-amber-500 bg-amber-50 text-amber-900"
+                                : "border-slate-200 bg-slate-50 text-slate-700"
+                                }`}
+                            >
+                              <input
+                                type="radio"
+                                name="manual_address_label"
+                                value={opt.value}
+                                checked={manualAddressLabel === opt.value}
+                                onChange={() => setManualAddressLabel(opt.value)}
+                                className="accent-amber-500"
+                              />
+                              <span>{opt.text}</span>
+                            </label>
+                          ))}
+                        </div>
+
+                        {manualAddressLabel === "OTHER" && (
+                          <div className="space-y-1">
+                            <input
+                              type="text"
+                              id="manual-custom-label-input"
+                              value={manualCustomLabel}
+                              onChange={(e) => setManualCustomLabel(e.target.value)}
+                              maxLength={60}
+                              placeholder="Custom label (e.g. Garage, Workshop)"
+                              className={`w-full px-3 py-1.5 text-xs bg-slate-50 rounded-lg border ${fieldErrors.custom_address_label ? "border-rose-400" : "border-slate-200"
+                                } focus:outline-hidden focus:border-amber-500 text-slate-900`}
+                            />
+                            {fieldErrors.custom_address_label && (
+                              <p className="text-[10px] text-rose-600 font-medium">
+                                {fieldErrors.custom_address_label}
+                              </p>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     )}
                   </div>
                 </div>
-              </div>
+              )}
             </div>
           )}
 
@@ -1699,12 +2081,23 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                     <MapPin className="w-4 h-4" />
                   </div>
                   <div className="text-xs space-y-0.5">
-                    <span className="font-black text-slate-900 block">{shippingForm.shipping_name}</span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-black text-slate-900">{shippingForm.shipping_name}</span>
+                      {selectedSavedAddress && (
+                        <span className="text-[10px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                          {selectedSavedAddress.label === "OFFICE"
+                            ? "Office"
+                            : selectedSavedAddress.label === "OTHER"
+                              ? selectedSavedAddress.custom_label?.trim() || "Other"
+                              : "Home"}
+                        </span>
+                      )}
+                    </div>
                     <p className="text-slate-600 text-[11px]">
                       {shippingForm.shipping_address_line1}
                       {shippingForm.shipping_address_line2 ? `, ${shippingForm.shipping_address_line2}` : ""},{" "}
                       {shippingForm.shipping_city}, {shippingForm.shipping_state} -{" "}
-                      {shippingForm.shipping_postal_code}
+                      {shippingForm.shipping_postal_code}, {shippingForm.shipping_country}
                     </p>
                     <p className="text-slate-500 text-[10px] font-mono">Contact: {shippingForm.shipping_phone}</p>
                   </div>
@@ -1876,13 +2269,12 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
 
                     return (
                       <label
-                        className={`flex items-start gap-3 p-3 rounded-xl border transition-all ${
-                          !isOnlineAvailable
-                            ? "opacity-60 bg-slate-50 border-slate-200 cursor-not-allowed"
-                            : paymentMethod === "ONLINE"
+                        className={`flex items-start gap-3 p-3 rounded-xl border transition-all ${!isOnlineAvailable
+                          ? "opacity-60 bg-slate-50 border-slate-200 cursor-not-allowed"
+                          : paymentMethod === "ONLINE"
                             ? "border-amber-500 bg-amber-50/50 shadow-xs ring-1 ring-amber-500 cursor-pointer"
                             : "border-slate-200 hover:border-slate-300 bg-white cursor-pointer"
-                        }`}
+                          }`}
                       >
                         <input
                           type="radio"
@@ -1902,11 +2294,10 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                                 : "Online Payment (Razorpay / UPI / NetBanking)"}
                             </span>
                             <span
-                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                                isOnlineAvailable
-                                  ? "text-emerald-700 bg-emerald-100"
-                                  : "text-rose-700 bg-rose-100"
-                              }`}
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${isOnlineAvailable
+                                ? "text-emerald-700 bg-emerald-100"
+                                : "text-rose-700 bg-rose-100"
+                                }`}
                             >
                               {isOnlineAvailable ? "Instant" : "Unavailable"}
                             </span>
@@ -1934,13 +2325,12 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
 
                     return (
                       <label
-                        className={`flex items-start gap-3 p-3 rounded-xl border transition-all ${
-                          !isAvailable
-                            ? "opacity-60 bg-slate-50 border-slate-200 cursor-not-allowed"
-                            : paymentMethod === "COD"
+                        className={`flex items-start gap-3 p-3 rounded-xl border transition-all ${!isAvailable
+                          ? "opacity-60 bg-slate-50 border-slate-200 cursor-not-allowed"
+                          : paymentMethod === "COD"
                             ? "border-amber-500 bg-amber-50/50 shadow-xs ring-1 ring-amber-500 cursor-pointer"
                             : "border-slate-200 hover:border-slate-300 bg-white cursor-pointer"
-                        }`}
+                          }`}
                       >
                         <input
                           type="radio"
@@ -1958,11 +2348,10 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                               Cash on Delivery (COD)
                             </span>
                             <span
-                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                                isAvailable
-                                  ? "text-blue-700 bg-blue-100"
-                                  : "text-rose-700 bg-rose-100"
-                              }`}
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${isAvailable
+                                ? "text-blue-700 bg-blue-100"
+                                : "text-rose-700 bg-rose-100"
+                                }`}
                             >
                               {isAvailable ? "Eligible" : "Unavailable"}
                             </span>
@@ -1987,11 +2376,10 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
             <div className="space-y-5 text-center animate-in fade-in duration-300">
               <div className="py-6 flex flex-col items-center justify-center space-y-3">
                 <div
-                  className={`w-16 h-16 rounded-full flex items-center justify-center shadow-inner ${
-                    confirmedOrder.payment_status === "PAID" || confirmedOrder.payment_method === "COD"
-                      ? "bg-emerald-100 text-emerald-600"
-                      : "bg-amber-100 text-amber-600"
-                  }`}
+                  className={`w-16 h-16 rounded-full flex items-center justify-center shadow-inner ${confirmedOrder.payment_status === "PAID" || confirmedOrder.payment_method === "COD"
+                    ? "bg-emerald-100 text-emerald-600"
+                    : "bg-amber-100 text-amber-600"
+                    }`}
                 >
                   {confirmedOrder.payment_status === "PAID" || confirmedOrder.payment_method === "COD" ? (
                     <CheckCircle2 className="w-10 h-10" />
@@ -2091,19 +2479,18 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-slate-700">Payment Status:</span>
                   <span
-                    className={`text-[11px] font-black px-2.5 py-0.5 rounded-full border ${
-                      confirmedOrder.payment_status === "PAID"
-                        ? "bg-emerald-100 text-emerald-800 border-emerald-300"
-                        : confirmedOrder.payment_method === "COD"
+                    className={`text-[11px] font-black px-2.5 py-0.5 rounded-full border ${confirmedOrder.payment_status === "PAID"
+                      ? "bg-emerald-100 text-emerald-800 border-emerald-300"
+                      : confirmedOrder.payment_method === "COD"
                         ? "bg-blue-100 text-blue-800 border-blue-300"
                         : "bg-amber-100 text-amber-800 border-amber-300"
-                    }`}
+                      }`}
                   >
                     {confirmedOrder.payment_status === "PAID"
                       ? "PAID"
                       : confirmedOrder.payment_method === "COD"
-                      ? "Awaiting Delivery Collection"
-                      : "Payment Pending"}
+                        ? "Awaiting Delivery Collection"
+                        : "Payment Pending"}
                   </span>
                 </div>
 
@@ -2127,7 +2514,7 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                 {confirmedOrder.payment_method === "ONLINE" && confirmedOrder.payment_status !== "PAID" && (
                   <div className="pt-2 border-t border-slate-200 space-y-2">
                     {/* Primary Pay Now button (Stripe Card / Razorpay UPI) */}
-                    {confirmedOrder.currency === "GBP" || pendingSession?.provider === "STRIPE" ? (
+                    {confirmedOrder.currency !== "INR" || pendingSession?.provider === "STRIPE" ? (
                       <button
                         type="button"
                         onClick={() => openStripeCheckout(confirmedOrder, pendingSession)}
@@ -2142,7 +2529,7 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                         ) : (
                           <>
                             <CreditCard className="w-4 h-4" />
-                            <span>Pay Now via Stripe (£{Number(confirmedOrder.total_amount).toFixed(2)})</span>
+                            <span>Pay Now via Stripe ({formatCurrencyAmount(confirmedOrder.total_amount, confirmedOrder.currency)})</span>
                           </>
                         )}
                       </button>
@@ -2273,18 +2660,18 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                       {!hasDeliveryCountry
                         ? "Select a delivery country to calculate taxes and payment options"
                         : getCurrencyForCountry(shippingForm.shipping_country) === "GBP"
-                        ? "Exclusive of applicable UK VAT (calculated at next step)"
-                        : "Exclusive of statutory GST (calculated at next step)"}
+                          ? "Exclusive of applicable UK VAT (calculated at next step)"
+                          : "Exclusive of statutory GST (calculated at next step)"}
                     </span>
                   </div>
                   <span className="text-xl font-black text-slate-950 font-mono">
                     {!hasDeliveryCountry
                       ? `${currency} ${displayedSubtotal.toFixed(2)}` // listing prices as added; no destination assumed
                       : lastValidationResult?.calculatedSummary?.currency === getCurrencyForCountry(shippingForm.shipping_country)
-                      ? `${lastValidationResult.calculatedSummary.currency} ${Number(lastValidationResult.calculatedSummary.subtotal_taxable_amount || lastValidationResult.calculatedSummary.total_amount).toFixed(2)}`
-                      : calculation && calculation.currency === getCurrencyForCountry(shippingForm.shipping_country)
-                      ? `${calculation.currency} ${Number(calculation.subtotal_taxable_amount).toFixed(2)}`
-                      : `${getCurrencyForCountry(shippingForm.shipping_country)} ${displayedSubtotal.toFixed(2)}`}
+                        ? `${lastValidationResult.calculatedSummary.currency} ${Number(lastValidationResult.calculatedSummary.subtotal_taxable_amount || lastValidationResult.calculatedSummary.total_amount).toFixed(2)}`
+                        : calculation && calculation.currency === getCurrencyForCountry(shippingForm.shipping_country)
+                          ? `${calculation.currency} ${Number(calculation.subtotal_taxable_amount).toFixed(2)}`
+                          : `${getCurrencyForCountry(shippingForm.shipping_country)} ${displayedSubtotal.toFixed(2)}`}
                   </span>
                 </div>
 
@@ -2294,6 +2681,10 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                     onClick={() => {
                       if (!hasDeliveryCountry) {
                         flagDeliveryCountryRequired();
+                        return;
+                      }
+                      if (!isCountryCheckoutSupported(shippingForm.shipping_country)) {
+                        setCheckoutError(getCheckoutEligibilityMessage(shippingForm.shipping_country));
                         return;
                       }
                       validateInventory({
@@ -2338,7 +2729,11 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                   type="button"
                   id="shipping-proceed-review-btn"
                   onClick={handleProceedToReview}
-                  disabled={isCalculating}
+                  disabled={
+                    isCalculating ||
+                    (entryMode === "saved" && savedAddresses.length > 0 && !selectedAddressId) ||
+                    (entryMode === "manual" && hasDeliveryCountry && !isDeliveryCountryEligible)
+                  }
                   className="flex-1 py-3 px-4 bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black rounded-xl transition-all shadow-md flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {isCalculating ? (
@@ -2439,9 +2834,8 @@ function CartItemRow({
           />
         ) : null}
         <div
-          className={`cart-img-fb w-full h-full flex items-center justify-center text-slate-600 ${
-            item.image_url ? "hidden" : "flex"
-          }`}
+          className={`cart-img-fb w-full h-full flex items-center justify-center text-slate-600 ${item.image_url ? "hidden" : "flex"
+            }`}
         >
           {isVehicle ? <Car className="w-6 h-6 text-amber-400" /> : <Wrench className="w-6 h-6" />}
         </div>

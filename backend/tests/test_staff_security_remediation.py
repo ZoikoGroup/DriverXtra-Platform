@@ -738,6 +738,7 @@ class TestStaffJWTRefreshLifetime:
         """Even if client-side or token payload claims active_role='BUYER', server checks DB."""
         from rest_framework_simplejwt.tokens import RefreshToken
         refresh = RefreshToken.for_user(verification_officer)
+        refresh['mfa'] = True
         # Attempt to forge claims
         refresh['active_role'] = 'BUYER'
         refresh['roles'] = ['BUYER']

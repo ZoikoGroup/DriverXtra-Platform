@@ -10,6 +10,7 @@ class RoleChoices(models.TextChoices):
     BUYER = 'BUYER', 'Buyer / Customer'
     SELLER = 'SELLER', 'Seller / Dealer'
     WORKSHOP = 'WORKSHOP', 'Workshop / Service Provider'
+    FI_PARTNER = 'FI_PARTNER', 'Finance & Insurance Partner'
     STAFF = 'STAFF', 'Staff / Operations'
     ADMIN = 'ADMIN', 'Marketplace Admin'
 
@@ -29,6 +30,8 @@ class RoleChoices(models.TextChoices):
             'WORKSHOP': cls.WORKSHOP,
             'WORKSHOP_MANAGER': cls.WORKSHOP,
             'SERVICE_PROVIDER': cls.WORKSHOP,
+            'FI_PARTNER': cls.FI_PARTNER,
+            'PARTNER': cls.FI_PARTNER,
             'STAFF': cls.STAFF,
             'OPERATIONS': cls.STAFF,
             'DISPUTE_ANALYST': cls.STAFF,
@@ -196,14 +199,47 @@ class User(AbstractBaseUser, PermissionsMixin, BaseUUIDModel):
         return self.is_superuser or self.has_role(RoleChoices.ADMIN)
 
     @property
+    def is_effective_admin(self) -> bool:
+        """Whether this user has active administrative governance for the current request context.
+
+        When authenticated via JWT carrying an ``active_role`` claim (stored on ``_token_active_role``),
+        ADMIN/superuser privilege bypass applies ONLY while operating in ``ADMIN`` active-role context.
+        If the user intentionally switched into ``STAFF``, ``BUYER``, ``SELLER``, or ``WORKSHOP``
+        context, administrative bypass is suppressed so restricted permissions apply.
+        """
+        if not (self.is_superuser or self.has_role(RoleChoices.ADMIN)):
+            return False
+        token_role = getattr(self, '_token_active_role', None)
+        if token_role is not None:
+            return RoleChoices.normalize_role(token_role) == RoleChoices.ADMIN
+        return True
+
+    @property
     def is_platform_staff(self) -> bool:
+        token_role = getattr(self, '_token_active_role', None)
+        if token_role is not None:
+            norm = RoleChoices.normalize_role(token_role)
+            if norm == RoleChoices.ADMIN:
+                return self.is_effective_admin
+            if norm == RoleChoices.STAFF:
+                return bool(self.is_staff or self.has_role(RoleChoices.STAFF))
+            return False
         return self.is_staff or self.has_role(RoleChoices.STAFF) or self.is_platform_admin
+
+    def bump_session_version(self) -> int:
+        """Atomically increment session_version to revoke previously issued JWTs."""
+        type(self).objects.filter(pk=self.pk).update(
+            session_version=models.F('session_version') + 1
+        )
+        self.refresh_from_db(fields=['session_version'])
+        return self.session_version
 
     def get_default_role(self) -> str:
         """Returns the highest priority role held by the user."""
         priority = [
             RoleChoices.ADMIN,
             RoleChoices.STAFF,
+            RoleChoices.FI_PARTNER,
             RoleChoices.SELLER,
             RoleChoices.WORKSHOP,
             RoleChoices.BUYER,
@@ -221,18 +257,24 @@ class User(AbstractBaseUser, PermissionsMixin, BaseUUIDModel):
 
         Uses the explicitly assigned StaffProfile sub-role only. Staff without an assigned
         sub-role hold no operational permissions (fail closed); there is no implicit fallback.
-        Existing unassigned staff were given an explicit VERIFICATION_OFFICER profile by
-        migration identity.0012. Shared by has_permission() and get_effective_permissions() so
-        that enforced and reported permissions always agree.
+        When authenticated with an active non-staff/non-admin JWT role (e.g. BUYER/SELLER/WORKSHOP),
+        staff sub-role permissions are not active.
         """
+        token_role = getattr(self, '_token_active_role', None)
+        if token_role is not None:
+            norm = RoleChoices.normalize_role(token_role)
+            if norm not in (RoleChoices.STAFF, RoleChoices.ADMIN):
+                return None
+            if norm == RoleChoices.STAFF and not (self.is_staff or self.has_role(RoleChoices.STAFF)):
+                return None
         profile = getattr(self, 'staff_profile', None)
         if profile and profile.staff_role:
             return profile.staff_role
         return None
 
     def has_permission(self, perm_code: str) -> bool:
-        """Checks if user has a platform permission. Platform admins have all permissions."""
-        if self.is_superuser or self.has_role(RoleChoices.ADMIN):
+        """Checks if user has a platform permission in the active context."""
+        if self.is_effective_admin:
             return True
         try:
             role = self._get_effective_staff_role()
@@ -243,8 +285,8 @@ class User(AbstractBaseUser, PermissionsMixin, BaseUUIDModel):
         return False
 
     def get_effective_permissions(self) -> list[str]:
-        """Permission codes this user effectively holds (same rules as has_permission)."""
-        if self.is_superuser or self.has_role(RoleChoices.ADMIN):
+        """Permission codes this user effectively holds in the active context."""
+        if self.is_effective_admin:
             return list(Permission.objects.order_by('code').values_list('code', flat=True))
         try:
             role = self._get_effective_staff_role()
@@ -403,7 +445,13 @@ class StaffProfile(BaseUUIDModel):
     )
     department = models.CharField(max_length=128, blank=True, default='')
     totp_secret = models.TextField(blank=True, default='', help_text="Fernet encrypted base32 secret")
+    pending_totp_secret = models.TextField(
+        blank=True,
+        default='',
+        help_text="Fernet encrypted base32 secret staged during authenticated MFA rotation",
+    )
     totp_enabled = models.BooleanField(default=False)
+    totp_enrolled_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         verbose_name = 'Staff Profile'
@@ -426,12 +474,59 @@ class StaffProfile(BaseUUIDModel):
         except Exception:
             return ""
 
+    def set_pending_totp_secret(self, plain_secret: str):
+        from .security import encrypt_totp_secret
+        self.pending_totp_secret = encrypt_totp_secret(plain_secret) if plain_secret else ""
+
+    def get_pending_totp_secret(self) -> str:
+        from .security import decrypt_totp_secret
+        if not self.pending_totp_secret:
+            return ""
+        try:
+            return decrypt_totp_secret(self.pending_totp_secret)
+        except Exception:
+            return ""
+
     def verify_totp(self, code: str) -> bool:
         from .security import verify_totp_code
         secret = self.get_totp_secret()
         if not secret:
             return False
         return verify_totp_code(secret, code)
+
+    def verify_pending_totp(self, code: str) -> bool:
+        from .security import verify_totp_code
+        secret = self.get_pending_totp_secret()
+        if not secret:
+            return False
+        return verify_totp_code(secret, code)
+
+
+class StaffRecoveryCode(BaseUUIDModel):
+    """Single-use HMAC-hashed recovery code for staff/admin MFA fallback."""
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='mfa_recovery_codes',
+    )
+    code_hash = models.CharField(max_length=64, db_index=True)
+    used_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    revoked_at = models.DateTimeField(null=True, blank=True, db_index=True)
+
+    class Meta:
+        verbose_name = 'Staff Recovery Code'
+        verbose_name_plural = 'Staff Recovery Codes'
+        ordering = ['created_at']
+        indexes = [
+            models.Index(
+                fields=['user', 'used_at', 'revoked_at'],
+                name='identity_rec_user_avail_idx',
+            ),
+        ]
+
+    def __str__(self):
+        return f"StaffRecoveryCode(user={self.user_id}, used={self.used_at is not None})"
 
 
 class StaffInviteToken(BaseUUIDModel):
@@ -555,3 +650,56 @@ class ApprovalRequest(BaseUUIDModel):
         if notes:
             self.notes = f"{self.notes}\n[Executed]: {notes}".strip()
         self.save(update_fields=['status', 'executed_by', 'executed_at', 'execution_error', 'notes', 'updated_at'])
+
+
+class AddressLabelChoices(models.TextChoices):
+    HOME = 'HOME', 'Home'
+    OFFICE = 'OFFICE', 'Office'
+    OTHER = 'OTHER', 'Other'
+
+
+class DeliveryAddress(BaseUUIDModel):
+    """Saved delivery address book entry owned by an authenticated user."""
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='delivery_addresses',
+    )
+    label = models.CharField(
+        max_length=20,
+        choices=AddressLabelChoices.choices,
+        default=AddressLabelChoices.HOME,
+    )
+    custom_label = models.CharField(max_length=50, blank=True, default='')
+    recipient_name = models.CharField(max_length=255)
+    phone_number = models.CharField(max_length=30)
+    address_line1 = models.CharField(max_length=255)
+    address_line2 = models.CharField(max_length=255, blank=True, default='')
+    city = models.CharField(max_length=100)
+    state = models.CharField(max_length=100)
+    postal_code = models.CharField(max_length=20)
+    country = models.CharField(max_length=100)
+    country_code = models.CharField(max_length=2, db_index=True)
+    is_default = models.BooleanField(default=False, db_index=True)
+
+    class Meta:
+        verbose_name = 'Delivery Address'
+        verbose_name_plural = 'Delivery Addresses'
+        ordering = ['-is_default', '-updated_at', '-created_at']
+        indexes = [
+            models.Index(
+                fields=['user', 'is_default', '-updated_at'],
+                name='identity_da_user_def_upd_idx',
+            ),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['user'],
+                condition=models.Q(is_default=True),
+                name='unique_default_delivery_address_per_user',
+            ),
+        ]
+
+    def __str__(self):
+        return f"DeliveryAddress({self.id}, user={self.user_id}, {self.country_code}, default={self.is_default})"

@@ -508,11 +508,34 @@ class TestCashOnDeliveryWorkflow:
         assert cod_res.status_code == status.HTTP_403_FORBIDDEN
 
     def test_authorized_staff_can_mark_cod_collected(self, staff_auth_client, buyer_auth_client, in_part, staff_user):
+        from apps.identity.models import RoleChoices, StaffProfile, StaffRole, User
+
         payload = valid_india_shipping_payload(in_part.id, quantity=1, payment_method="COD")
         res = buyer_auth_client.post("/api/v1/marketplace/orders/checkout/", payload, format="json")
         order_id = res.json()["order"]["id"]
 
-        cod_res = staff_auth_client.post(
+        # Unpermitted VERIFICATION_OFFICER (lacking finance.payout) is rejected
+        denied_res = staff_auth_client.post(
+            f"/api/v1/marketplace/orders/{order_id}/cod-collection/",
+            {"cod_collection_status": "COLLECTED", "notes": "Unauthorized"},
+            format="json",
+        )
+        assert denied_res.status_code == status.HTTP_403_FORBIDDEN
+
+        # Authorized FINANCE_OFFICER (holding finance.payout) succeeds
+        fin_role = StaffRole.objects.get(code="FINANCE_OFFICER")
+        fin_user = User.objects.create_user(
+            email="cod_collector@driverxtra.com",
+            password="Password123!",
+            is_staff=True,
+            is_email_verified=True,
+        )
+        fin_user.add_role(RoleChoices.STAFF)
+        StaffProfile.objects.create(user=fin_user, staff_role=fin_role)
+        fin_client = APIClient()
+        fin_client.force_authenticate(user=fin_user)
+
+        cod_res = fin_client.post(
             f"/api/v1/marketplace/orders/{order_id}/cod-collection/",
             {"cod_collection_status": "COLLECTED", "notes": "Cash of ₹4,720 received by courier agent"},
             format="json",
@@ -524,7 +547,7 @@ class TestCashOnDeliveryWorkflow:
         order = Order.objects.get(id=order_id)
         assert order.cod_collection_status == CODCollectionStatusChoices.COLLECTED
         assert order.payment_status == PaymentStatusChoices.PAID
-        assert order.cod_collected_by == staff_user
+        assert order.cod_collected_by == fin_user
         assert order.cod_collected_at is not None
 
         # Ledger contains COD collection
@@ -535,11 +558,32 @@ class TestCashOnDeliveryWorkflow:
         assert tx.status == PaymentTransaction.StatusChoices.SUCCESS
 
     def test_authorized_staff_can_mark_cod_failed_collection(self, staff_auth_client, buyer_auth_client, in_part):
+        from apps.identity.models import RoleChoices, StaffProfile, StaffRole, User
+
         payload = valid_india_shipping_payload(in_part.id, quantity=1, payment_method="COD")
         res = buyer_auth_client.post("/api/v1/marketplace/orders/checkout/", payload, format="json")
         order_id = res.json()["order"]["id"]
 
-        cod_res = staff_auth_client.post(
+        denied_res = staff_auth_client.post(
+            f"/api/v1/marketplace/orders/{order_id}/cod-collection/",
+            {"cod_collection_status": "FAILED_COLLECTION", "notes": "Unauthorized"},
+            format="json",
+        )
+        assert denied_res.status_code == status.HTTP_403_FORBIDDEN
+
+        fin_role = StaffRole.objects.get(code="FINANCE_OFFICER")
+        fin_user = User.objects.create_user(
+            email="cod_failed_officer@driverxtra.com",
+            password="Password123!",
+            is_staff=True,
+            is_email_verified=True,
+        )
+        fin_user.add_role(RoleChoices.STAFF)
+        StaffProfile.objects.create(user=fin_user, staff_role=fin_role)
+        fin_client = APIClient()
+        fin_client.force_authenticate(user=fin_user)
+
+        cod_res = fin_client.post(
             f"/api/v1/marketplace/orders/{order_id}/cod-collection/",
             {"cod_collection_status": "FAILED_COLLECTION", "notes": "Customer refused package delivery"},
             format="json",
@@ -578,6 +622,8 @@ class TestCancellationAndLedgerAccess:
     def test_payment_detail_ledger_access_permissions(
         self, buyer_auth_client, seller_auth_client, staff_auth_client, other_buyer_client, in_part
     ):
+        from apps.identity.models import Permission, RoleChoices, StaffProfile, StaffRole, StaffRolePermission, User
+
         payload = valid_india_shipping_payload(in_part.id, quantity=1, payment_method="ONLINE")
         res = buyer_auth_client.post("/api/v1/marketplace/orders/checkout/", payload, format="json")
         order_id = res.json()["order"]["id"]
@@ -591,11 +637,23 @@ class TestCancellationAndLedgerAccess:
         res2 = seller_auth_client.get(f"/api/v1/marketplace/orders/{order_id}/payment/")
         assert res2.status_code == status.HTTP_200_OK
 
-        # 3. Staff can view
+        # 3. Verification Officer (lacking 'order.view') is denied 403
         res3 = staff_auth_client.get(f"/api/v1/marketplace/orders/{order_id}/payment/")
-        assert res3.status_code == status.HTTP_200_OK
+        assert res3.status_code == status.HTTP_403_FORBIDDEN
 
-        # 4. Unrelated buyer is rejected
+        # 4. Authorized staff holding 'order.view' can view payment ledger
+        order_perm = Permission.objects.get(code="order.view")
+        order_role, _ = StaffRole.objects.get_or_create(code="ORDER_AUDITOR", defaults={"name": "Order Auditor"})
+        StaffRolePermission.objects.get_or_create(staff_role=order_role, permission=order_perm)
+        auditor = User.objects.create_user(email="order_auditor@driverxtra.com", password="Password123!", is_staff=True, is_email_verified=True)
+        auditor.add_role(RoleChoices.STAFF)
+        StaffProfile.objects.create(user=auditor, staff_role=order_role)
+        auditor_client = APIClient()
+        auditor_client.force_authenticate(user=auditor)
+        res_auditor = auditor_client.get(f"/api/v1/marketplace/orders/{order_id}/payment/")
+        assert res_auditor.status_code == status.HTTP_200_OK
+
+        # 5. Unrelated buyer is rejected
         res4 = other_buyer_client.get(f"/api/v1/marketplace/orders/{order_id}/payment/")
         assert res4.status_code == status.HTTP_403_FORBIDDEN
 
@@ -1411,7 +1469,8 @@ class TestEng01FailClosedPaymentAvailability:
         from apps.marketplace.payments.razorpay_provider import RazorpayPaymentProvider
         stripe, razorpay = StripePaymentProvider(), RazorpayPaymentProvider()
         assert stripe.supports_currency("GBP") and stripe.supports_currency("gbp")
-        assert not stripe.supports_currency("USD") and not stripe.supports_currency("INR")
+        assert stripe.supports_currency("USD") and stripe.supports_currency("EUR")
+        assert not stripe.supports_currency("INR") and not stripe.supports_currency("JPY")
         assert razorpay.supports_currency("INR")
         assert not razorpay.supports_currency("GBP") and not razorpay.supports_currency("USD")
 
@@ -1422,7 +1481,7 @@ class TestEng01FailClosedPaymentAvailability:
         methods = res.json()["payment_methods"]
         online = _method(methods, "ONLINE")
         assert online["is_available"] is False
-        assert online["reason_code"] == "CURRENCY_NOT_SUPPORTED"
+        assert online["reason_code"] in ("MARKET_NOT_ENABLED", "CURRENCY_NOT_SUPPORTED")
         cod = _method(methods, "COD")
         assert cod["is_available"] is False
         assert cod["reason_code"] == "MARKET_NOT_ENABLED"

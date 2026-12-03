@@ -4,6 +4,10 @@ import React, { useState, useEffect, useCallback } from "react";
 import Image from "next/image";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
 import {
+  getMarketplaceReviewPermissions,
+  resolveMarketplaceReviewQueue,
+} from "@/lib/rbac-view-permissions";
+import {
   api,
   resolveMediaUrl,
   MarketplaceVehicleListing,
@@ -41,16 +45,18 @@ export default function AdminMarketplaceReviewView({
   initialPartId,
 }: AdminMarketplaceReviewViewProps = {}) {
   const { user } = useAuth();
-  const hasCatalogueManage = Boolean(
-    user?.is_superuser ||
-    user?.activeRole === "ADMIN" ||
-    user?.rawRoles?.includes("ADMIN") ||
-    user?.permissions?.includes("catalogue.manage")
-  );
+  const reviewPerms = getMarketplaceReviewPermissions(user);
+  const {
+    hasListingReview,
+    hasReviewModerate,
+    hasCatalogueManage,
+    firstAllowedQueue,
+  } = reviewPerms;
 
-  const [activeQueue, setActiveQueue] = useState<
+  const [requestedQueue, setActiveQueue] = useState<
     "vehicles" | "parts" | "applications" | "photo_proposals" | "reviews"
-  >("vehicles");
+  >(firstAllowedQueue);
+  const activeQueue = resolveMarketplaceReviewQueue(requestedQueue, reviewPerms);
   const [statusFilter, setStatusFilter] = useState<string>("PENDING_APPROVAL");
 
   // Queues
@@ -236,30 +242,27 @@ export default function AdminMarketplaceReviewView({
     const loadQueue = async () => {
       try {
         if (activeQueue === "vehicles") {
+          if (!hasListingReview) return;
           const data = await api.marketplace.listAdminVehicles(
             statusFilter === "ALL" ? undefined : statusFilter
           );
           if (!ignore) setVehicles(data);
         } else if (activeQueue === "parts") {
+          if (!hasListingReview) return;
           const data = await api.marketplace.listAdminParts(
             statusFilter === "ALL" ? undefined : statusFilter
           );
           if (!ignore) setParts(data);
         } else if (activeQueue === "applications") {
-          if (hasCatalogueManage) {
-            const data = await api.catalogue.listApplications(resolveCatalogueStatus(statusFilter));
-            if (!ignore) setApplications(data);
-          } else if (!ignore) {
-            setActiveQueue("vehicles");
-          }
+          if (!hasCatalogueManage) return;
+          const data = await api.catalogue.listApplications(resolveCatalogueStatus(statusFilter));
+          if (!ignore) setApplications(data);
         } else if (activeQueue === "photo_proposals") {
-          if (hasCatalogueManage) {
-            const data = await api.catalogue.listPhotoProposals(resolveCatalogueStatus(statusFilter));
-            if (!ignore) setPhotoProposals(data);
-          } else if (!ignore) {
-            setActiveQueue("vehicles");
-          }
+          if (!hasCatalogueManage) return;
+          const data = await api.catalogue.listPhotoProposals(resolveCatalogueStatus(statusFilter));
+          if (!ignore) setPhotoProposals(data);
         } else if (activeQueue === "reviews") {
+          if (!hasReviewModerate) return;
           if (reviewsSubTab === "reviews") {
             const params: { status?: string; search?: string } = {};
             if (reviewStatusFilter !== "ALL") params.status = reviewStatusFilter;
@@ -281,11 +284,11 @@ export default function AdminMarketplaceReviewView({
     return () => {
       ignore = true;
     };
-  }, [activeQueue, statusFilter, reviewsSubTab, reviewStatusFilter, reportStatusFilter, reviewSearch, hasCatalogueManage]);
+  }, [activeQueue, statusFilter, reviewsSubTab, reviewStatusFilter, reportStatusFilter, reviewSearch, hasListingReview, hasCatalogueManage, hasReviewModerate]);
 
   // Handle external navigation (from Global Search) to a specific admin vehicle review item
   useEffect(() => {
-    if (!initialVehicleId) return;
+    if (!initialVehicleId || !hasListingReview) return;
     api.marketplace
       .listAdminVehicles()
       .then((list) => {
@@ -294,11 +297,11 @@ export default function AdminMarketplaceReviewView({
         if (match) setInspectVehicle(match);
       })
       .catch(console.error);
-  }, [initialVehicleId]);
+  }, [initialVehicleId, hasListingReview]);
 
   // Handle external navigation (from Global Search) to a specific admin part review item
   useEffect(() => {
-    if (!initialPartId) return;
+    if (!initialPartId || !hasListingReview) return;
     api.marketplace
       .listAdminParts()
       .then((list) => {
@@ -307,7 +310,7 @@ export default function AdminMarketplaceReviewView({
         if (match) setInspectPart(match);
       })
       .catch(console.error);
-  }, [initialPartId]);
+  }, [initialPartId, hasListingReview]);
 
   const handleExecuteReview = async () => {
     if (!reviewAction) return;
@@ -408,28 +411,32 @@ export default function AdminMarketplaceReviewView({
 
         {/* Queue Selector */}
         <div className="flex flex-wrap p-1 bg-slate-950/80 rounded-2xl border border-slate-800 self-start md:self-auto gap-1">
-          <button
-            onClick={() => setActiveQueue("vehicles")}
-            className={`flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
-              activeQueue === "vehicles"
-                ? "bg-amber-500 text-slate-950 shadow-md"
-                : "text-slate-400 hover:text-white"
-            }`}
-          >
-            <Car className="w-3.5 h-3.5" />
-            <span>Vehicles ({vehicles.length})</span>
-          </button>
-          <button
-            onClick={() => setActiveQueue("parts")}
-            className={`flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
-              activeQueue === "parts"
-                ? "bg-amber-500 text-slate-950 shadow-md"
-                : "text-slate-400 hover:text-white"
-            }`}
-          >
-            <Wrench className="w-3.5 h-3.5" />
-            <span>Spare Parts ({parts.length})</span>
-          </button>
+          {hasListingReview && (
+            <>
+              <button
+                onClick={() => setActiveQueue("vehicles")}
+                className={`flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
+                  activeQueue === "vehicles"
+                    ? "bg-amber-500 text-slate-950 shadow-md"
+                    : "text-slate-400 hover:text-white"
+                }`}
+              >
+                <Car className="w-3.5 h-3.5" />
+                <span>Vehicles ({vehicles.length})</span>
+              </button>
+              <button
+                onClick={() => setActiveQueue("parts")}
+                className={`flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
+                  activeQueue === "parts"
+                    ? "bg-amber-500 text-slate-950 shadow-md"
+                    : "text-slate-400 hover:text-white"
+                }`}
+              >
+                <Wrench className="w-3.5 h-3.5" />
+                <span>Spare Parts ({parts.length})</span>
+              </button>
+            </>
+          )}
           {hasCatalogueManage && (
             <>
               <button
@@ -456,17 +463,19 @@ export default function AdminMarketplaceReviewView({
               </button>
             </>
           )}
-          <button
-            onClick={() => setActiveQueue("reviews")}
-            className={`flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
-              activeQueue === "reviews"
-                ? "bg-amber-500 text-slate-950 shadow-md"
-                : "text-slate-400 hover:text-white"
-            }`}
-          >
-            <Star className="w-3.5 h-3.5" />
-            <span>Reviews & Reports ({adminReviews.length + adminReports.length})</span>
-          </button>
+          {hasReviewModerate && (
+            <button
+              onClick={() => setActiveQueue("reviews")}
+              className={`flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
+                activeQueue === "reviews"
+                  ? "bg-amber-500 text-slate-950 shadow-md"
+                  : "text-slate-400 hover:text-white"
+              }`}
+            >
+              <Star className="w-3.5 h-3.5" />
+              <span>Reviews & Reports ({adminReviews.length + adminReports.length})</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -477,8 +486,8 @@ export default function AdminMarketplaceReviewView({
             <span className="text-xs font-bold text-slate-600">Filter Queue:</span>
             <button
               onClick={() => {
-                if (activeQueue === "vehicles") fetchVehicles();
-                else if (activeQueue === "parts") fetchParts();
+                if (activeQueue === "vehicles") { if (hasListingReview) fetchVehicles(); }
+                else if (activeQueue === "parts") { if (hasListingReview) fetchParts(); }
                 else if (activeQueue === "applications") { if (hasCatalogueManage) fetchApplications(); }
                 else if (activeQueue === "photo_proposals") { if (hasCatalogueManage) fetchPhotoProposals(); }
               }}
@@ -631,7 +640,7 @@ export default function AdminMarketplaceReviewView({
                   className="bg-white rounded-3xl p-5 border border-slate-200 shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-4"
                 >
                   <div className="space-y-1">
-                    <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2">
                       <span className="text-[11px] font-bold text-amber-600">
                         {v.year} · {v.make_name} {v.model_name}
                       </span>
@@ -709,7 +718,7 @@ export default function AdminMarketplaceReviewView({
                   className="bg-white rounded-3xl p-5 border border-slate-200 shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-4"
                 >
                   <div className="space-y-1">
-                    <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2">
                       <span className="text-[11px] font-bold text-slate-700 bg-slate-100 px-2 py-0.5 rounded-full">
                         {p.brand}
                       </span>
@@ -799,7 +808,7 @@ export default function AdminMarketplaceReviewView({
                       )}
                     </div>
                     <div className="space-y-1">
-                      <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2">
                         <span className="text-[11px] font-bold text-amber-600 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
                           {app.make_name || "Custom Make"}
                         </span>
@@ -875,7 +884,7 @@ export default function AdminMarketplaceReviewView({
                       <Image src={resolveMediaUrl(prop.proposed_image_url)} alt="Proposed" width={80} height={64} unoptimized className="w-full h-full object-cover" />
                     </div>
                     <div className="space-y-1">
-                      <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2">
                         <span className="text-[11px] font-bold text-slate-700 bg-slate-100 px-2 py-0.5 rounded-full">
                           {prop.make_name || "Catalogue Model"}
                         </span>
@@ -1002,6 +1011,7 @@ export default function AdminMarketplaceReviewView({
                       </div>
 
                       {/* Admin Moderation Actions */}
+                      {hasReviewModerate && (
                       <div className="flex items-center gap-1.5">
                         {rev.status !== "APPROVED" && (
                           <button
@@ -1051,6 +1061,7 @@ export default function AdminMarketplaceReviewView({
                           <span>Delete</span>
                         </button>
                       </div>
+                      )}
                     </div>
 
                     {/* Headline & Comment */}
@@ -1134,8 +1145,8 @@ export default function AdminMarketplaceReviewView({
                       </div>
 
                       {/* Report Resolution Actions */}
-                      {rep.status === "PENDING" && (
-                        <div className="flex items-center gap-2">
+                      {hasReviewModerate && rep.status === "PENDING" && (
+              <div className="flex items-center gap-2">
                           <button
                             onClick={() => {
                               setSelectedReportForAction({ report: rep, action: "DISMISS" });
@@ -1736,6 +1747,7 @@ export default function AdminMarketplaceReviewView({
                 </div>
               )}
 
+              {(inspectApplication || inspectPhotoProposal ? hasCatalogueManage : hasListingReview) && (
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -1791,6 +1803,7 @@ export default function AdminMarketplaceReviewView({
                   <span>Reject</span>
                 </button>
               </div>
+              )}
 
               {(reviewAction === "REJECT" || reviewAction === "REQUEST_CHANGES") && (
                 <div className="space-y-1 text-xs">

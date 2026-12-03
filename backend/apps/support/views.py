@@ -43,6 +43,8 @@ logger = logging.getLogger(__name__)
 def _is_platform_admin(user) -> bool:
     if not user or not user.is_authenticated:
         return False
+    if hasattr(user, 'is_effective_admin'):
+        return bool(user.is_effective_admin)
     return bool(user.is_superuser or user.has_role(RoleChoices.ADMIN))
 
 

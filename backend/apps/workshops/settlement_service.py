@@ -273,6 +273,7 @@ class WorkOrderSettlementService:
             "outstanding_balance": str(outstanding),
             "currency": currency,
             "payment_session": session,
+            "checkout_url": session.get("checkout_url"),
         }
 
     @classmethod
@@ -296,6 +297,12 @@ class WorkOrderSettlementService:
         if work_order.buyer_id != actor.id and not (actor.is_staff or actor.is_superuser):
             raise DjangoValidationError("Only the authorized buyer can verify payment for this work order.")
 
+        client_session_id = (
+            payload.get('session_id')
+            or payload.get('checkout_session_id')
+            or ''
+        ).strip()
+
         client_payment_id = (
             payload.get('razorpay_payment_id')
             or payload.get('payment_intent_id')
@@ -307,6 +314,7 @@ class WorkOrderSettlementService:
         client_order_id = (
             payload.get('razorpay_order_id')
             or payload.get('provider_order_id')
+            or client_session_id
             or ''
         ).strip()
 
@@ -320,6 +328,18 @@ class WorkOrderSettlementService:
                 logger.info(
                     "Payment %s for WorkOrder %s already verified. Returning idempotent state.",
                     client_payment_id,
+                    work_order.work_order_number,
+                )
+                return work_order, existing_success
+        elif client_session_id:
+            existing_success = work_order.payments.filter(
+                provider_order_id=client_session_id,
+                status=WorkOrderPaymentStatusChoices.SUCCESS,
+            ).first()
+            if existing_success:
+                logger.info(
+                    "Payment session %s for WorkOrder %s already verified. Returning idempotent state.",
+                    client_session_id,
                     work_order.work_order_number,
                 )
                 return work_order, existing_success
@@ -759,11 +779,22 @@ class WorkOrderSettlementService:
             data_obj = payload.get('data', {}).get('object', {})
             payment_order_id = data_obj.get('id', '')
             payment_id = data_obj.get('payment_intent') or data_obj.get('id', '')
+            metadata = data_obj.get('metadata', {}) or {}
+            client_ref = data_obj.get('client_reference_id') or metadata.get('order_number') or metadata.get('work_order_number')
 
         # Locate payment in ledger
         payment = WorkOrderPayment.objects.filter(
-            models.Q(provider_order_id=payment_order_id) | models.Q(provider_payment_id=payment_id)
+            models.Q(provider_order_id=payment_order_id) |
+            models.Q(provider_payment_id=payment_id) |
+            models.Q(provider_order_id=payment_id)
         ).first()
+
+        if not payment and p_name == 'STRIPE' and client_ref:
+            payment = WorkOrderPayment.objects.filter(
+                models.Q(work_order__work_order_number=client_ref) |
+                models.Q(payment_number=client_ref),
+                status=WorkOrderPaymentStatusChoices.PENDING,
+            ).order_by('-created_at').first()
 
         if not payment:
             webhook_record.processed = True

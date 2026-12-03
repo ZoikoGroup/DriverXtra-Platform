@@ -428,7 +428,12 @@ class PaymentService:
         return methods
 
     @classmethod
-    def create_payment_session(cls, order: Order) -> Dict[str, Any]:
+    def create_payment_session(
+        cls,
+        order: Order,
+        return_url: Optional[str] = None,
+        cancel_url: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Initiates an authoritative payment session/order with the provider.
         """
@@ -470,7 +475,11 @@ class PaymentService:
             }
 
         provider = cls.get_provider_for_order(order)
-        session_data = provider.create_payment_session(order)
+        session_data = provider.create_payment_session(
+            order,
+            return_url=return_url,
+            cancel_url=cancel_url,
+        )
         session_data["expires_at"] = expires_at.isoformat()
         session_data["expires_in_seconds"] = remaining_seconds
         session_data["is_expired"] = False
@@ -816,13 +825,30 @@ class PaymentService:
                 pi_id = data_obj.get('payment_intent')
             else:
                 metadata = data_obj.get('metadata', {})
-                order_number = metadata.get('order_number')
-                pi_id = data_obj.get('id')
+                order_number = metadata.get('order_number') or data_obj.get('client_reference_id')
+                pi_id = data_obj.get('payment_intent') or (data_obj.get('id') if str(data_obj.get('id', '')).startswith('pi_') else None)
+
+            cs_id = data_obj.get('id') if str(data_obj.get('id', '')).startswith('cs_') else None
 
             if order_number:
                 order = Order.objects.filter(order_number=order_number).first()
+                if not order and len(str(order_number)) == 36:
+                    try:
+                        order = Order.objects.filter(id=order_number).first()
+                    except Exception:
+                        pass
+            if not order and cs_id:
+                order = Order.objects.filter(payment_reference=cs_id).first()
+                if not order:
+                    tx = PaymentTransaction.objects.filter(provider_order_id=cs_id).select_related('order').first()
+                    if tx:
+                        order = tx.order
             if not order and pi_id:
                 order = Order.objects.filter(payment_reference=pi_id).first()
+                if not order:
+                    tx = PaymentTransaction.objects.filter(provider_transaction_id=pi_id).select_related('order').first()
+                    if tx:
+                        order = tx.order
             if not order and refund_obj:
                 order = refund_obj.order
 
@@ -980,7 +1006,7 @@ class PaymentService:
                         }
                 elif locked_order and p_name == 'STRIPE':
                     data_obj = payload.get('data', {}).get('object', {})
-                    wb_amount_pence = data_obj.get('amount')
+                    wb_amount_pence = data_obj.get('amount_total') if data_obj.get('amount_total') is not None else data_obj.get('amount')
                     wb_currency = data_obj.get('currency')
                     if wb_amount_pence is not None:
                         expected_pence = int(round(Decimal(str(locked_order.total_amount)) * 100))
@@ -1007,13 +1033,24 @@ class PaymentService:
                     locked_order.paid_at = timezone.now()
                     if locked_order.status == OrderStatusChoices.PENDING_CONFIRMATION:
                         locked_order.status = OrderStatusChoices.CONFIRMED
-                    locked_order.save(update_fields=['payment_status', 'paid_at', 'status', 'updated_at'])
+
+                    # Record transaction identifiers
+                    stripe_pi = None
+                    stripe_cs = None
+                    if p_name == 'STRIPE':
+                        data_obj = payload.get('data', {}).get('object', {})
+                        stripe_pi = data_obj.get('payment_intent') or (data_obj.get('id') if str(data_obj.get('id', '')).startswith('pi_') else None)
+                        stripe_cs = data_obj.get('id') if str(data_obj.get('id', '')).startswith('cs_') else None
+                        if stripe_pi and (not locked_order.payment_reference or locked_order.payment_reference.startswith('cs_')):
+                            locked_order.payment_reference = stripe_pi
+
+                    locked_order.save(update_fields=['payment_status', 'paid_at', 'status', 'payment_reference', 'updated_at'])
 
                     # Avoid duplicate SUCCESS transactions if one already exists for this event_id
                     existing_success = PaymentTransaction.objects.filter(
                         order=locked_order,
                         status=PaymentTransaction.StatusChoices.SUCCESS,
-                        provider_transaction_id=event_id,
+                        provider_transaction_id=stripe_pi or event_id,
                     ).first()
                     if not existing_success:
                         PaymentTransaction.objects.create(
@@ -1023,8 +1060,8 @@ class PaymentService:
                             amount=locked_order.total_amount,
                             currency=locked_order.currency,
                             status=PaymentTransaction.StatusChoices.SUCCESS,
-                            provider_transaction_id=event_id,
-                            provider_order_id=locked_order.payment_reference,
+                            provider_transaction_id=stripe_pi or event_id,
+                            provider_order_id=stripe_cs or locked_order.payment_reference or '',
                             raw_response=payload,
                         )
                     settled_this_request = True
@@ -1051,25 +1088,16 @@ class PaymentService:
                         raw_response=payload,
                     )
 
-            # Process Cancellation Event
+            # Process Cancellation / Expiration Event
             elif event_type in (
                 'payment_intent.canceled',
                 'order.cancelled',
+                'checkout.session.expired',
             ):
                 if locked_order and locked_order.payment_status != PaymentStatusChoices.PAID:
-                    locked_order.payment_status = PaymentStatusChoices.CANCELLED
-                    locked_order.save(update_fields=['payment_status', 'updated_at'])
-
-                    PaymentTransaction.objects.create(
+                    cls.cancel_unpaid_order(
                         order=locked_order,
-                        transaction_type=PaymentTransaction.TransactionTypeChoices.PAYMENT,
-                        provider=p_name,
-                        amount=locked_order.total_amount,
-                        currency=locked_order.currency,
-                        status=PaymentTransaction.StatusChoices.CANCELLED,
-                        provider_transaction_id=event_id,
-                        provider_order_id=locked_order.payment_reference,
-                        raw_response=payload,
+                        reason=f"Payment session cancelled or expired via webhook ({event_type}: {event_id}).",
                     )
 
             # Process Refund Events
@@ -1411,13 +1439,18 @@ class PaymentService:
         if order.payment_method != PaymentMethodChoices.COD:
             return False, f"Order {order.order_number} is an online payment order, not Cash on Delivery.", {}
 
-        # Permission check
-        is_authorized = (
-            actor.is_staff
-            or actor.is_superuser
-            or actor.has_role('STAFF')
-            or actor.has_role('ADMIN')
-            or actor.has_permission('finance.payout')
+        # Permission check: effective platform admin or Finance Officer ('finance.payout')
+        is_authorized = bool(
+            actor
+            and getattr(actor, 'is_authenticated', False)
+            and (
+                getattr(actor, 'is_effective_admin', False)
+                or (
+                    getattr(actor, 'is_platform_staff', False)
+                    and hasattr(actor, 'has_permission')
+                    and actor.has_permission('finance.payout')
+                )
+            )
         )
         if not is_authorized:
             return False, "Permission denied: Only authorized operations staff can update COD collection status.", {}

@@ -128,14 +128,41 @@ class OrganisationSerializer(serializers.ModelSerializer):
         return sub.gst_state_code if sub else None
 
     def validate_type(self, value):
-        if value == OrganisationTypeChoices.INTERNAL_OPS:
-            request = self.context.get('request')
-            user = request.user if request else None
-            is_admin = user and (user.is_superuser or user.has_role('ADMIN'))
-            if not is_admin:
-                from rest_framework.exceptions import PermissionDenied
-                raise PermissionDenied("Only platform administrators may create Internal Operations organisations.")
+        request = self.context.get('request')
+        user = request.user if request else None
+        is_admin = bool(
+            user
+            and getattr(user, 'is_authenticated', False)
+            and getattr(user, 'is_effective_admin', False)
+        )
+        instance = getattr(self, 'instance', None)
+        if instance is not None and instance.type != value and not is_admin:
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied("Only platform administrators may change an organisation's type.")
+        if value == OrganisationTypeChoices.INTERNAL_OPS and not is_admin:
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied("Only platform administrators may create Internal Operations organisations.")
+        if value == OrganisationTypeChoices.FI_PARTNER and not is_admin:
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied(
+                "Finance & Insurance Partner organisations can only be provisioned through approved onboarding."
+            )
         return value
+
+    def update(self, instance, validated_data):
+        request = self.context.get('request')
+        user = request.user if request else None
+        is_admin = bool(
+            user
+            and getattr(user, 'is_authenticated', False)
+            and getattr(user, 'is_effective_admin', False)
+        )
+        if instance.type == OrganisationTypeChoices.FI_PARTNER and not is_admin:
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied(
+                "External F&I Partner organisations cannot be modified via generic organisation endpoints."
+            )
+        return super().update(instance, validated_data)
 
     def validate(self, attrs):
         instance = getattr(self, 'instance', None)

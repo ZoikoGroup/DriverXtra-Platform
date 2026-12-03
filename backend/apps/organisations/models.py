@@ -21,6 +21,7 @@ class OrganisationTypeChoices(models.TextChoices):
     DEALER_GROUP = 'DEALER_GROUP', 'Dealer Group'
     WORKSHOP = 'WORKSHOP', 'Workshop'
     FLEET_OPERATOR = 'FLEET_OPERATOR', 'Fleet Operator'
+    FI_PARTNER = 'FI_PARTNER', 'Finance & Insurance Partner'
     INTERNAL_OPS = 'INTERNAL_OPS', 'Internal Operations'
 
 

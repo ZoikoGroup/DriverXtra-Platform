@@ -13,7 +13,7 @@ from apps.workshops.models import (
     WorkshopProfile,
     SenderTypeChoices,
 )
-from apps.workshops.permissions import is_workshop_staff_or_admin
+from apps.workshops.permissions import is_effective_platform_admin, is_workshop_staff_or_admin
 
 logger = logging.getLogger(__name__)
 
@@ -23,11 +23,11 @@ def check_user_can_access_conversation(user, conversation: WorkshopConversation)
     Check if the user is a permitted participant:
     - The booking customer (buyer)
     - Workshop staff/admin/owner of the workshop
-    - Platform administrator / superuser
+    - Effective platform administrator or staff with 'workshop.oversight'
     """
     if not (user and user.is_authenticated):
         return False
-    if user.is_superuser:
+    if is_effective_platform_admin(user):
         return True
     if user.id == conversation.buyer_id:
         return True
@@ -43,7 +43,7 @@ def get_or_create_conversation_for_booking(booking: WorkshopBooking, user) -> Wo
         raise PermissionDenied("Authentication required to access conversation.")
 
     is_buyer = (user.id == booking.buyer_id)
-    is_staff = is_workshop_staff_or_admin(user, booking.workshop) or user.is_superuser
+    is_staff = is_workshop_staff_or_admin(user, booking.workshop) or is_effective_platform_admin(user)
     if not (is_buyer or is_staff):
         raise PermissionDenied("You are not authorized to access conversations for this booking.")
 

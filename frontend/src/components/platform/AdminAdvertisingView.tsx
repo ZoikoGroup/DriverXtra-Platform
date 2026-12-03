@@ -19,15 +19,9 @@ import {
   TrendingUp,
   Pause,
   Loader2,
-  Layers,
-  Building2,
-  Mail,
   User,
   X,
   Check,
-  FileText,
-  HelpCircle,
-  ChevronRight,
   RefreshCw,
 } from "lucide-react";
 

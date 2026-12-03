@@ -47,6 +47,19 @@ def log_catalogue_audit(request, event_type: str, action: str, resource_type: st
     )
 
 
+def _is_catalogue_reviewer(user) -> bool:
+    """Catalogue draft/inactive reads require effective ADMIN or 'catalogue.manage'."""
+    if not (user and user.is_authenticated):
+        return False
+    if getattr(user, 'is_effective_admin', False):
+        return True
+    return bool(
+        getattr(user, 'is_platform_staff', False)
+        and hasattr(user, 'has_permission')
+        and user.has_permission('catalogue.manage')
+    )
+
+
 class VehicleMakeListCreateView(generics.ListCreateAPIView):
     """List vehicle makes (public/auth) or add a make (staff with catalogue.manage).
 
@@ -83,8 +96,7 @@ class VehicleMakeDetailView(generics.RetrieveUpdateAPIView):
     lookup_field = 'id'
 
     def get_queryset(self):
-        user = self.request.user
-        if user and user.is_authenticated and (user.is_staff or user.has_role('ADMIN')):
+        if _is_catalogue_reviewer(self.request.user):
             return VehicleMake.objects.all().prefetch_related('models')
         return VehicleMake.objects.filter(is_active=True).prefetch_related('models')
 
@@ -154,8 +166,7 @@ class VehicleModelDetailView(generics.RetrieveUpdateAPIView):
     lookup_field = 'id'
 
     def get_queryset(self):
-        user = self.request.user
-        if user and user.is_authenticated and (user.is_staff or user.has_role('ADMIN')):
+        if _is_catalogue_reviewer(self.request.user):
             return VehicleModel.objects.all().select_related('make').prefetch_related('variants')
         return VehicleModel.objects.filter(is_active=True).select_related('make').prefetch_related('variants')
 
@@ -228,8 +239,7 @@ class VehicleVariantDetailView(generics.RetrieveUpdateAPIView):
     lookup_field = 'id'
 
     def get_queryset(self):
-        user = self.request.user
-        if user and user.is_authenticated and (user.is_staff or user.has_role('ADMIN')):
+        if _is_catalogue_reviewer(self.request.user):
             return VehicleVariant.objects.all().select_related('model', 'model__make')
         return VehicleVariant.objects.filter(is_active=True).select_related('model', 'model__make')
 
@@ -298,8 +308,7 @@ class PartCategoryDetailView(generics.RetrieveUpdateAPIView):
     lookup_field = 'id'
 
     def get_queryset(self):
-        user = self.request.user
-        if user and user.is_authenticated and (user.is_staff or user.has_role('ADMIN')):
+        if _is_catalogue_reviewer(self.request.user):
             return PartCategory.objects.all().select_related('parent')
         return PartCategory.objects.filter(is_active=True).select_related('parent')
 
@@ -384,8 +393,7 @@ class PartDetailView(generics.RetrieveUpdateAPIView):
     lookup_field = 'id'
 
     def get_queryset(self):
-        user = self.request.user
-        if user and user.is_authenticated and (user.is_staff or user.has_role('ADMIN')):
+        if _is_catalogue_reviewer(self.request.user):
             return Part.objects.all().select_related('category').prefetch_related('compatibilities')
         return Part.objects.filter(is_active=True).select_related('category').prefetch_related('compatibilities')
 
@@ -560,12 +568,7 @@ class VehicleCatalogueApplicationListCreateView(generics.ListCreateAPIView):
         qs = VehicleCatalogueApplication.objects.select_related(
             'seller', 'make', 'reviewed_by', 'created_model', 'created_variant'
         )
-        is_reviewer = (
-            user.is_staff
-            or user.has_role('ADMIN')
-            or user.has_role('MARKETPLACE_ADMIN')
-            or user.has_role('STAFF')
-        )
+        is_reviewer = _is_catalogue_reviewer(user)
         if not is_reviewer:
             qs = qs.filter(seller=user)
 
@@ -600,12 +603,7 @@ class VehicleCatalogueApplicationDetailView(generics.RetrieveAPIView):
         qs = VehicleCatalogueApplication.objects.select_related(
             'seller', 'make', 'reviewed_by', 'created_model', 'created_variant'
         )
-        is_reviewer = (
-            user.is_staff
-            or user.has_role('ADMIN')
-            or user.has_role('MARKETPLACE_ADMIN')
-            or user.has_role('STAFF')
-        )
+        is_reviewer = _is_catalogue_reviewer(user)
         if not is_reviewer:
             qs = qs.filter(seller=user)
         return qs
@@ -756,12 +754,7 @@ class CataloguePhotoProposalListCreateView(generics.ListCreateAPIView):
         qs = CataloguePhotoProposal.objects.select_related(
             'seller', 'model', 'model__make', 'reviewed_by'
         )
-        is_reviewer = (
-            user.is_staff
-            or user.has_role('ADMIN')
-            or user.has_role('MARKETPLACE_ADMIN')
-            or user.has_role('STAFF')
-        )
+        is_reviewer = _is_catalogue_reviewer(user)
         if not is_reviewer:
             qs = qs.filter(seller=user)
 
@@ -796,12 +789,7 @@ class CataloguePhotoProposalDetailView(generics.RetrieveAPIView):
         qs = CataloguePhotoProposal.objects.select_related(
             'seller', 'model', 'model__make', 'reviewed_by'
         )
-        is_reviewer = (
-            user.is_staff
-            or user.has_role('ADMIN')
-            or user.has_role('MARKETPLACE_ADMIN')
-            or user.has_role('STAFF')
-        )
+        is_reviewer = _is_catalogue_reviewer(user)
         if not is_reviewer:
             qs = qs.filter(seller=user)
         return qs

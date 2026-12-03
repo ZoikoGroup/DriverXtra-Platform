@@ -316,6 +316,24 @@ def test_workshop_owner_can_list_settlements_and_summary_metrics(db, owner_user,
     assert len(data['results']) == 3
 
 
+def test_workshop_settlement_list_provides_unique_stable_work_order_identifiers(
+    db, owner_user, workshop_profile, sample_work_orders
+):
+    client = APIClient()
+    client.force_authenticate(user=owner_user)
+
+    response = client.get('/api/v1/workshops/manage/settlements/')
+    assert response.status_code == status.HTTP_200_OK
+    results = response.data['results']
+    assert len(results) == 3
+
+    row_ids = [row['id'] for row in results]
+    work_order_ids = [row['work_order_id'] for row in results]
+    assert all(work_order_ids)
+    assert work_order_ids == row_ids
+    assert len(set(work_order_ids)) == len(results)
+
+
 def test_workshop_owner_settlement_status_filtering(db, owner_user, workshop_profile, sample_work_orders):
     client = APIClient()
     client.force_authenticate(user=owner_user)

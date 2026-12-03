@@ -9,13 +9,25 @@ from rest_framework.exceptions import AuthenticationFailed
 from rest_framework_simplejwt.tokens import RefreshToken, TokenError
 from rest_framework_simplejwt.serializers import TokenRefreshSerializer
 from rest_framework_simplejwt.settings import api_settings
-from .models import User, UserRole, RoleChoices, AccountStatusChoices
-from .authentication import stamp_session_version, session_version_matches, SESSION_REVOKED_MESSAGE
+from .models import User, UserRole, RoleChoices, AccountStatusChoices, DeliveryAddress, AddressLabelChoices
+from .authentication import (
+    stamp_session_version,
+    session_version_matches,
+    SESSION_REVOKED_MESSAGE,
+    requires_mfa_for_token,
+    token_has_verified_mfa,
+    issue_jwt_pair_for_user,
+    MFA_VERIFIED_CLAIM,
+    MFA_REQUIRED_MESSAGE,
+)
+from .security import verify_and_consume_recovery_code
 
 
 RESTRICTED_PUBLIC_ROLES = {
     RoleChoices.ADMIN,
     RoleChoices.STAFF,
+    RoleChoices.FI_PARTNER,
+    'PARTNER',
     'MARKETPLACE_ADMIN',
     'OPERATIONS',
     'DISPUTE_ANALYST',
@@ -91,6 +103,16 @@ class UserRegistrationSerializer(serializers.ModelSerializer):
 
         return [RoleChoices.BUYER]
 
+    def validate(self, attrs):
+        raw_single_role = self.initial_data.get('role')
+        if isinstance(raw_single_role, str) and raw_single_role.strip():
+            norm = RoleChoices.normalize_role(raw_single_role)
+            if norm != RoleChoices.BUYER:
+                raise serializers.ValidationError(
+                    {'role': f"Self-assignment of role '{raw_single_role}' is prohibited for public registration."}
+                )
+        return super().validate(attrs)
+
     def create(self, validated_data):
         validated_data.pop('roles', None)
         password = validated_data.pop('password')
@@ -114,11 +136,13 @@ class UserLoginSerializer(serializers.Serializer):
     email = serializers.EmailField(required=True)
     password = serializers.CharField(required=True, write_only=True, style={'input_type': 'password'})
     code = serializers.CharField(required=False, allow_blank=True, default='')
+    recovery_code = serializers.CharField(required=False, allow_blank=True, default='')
 
     def validate(self, attrs):
         email = attrs.get('email', '').strip().lower()
         password = attrs.get('password', '')
         code = attrs.get('code', '').strip()
+        recovery_code = attrs.get('recovery_code', '').strip()
 
         user = User.objects.filter(email=email).first()
 
@@ -145,6 +169,7 @@ class UserLoginSerializer(serializers.Serializer):
 
         # Enforce mandatory MFA for staff and admin accounts when enabled
         mfa_enforced = getattr(settings, 'MFA_MANDATORY_ENFORCED', False)
+        mfa_verified = False
         if mfa_enforced and is_staff_or_admin:
             if not user.has_mfa_enabled:
                 from django.core import signing
@@ -159,7 +184,7 @@ class UserLoginSerializer(serializers.Serializer):
                     'active_role': active_role,
                     'pre_auth_token': pre_auth_token,
                 }
-            elif not code:
+            elif not code and not recovery_code:
                 from django.core import signing
                 # 'sv' binds the challenge to the current session version: a suspension before the
                 # code is verified invalidates it, even if the account is reactivated in between.
@@ -174,38 +199,27 @@ class UserLoginSerializer(serializers.Serializer):
                     'active_role': active_role,
                     'pre_auth_token': pre_auth_token,
                 }
+            elif recovery_code:
+                if not verify_and_consume_recovery_code(user, recovery_code):
+                    raise serializers.ValidationError({"recovery_code": "Invalid or already used recovery code."})
+                mfa_verified = True
             else:
                 profile = getattr(user, 'staff_profile', None)
                 if not profile or not profile.verify_totp(code):
                     raise serializers.ValidationError({"code": "Invalid two-factor authentication code."})
+                mfa_verified = True
 
-        # Generate SimpleJWT tokens with active_role claim
-        refresh = RefreshToken.for_user(user)
-        stamp_session_version(refresh, user)
-        refresh['email'] = user.email
-        refresh['roles'] = user.roles
-        refresh['full_name'] = user.full_name
-        refresh['active_role'] = active_role
-
-        access = refresh.access_token
-        access['email'] = user.email
-        access['roles'] = user.roles
-        access['full_name'] = user.full_name
-        access['active_role'] = active_role
-
-        # 15-minute access tokens for staff/admin
-        if is_staff_or_admin or active_role in (RoleChoices.STAFF, RoleChoices.ADMIN):
-            from datetime import timedelta
-            access.set_exp(lifetime=timedelta(minutes=15))
+        issued = issue_jwt_pair_for_user(
+            user,
+            active_role=active_role,
+            mfa_verified=mfa_verified,
+        )
 
         return {
             'user': user,
             'mfa_required': False,
-            'active_role': active_role,
-            'tokens': {
-                'access': str(access),
-                'refresh': str(refresh),
-            }
+            'active_role': issued['active_role'],
+            'tokens': issued['tokens'],
         }
 
 
@@ -271,13 +285,30 @@ class StaffAwareTokenRefreshSerializer(TokenRefreshSerializer):
             or user.has_role(RoleChoices.ADMIN)
             or user.is_superuser
         )
-        active_role = user.get_default_role()
+        claimed_role = refresh.payload.get('active_role')
+        if isinstance(claimed_role, str) and claimed_role.strip():
+            norm_claimed = RoleChoices.normalize_role(claimed_role)
+            if user.has_role(norm_claimed):
+                active_role = norm_claimed
+            else:
+                active_role = user.get_default_role()
+        else:
+            active_role = user.get_default_role()
+
+        mfa_claim = token_has_verified_mfa(user, refresh.payload)
+        if getattr(settings, 'MFA_MANDATORY_ENFORCED', False) and requires_mfa_for_token(user, active_role):
+            if not mfa_claim:
+                raise AuthenticationFailed(MFA_REQUIRED_MESSAGE, "mfa_required")
 
         # Update claims authoritatively
         access_token['email'] = user.email
         access_token['roles'] = user.roles
         access_token['full_name'] = user.full_name
         access_token['active_role'] = active_role
+        if mfa_claim:
+            access_token[MFA_VERIFIED_CLAIM] = True
+        elif MFA_VERIFIED_CLAIM in access_token.payload:
+            del access_token.payload[MFA_VERIFIED_CLAIM]
 
         if is_staff_or_admin or active_role in (RoleChoices.STAFF, RoleChoices.ADMIN):
             from datetime import timedelta
@@ -300,6 +331,10 @@ class StaffAwareTokenRefreshSerializer(TokenRefreshSerializer):
             refresh['roles'] = user.roles
             refresh['full_name'] = user.full_name
             refresh['active_role'] = active_role
+            if mfa_claim:
+                refresh[MFA_VERIFIED_CLAIM] = True
+            elif MFA_VERIFIED_CLAIM in refresh.payload:
+                del refresh.payload[MFA_VERIFIED_CLAIM]
 
             refresh.outstand()
 
@@ -326,6 +361,8 @@ class UserProfileSerializer(serializers.ModelSerializer):
     organisations = serializers.SerializerMethodField()
     active_role = serializers.SerializerMethodField()
     has_mfa_enabled = serializers.BooleanField(read_only=True)
+    mfa_mandatory_enforced = serializers.SerializerMethodField()
+    mfa_recovery_codes_remaining = serializers.SerializerMethodField()
     staff_role = serializers.SerializerMethodField()
     permissions = serializers.SerializerMethodField()
 
@@ -344,6 +381,8 @@ class UserProfileSerializer(serializers.ModelSerializer):
             'roles',
             'active_role',
             'has_mfa_enabled',
+            'mfa_mandatory_enforced',
+            'mfa_recovery_codes_remaining',
             'staff_role',
             'permissions',
             'is_staff',
@@ -362,6 +401,8 @@ class UserProfileSerializer(serializers.ModelSerializer):
             'roles',
             'active_role',
             'has_mfa_enabled',
+            'mfa_mandatory_enforced',
+            'mfa_recovery_codes_remaining',
             'staff_role',
             'permissions',
             'is_staff',
@@ -371,6 +412,17 @@ class UserProfileSerializer(serializers.ModelSerializer):
             'created_at',
             'updated_at',
         ]
+
+    def get_mfa_mandatory_enforced(self, obj) -> bool:
+        return bool(getattr(settings, 'MFA_MANDATORY_ENFORCED', False))
+
+    def get_mfa_recovery_codes_remaining(self, obj) -> int:
+        if not getattr(obj, 'has_mfa_enabled', False):
+            return 0
+        try:
+            return obj.mfa_recovery_codes.filter(used_at__isnull=True, revoked_at__isnull=True).count()
+        except Exception:
+            return 0
 
     def get_active_role(self, obj) -> str:
         # request.auth is a SimpleJWT token object (not a dict); read the claim through .get().
@@ -575,9 +627,48 @@ class StaffSetPasswordSerializer(serializers.Serializer):
 
 
 class MFAVerifySerializer(serializers.Serializer):
-    """Serializer for verifying a 6-digit TOTP code during enrollment or login."""
-    code = serializers.CharField(required=True, trim_whitespace=True)
+    """Serializer for verifying a 6-digit TOTP code or single-use recovery code."""
+    code = serializers.CharField(required=False, allow_blank=True, default='', trim_whitespace=True)
+    recovery_code = serializers.CharField(required=False, allow_blank=True, default='', trim_whitespace=True)
     pre_auth_token = serializers.CharField(required=False, allow_blank=True, default='')
+
+    def validate(self, attrs):
+        code = (attrs.get('code') or '').strip()
+        recovery_code = (attrs.get('recovery_code') or '').strip()
+        if not code and not recovery_code:
+            raise serializers.ValidationError("Either 'code' or 'recovery_code' is required.")
+        attrs['code'] = code
+        attrs['recovery_code'] = recovery_code
+        return attrs
+
+
+class MFAEnrolSerializer(serializers.Serializer):
+    """Serializer for MFA enrollment or authenticated TOTP rotation re-authentication."""
+    pre_auth_token = serializers.CharField(required=False, allow_blank=True, default='')
+    code = serializers.CharField(required=False, allow_blank=True, default='', trim_whitespace=True)
+    current_code = serializers.CharField(required=False, allow_blank=True, default='', trim_whitespace=True)
+    password = serializers.CharField(required=False, allow_blank=True, default='', write_only=True)
+    current_password = serializers.CharField(required=False, allow_blank=True, default='', write_only=True)
+
+
+class MFARecoveryRegenerateSerializer(serializers.Serializer):
+    """Serializer requiring fresh TOTP or password confirmation before regenerating recovery codes."""
+    code = serializers.CharField(required=False, allow_blank=True, default='', trim_whitespace=True)
+    password = serializers.CharField(required=False, allow_blank=True, default='', write_only=True)
+
+    def validate(self, attrs):
+        code = (attrs.get('code') or '').strip()
+        password = attrs.get('password') or ''
+        if not code and not password:
+            raise serializers.ValidationError("Current authenticator code or password confirmation is required.")
+        attrs['code'] = code
+        attrs['password'] = password
+        return attrs
+
+
+class StaffMfaResetSerializer(serializers.Serializer):
+    """Optional audit reason when an administrator resets another user's MFA."""
+    reason = serializers.CharField(required=False, allow_blank=True, default='', max_length=255)
 
 
 class ApprovalUserBriefSerializer(serializers.ModelSerializer):
@@ -699,6 +790,7 @@ class StaffMemberSerializer(serializers.ModelSerializer):
     staff_role = serializers.SerializerMethodField()
     department = serializers.SerializerMethodField()
     has_mfa_enabled = serializers.SerializerMethodField()
+    totp_enrolled_at = serializers.SerializerMethodField()
     pending_invite = serializers.SerializerMethodField()
     full_name = serializers.CharField(read_only=True)
 
@@ -719,6 +811,7 @@ class StaffMemberSerializer(serializers.ModelSerializer):
             'staff_role',
             'department',
             'has_mfa_enabled',
+            'totp_enrolled_at',
             'last_login',
             'date_joined',
             'created_at',
@@ -755,6 +848,10 @@ class StaffMemberSerializer(serializers.ModelSerializer):
 
     def get_has_mfa_enabled(self, obj):
         return bool(obj.has_mfa_enabled)
+
+    def get_totp_enrolled_at(self, obj):
+        profile = getattr(obj, 'staff_profile', None)
+        return profile.totp_enrolled_at if profile else None
 
     def get_pending_invite(self, obj):
         from apps.identity.models import StaffInviteToken
@@ -848,5 +945,133 @@ class StaffInvitationSerializer(serializers.ModelSerializer):
         if obj.expires_at < timezone.now():
             return "EXPIRED"
         return "PENDING"
+
+
+class DeliveryAddressSerializer(serializers.ModelSerializer):
+    """Serializer for buyer-owned saved delivery addresses across all 13 supported countries."""
+
+    country = serializers.CharField(max_length=100, required=False, allow_blank=False)
+    country_code = serializers.CharField(max_length=10, required=False, allow_blank=True)
+    is_checkout_eligible = serializers.SerializerMethodField(read_only=True)
+
+    class Meta:
+        model = DeliveryAddress
+        fields = [
+            'id',
+            'label',
+            'custom_label',
+            'recipient_name',
+            'phone_number',
+            'address_line1',
+            'address_line2',
+            'city',
+            'state',
+            'postal_code',
+            'country',
+            'country_code',
+            'is_default',
+            'is_checkout_eligible',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = ['id', 'is_checkout_eligible', 'created_at', 'updated_at']
+
+    def get_is_checkout_eligible(self, obj) -> bool:
+        from apps.marketplace.pricing import SUPPORTED_DESTINATION_CURRENCIES
+        return obj.country_code in SUPPORTED_DESTINATION_CURRENCIES
+
+    def _validate_non_blank(self, attrs: dict, field: str, label: str, required_on_create: bool = True):
+        if field in attrs:
+            cleaned = str(attrs[field] or '').strip()
+            if not cleaned:
+                raise serializers.ValidationError({field: f"{label} is required."})
+            attrs[field] = cleaned
+        elif required_on_create and self.instance is None:
+            raise serializers.ValidationError({field: f"{label} is required."})
+
+    def validate_phone_number(self, value: str) -> str:
+        import re
+        cleaned = str(value or '').strip()
+        if not cleaned:
+            raise serializers.ValidationError("Contact phone number is required.")
+        if not re.fullmatch(r'[0-9+\-\s().]+', cleaned):
+            raise serializers.ValidationError("Phone number contains invalid characters.")
+        digits = re.sub(r'\D', '', cleaned)
+        if len(digits) < 7 or len(digits) > 20:
+            raise serializers.ValidationError("A valid phone number (at least 7 digits) is required.")
+        return cleaned
+
+    def validate(self, attrs):
+        from apps.marketplace.payments.currency_registry import (
+            COUNTRY_CURRENCY_REGISTRY,
+            normalize_country,
+        )
+
+        self._validate_non_blank(attrs, 'recipient_name', 'Recipient name')
+        self._validate_non_blank(attrs, 'address_line1', 'Address line 1')
+        self._validate_non_blank(attrs, 'city', 'City')
+        self._validate_non_blank(attrs, 'state', 'State / Region')
+        self._validate_non_blank(attrs, 'postal_code', 'Postal / PIN code')
+
+        if 'phone_number' not in attrs and self.instance is None:
+            raise serializers.ValidationError({'phone_number': 'Contact phone number is required.'})
+
+        if 'address_line2' in attrs:
+            attrs['address_line2'] = str(attrs['address_line2'] or '').strip()
+
+        if 'custom_label' in attrs:
+            attrs['custom_label'] = str(attrs['custom_label'] or '').strip()
+
+        # Country & ISO alpha-2 normalization (supports all 13 countries in currency_registry)
+        raw_country = attrs.get('country')
+        raw_code = attrs.get('country_code')
+        if self.instance is None or raw_country is not None or raw_code is not None:
+            if not raw_country and not raw_code:
+                raise serializers.ValidationError({'country': 'Country is required.'})
+
+            code_from_country, name_from_country = normalize_country(raw_country) if raw_country else (None, None)
+            code_from_code, name_from_code = normalize_country(raw_code) if raw_code else (None, None)
+
+            if raw_country and not code_from_country:
+                supported_list = ', '.join(sorted(COUNTRY_CURRENCY_REGISTRY.keys()))
+                raise serializers.ValidationError({
+                    'country': f"Unsupported or unrecognized country '{raw_country}'. Supported countries: {supported_list}."
+                })
+            if raw_code and not code_from_code:
+                supported_list = ', '.join(sorted(COUNTRY_CURRENCY_REGISTRY.keys()))
+                raise serializers.ValidationError({
+                    'country_code': f"Unsupported or unrecognized country code '{raw_code}'. Supported countries: {supported_list}."
+                })
+            if code_from_country and code_from_code and code_from_country != code_from_code:
+                raise serializers.ValidationError({
+                    'country_code': f"Country '{raw_country}' does not match country code '{raw_code}'."
+                })
+
+            resolved_code = code_from_country or code_from_code
+            resolved_name = name_from_country or name_from_code
+            attrs['country_code'] = resolved_code
+            attrs['country'] = resolved_name
+
+        return attrs
+
+    def create(self, validated_data):
+        from apps.identity.address_service import create_delivery_address
+        request = self.context.get('request')
+        user = getattr(request, 'user', None) or self.context.get('user')
+        try:
+            return create_delivery_address(user, validated_data)
+        except DjangoValidationError as exc:
+            msg = exc.messages[0] if hasattr(exc, 'messages') and exc.messages else str(exc)
+            raise serializers.ValidationError({'non_field_errors': [msg]})
+
+    def update(self, instance, validated_data):
+        from apps.identity.address_service import update_delivery_address
+        request = self.context.get('request')
+        user = getattr(request, 'user', None) or self.context.get('user') or instance.user
+        try:
+            return update_delivery_address(user, instance, validated_data)
+        except DjangoValidationError as exc:
+            msg = exc.messages[0] if hasattr(exc, 'messages') and exc.messages else str(exc)
+            raise serializers.ValidationError({'non_field_errors': [msg]})
 
 

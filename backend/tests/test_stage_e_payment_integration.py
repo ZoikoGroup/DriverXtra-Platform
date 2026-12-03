@@ -331,14 +331,17 @@ class TestStageEPaymentIntegration:
         assert session["provider"] == "STRIPE"
         assert session["currency"] == "GBP"
         assert session["amount_minor"] == int(round(order.total_amount * 100))
-        assert session["provider_order_id"].startswith("pi_")
+        assert session["provider_order_id"].startswith("cs_")
+        assert session["session_id"] == session["provider_order_id"]
+        assert session["payment_intent_id"].startswith("pi_")
+        assert session["checkout_url"]
         assert "_secret_" in session["client_secret"]
         assert order.payment_reference == session["provider_order_id"]
 
         # Currency mismatch rejected by provider
         stripe_provider = StripePaymentProvider()
         fake_inr_order = Order(currency="INR", total_amount=Decimal("100.00"))
-        with pytest.raises(ValueError, match="only supports GBP"):
+        with pytest.raises(ValueError, match="does not support currency 'INR'"):
             stripe_provider.create_payment_session(fake_inr_order)
 
     # -------------------------------------------------------------------------

@@ -15,6 +15,7 @@ from django.template.loader import render_to_string
 from django.utils import timezone
 
 from apps.notifications.models import Notification, EmailStatusChoices
+from common.email_config import ensure_email_delivery_configured
 
 logger = logging.getLogger(__name__)
 
@@ -118,10 +119,11 @@ def deliver_notification_email(notification_id) -> bool:
             'link': build_absolute_link(notification.link),
         }
         try:
+            ensure_email_delivery_configured()
             send_mail(
                 subject=f"DriverXtra: {notification.title}",
                 message=render_to_string('notifications/email/notification.txt', context),
-                from_email=getattr(settings, 'DEFAULT_FROM_EMAIL', 'no-reply@driverxtra.com'),
+                from_email=getattr(settings, 'DEFAULT_FROM_EMAIL', 'Info@driverxtra.com'),
                 recipient_list=[recipient.email],
                 fail_silently=False,
             )

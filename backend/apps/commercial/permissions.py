@@ -10,7 +10,8 @@ COMMERCIAL_PERMISSION_CODES = (COMMERCIAL_MANAGE, COMMERCIAL_APPROVE, COUNTRY_GA
 def user_has(user, code: str) -> bool:
     if not (user and user.is_authenticated):
         return False
-    return bool(user.is_superuser or user.has_permission(code))
+    is_admin = user.is_effective_admin if hasattr(user, 'is_effective_admin') else bool(user.is_superuser)
+    return bool(is_admin or user.has_permission(code))
 
 
 class IsCommercialStaff(permissions.BasePermission):

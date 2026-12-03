@@ -54,7 +54,6 @@ import {
   ThumbsUp,
   Flag,
   Megaphone,
-  Percent,
 } from "lucide-react";
 import { useCart } from "@/context/CartContext";
 

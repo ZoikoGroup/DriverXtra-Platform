@@ -24,6 +24,8 @@ class ApprovalService:
     def is_platform_admin(user: Any) -> bool:
         if not user or not user.is_authenticated:
             return False
+        if hasattr(user, "is_effective_admin"):
+            return bool(user.is_effective_admin)
         return bool(
             user.is_superuser
             or getattr(user, "role", "") in ("ADMIN", "MARKETPLACE_ADMIN")

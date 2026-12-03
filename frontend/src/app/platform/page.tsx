@@ -35,8 +35,14 @@ import SellerAdvertisingView from "@/components/platform/SellerAdvertisingView";
 import AdminAdvertisingView from "@/components/platform/AdminAdvertisingView";
 import BuyerFinanceInsuranceView from "@/components/platform/BuyerFinanceInsuranceView";
 import AdminFinanceInsuranceManagementView from "@/components/platform/AdminFinanceInsuranceManagementView";
+import PartnerApplicationView from "@/components/platform/PartnerApplicationView";
+import PartnerDashboardView from "@/components/platform/PartnerDashboardView";
+import PartnerEnquiriesView from "@/components/platform/PartnerEnquiriesView";
+import PartnerHistoryView from "@/components/platform/PartnerHistoryView";
+import PartnerProfileView from "@/components/platform/PartnerProfileView";
+import PartnerTeamView from "@/components/platform/PartnerTeamView";
 import NotificationDrawer, { useNotificationUnreadCount } from "@/components/platform/NotificationDrawer";
-import { getDefaultTabForRole, isTabAllowedForRole, getTabLabel } from "@/lib/navigation";
+import { getDefaultTabForRole, isTabAllowedForRole, getTabLabel, normalizeTabAlias, isPartnerOrgAdmin } from "@/lib/navigation";
 
 export default function PlatformDashboardPage() {
   const router = useRouter();
@@ -50,6 +56,7 @@ export default function PlatformDashboardPage() {
     itemData?: { type: string; id: string; raw?: unknown };
   } | null>(null);
   const [notificationDrawerOpen, setNotificationDrawerOpen] = useState(false);
+  const [mfaReminderDismissed, setMfaReminderDismissed] = useState(false);
   const { unreadCount, refreshUnreadCount } = useNotificationUnreadCount(isAuthenticated);
 
   const activeRole = user?.activeRole || (user?.rawRoles && user?.rawRoles[0]) || "BUYER";
@@ -64,7 +71,8 @@ export default function PlatformDashboardPage() {
           if (tabParam === "seller_disputes") {
             setSelectedTab({ role: activeRole, tab: "seller_orders", itemData: { type: "tab", id: "disputes" } });
           } else {
-            setSelectedTab({ role: activeRole, tab: tabParam });
+            const normalizedTab = normalizeTabAlias(tabParam);
+            setSelectedTab({ role: activeRole, tab: normalizedTab });
           }
         });
       }
@@ -78,9 +86,10 @@ export default function PlatformDashboardPage() {
     }
   }, [isInitialized, isAuthenticated, router]);
 
-  const candidateTab = (selectedTab && selectedTab.role === activeRole)
+  const rawCandidate = (selectedTab && selectedTab.role === activeRole)
     ? selectedTab.tab
     : getDefaultTabForRole(activeRole, user);
+  const candidateTab = normalizeTabAlias(rawCandidate);
 
   // Enforce role-based route protection: if currentTab is not allowed for activeRole, fall back to default
   const currentTab = isTabAllowedForRole(candidateTab, activeRole, user)
@@ -99,46 +108,86 @@ export default function PlatformDashboardPage() {
   }
 
   const isPlatformAdmin = activeRole === "ADMIN";
-  const isAdmin = activeRole === "ADMIN" || activeRole === "STAFF";
   const isSellerOrWorkshop = activeRole === "SELLER" || activeRole === "WORKSHOP";
 
   const userPerms = Array.isArray(user?.permissions) ? user.permissions : [];
   const hasPerm = (code: string) => isPlatformAdmin || userPerms.includes(code);
-  const staffRoleCode = user?.staff_role?.code?.toUpperCase();
 
   const canAccessDisputes = Boolean(
     isPlatformAdmin ||
     hasPerm("dispute.manage") ||
-    hasPerm("order.refund") ||
-    staffRoleCode === "DISPUTE_MANAGER" ||
-    staffRoleCode === "FINANCE_OFFICER"
+    hasPerm("order.refund")
   );
 
   const canAccessApprovals = Boolean(
     isPlatformAdmin ||
-    hasPerm("finance.payout") ||
-    staffRoleCode === "FINANCE_OFFICER"
+    hasPerm("finance.payout")
+  );
+
+  const canAccessFinanceInsurance = Boolean(
+    isPlatformAdmin ||
+    hasPerm("fi.finance_enquiry.manage") ||
+    hasPerm("fi.insurance_enquiry.manage") ||
+    hasPerm("fi.partner.manage")
+  );
+
+  const canAccessAdvertising = Boolean(
+    isPlatformAdmin ||
+    hasPerm("advertising.review") ||
+    hasPerm("advertising.manage")
   );
 
   const canAccessListingReview = Boolean(
     isPlatformAdmin ||
     hasPerm("listing.review") ||
-    staffRoleCode === "VERIFICATION_OFFICER"
+    hasPerm("review.moderate")
   );
 
   const canAccessSellerReview = Boolean(
     isPlatformAdmin ||
-    hasPerm("seller.verify") ||
-    staffRoleCode === "VERIFICATION_OFFICER"
+    hasPerm("seller.verify")
   );
 
   const canAccessSupport = Boolean(
     isPlatformAdmin ||
-    hasPerm("support.ticket.manage") ||
-    staffRoleCode === "SUPPORT_AGENT"
+    hasPerm("support.ticket.manage")
+  );
+
+  const canAccessWorkshopOversight = Boolean(
+    isPlatformAdmin ||
+    hasPerm("workshop.oversight")
+  );
+
+  const canAccessCommercial = Boolean(
+    isPlatformAdmin ||
+    hasPerm("commercial.manage")
+  );
+
+  const isFiPartner = activeRole === "FI_PARTNER";
+
+  const canAccessOrganisations = Boolean(
+    !isFiPartner &&
+    (activeRole !== "STAFF" ||
+    isPlatformAdmin ||
+    hasPerm("seller.verify"))
   );
 
   const activeItemData = selectedTab?.role === activeRole && selectedTab.tab === currentTab ? selectedTab.itemData : undefined;
+  const isStaffOrAdminUser = Boolean(
+    activeRole === "ADMIN" ||
+    activeRole === "STAFF" ||
+    user.is_staff ||
+    user.is_superuser ||
+    user.rawRoles?.includes("ADMIN") ||
+    user.rawRoles?.includes("STAFF")
+  );
+  const showStaffMfaReminder = Boolean(
+    isStaffOrAdminUser &&
+    !user.has_mfa_enabled &&
+    !user.mfa_mandatory_enforced &&
+    !mfaReminderDismissed &&
+    currentTab !== "profile"
+  );
 
   return (
     <div className="min-h-screen bg-slate-100 flex flex-row w-full overflow-x-hidden">
@@ -164,8 +213,33 @@ export default function PlatformDashboardPage() {
           onToggleMobileSidebar={() => setMobileSidebarOpen(!mobileSidebarOpen)}
         />
 
+        {showStaffMfaReminder && (
+          <div className="bg-amber-50 border-b border-amber-200 px-4 sm:px-6 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-950">
+            <div>
+              <span className="font-bold">Staff MFA Enrollment Recommended:</span>{" "}
+              Two-factor authentication is not configured yet for this staff/admin account. Enroll early before mandatory enforcement is turned on.
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setSelectedTab({ role: activeRole, tab: "profile" })}
+                className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold transition-colors"
+              >
+                Enrol MFA Now
+              </button>
+              <button
+                type="button"
+                onClick={() => setMfaReminderDismissed(true)}
+                className="px-2 py-1 rounded-lg text-amber-800 hover:bg-amber-100 font-semibold"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
         <main className="flex-1 min-w-0 w-full overflow-y-auto">
-          {currentTab === "my_orders" || currentTab === "buyer_returns_refunds" ? (
+          {currentTab === "my_orders" || currentTab === "orders" || currentTab === "buyer_orders" || currentTab === "buyer_returns_refunds" ? (
             <BuyerOrdersView
               onNavigateToBrowse={() => setSelectedTab({ role: activeRole, tab: "marketplace_browse" })}
               initialOrderId={activeItemData?.type === "order" ? activeItemData.id : undefined}
@@ -263,11 +337,45 @@ export default function PlatformDashboardPage() {
               <Phase2SellerOnboardingView initialTab="my_application" />
             )
           ) : currentTab === "admin_finance_insurance" ? (
-            canAccessApprovals ? (
+            canAccessFinanceInsurance ? (
               <AdminFinanceInsuranceManagementView />
             ) : (
-              <MarketplaceBrowseView />
+              <Phase1ProfileView />
             )
+          ) : currentTab === "partner_dashboard" ? (
+            isFiPartner ? (
+              <PartnerDashboardView
+                onNavigateTab={(tab) => setSelectedTab({ role: activeRole, tab })}
+              />
+            ) : (
+              <Phase1ProfileView />
+            )
+          ) : currentTab === "partner_enquiries" ? (
+            isFiPartner ? (
+              <PartnerEnquiriesView />
+            ) : (
+              <Phase1ProfileView />
+            )
+          ) : currentTab === "partner_history" ? (
+            isFiPartner ? (
+              <PartnerHistoryView />
+            ) : (
+              <Phase1ProfileView />
+            )
+          ) : currentTab === "partner_profile" ? (
+            isFiPartner ? (
+              <PartnerProfileView />
+            ) : (
+              <Phase1ProfileView />
+            )
+          ) : currentTab === "partner_team" ? (
+            isFiPartner && isPartnerOrgAdmin(user) ? (
+              <PartnerTeamView />
+            ) : (
+              <Phase1ProfileView />
+            )
+          ) : currentTab === "partner_application" ? (
+            <PartnerApplicationView />
           ) : currentTab === "seller_advertising" ? (
             isSellerOrWorkshop ? (
               <SellerAdvertisingView />
@@ -275,10 +383,10 @@ export default function PlatformDashboardPage() {
               <Phase2SellerOnboardingView initialTab="my_application" />
             )
           ) : currentTab === "admin_advertising" ? (
-            canAccessListingReview ? (
+            canAccessAdvertising ? (
               <AdminAdvertisingView />
             ) : (
-              <MarketplaceBrowseView />
+              <Phase1ProfileView />
             )
           ) : currentTab === "admin_marketplace_review" ? (
             canAccessListingReview ? (
@@ -287,30 +395,34 @@ export default function PlatformDashboardPage() {
                 initialPartId={activeItemData?.type === "admin_part" ? activeItemData.id : undefined}
               />
             ) : (
-              <MarketplaceBrowseView />
+              <Phase1ProfileView />
             )
           ) : currentTab === "admin_workshop_oversight" ? (
-            isAdmin ? (
+            canAccessWorkshopOversight ? (
               <AdminWorkshopOversightView />
             ) : (
-              <MarketplaceBrowseView />
+              <Phase1ProfileView />
             )
           ) : currentTab === "admin_staff_management" ? (
             isPlatformAdmin ? (
               <AdminStaffManagementView />
             ) : (
-              <MarketplaceBrowseView />
+              <Phase1ProfileView />
             )
           ) : currentTab === "commercial_admin" ? (
-            isAdmin ? (
+            canAccessCommercial ? (
               <CommercialAdminView />
             ) : (
-              <MarketplaceBrowseView />
+              <Phase1ProfileView />
             )
           ) : currentTab === "profile" ? (
             <Phase1ProfileView />
           ) : currentTab === "organisations" ? (
-            <Phase1OrganisationsView />
+            canAccessOrganisations ? (
+              <Phase1OrganisationsView />
+            ) : (
+              <Phase1ProfileView />
+            )
           ) : currentTab === "garage" ? (
             <Phase2GarageView
               initialVehicleId={activeItemData?.type === "garage_vehicle" ? activeItemData.id : undefined}

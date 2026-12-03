@@ -67,6 +67,13 @@ function getErrorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
+let nextClientLineId = 0;
+
+function createClientLineId(prefix: string): string {
+  nextClientLineId += 1;
+  return `${prefix}-${nextClientLineId}`;
+}
+
 const DAY_NAMES = [
   "Monday",
   "Tuesday",
@@ -86,12 +93,14 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
 
   // Active sub-tab in console
   const [activeTab, setActiveTab] = useState<"bookings" | "work_orders" | "services" | "hours" | "profile" | "settlements">(initialTab || "bookings");
+  const [prevInitialTab, setPrevInitialTab] = useState(initialTab);
 
-  useEffect(() => {
+  if (initialTab !== prevInitialTab) {
+    setPrevInitialTab(initialTab);
     if (initialTab) {
       setActiveTab(initialTab);
     }
-  }, [initialTab]);
+  }
 
   // Settlements & Invoices State
   const [settlementSubTab, setSettlementSubTab] = useState<"settlements" | "invoices">("settlements");
@@ -183,6 +192,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
   const [coWorkshopNotes, setCoWorkshopNotes] = useState("");
   const [coSubmitNow, setCoSubmitNow] = useState(true);
   const [coLineItems, setCoLineItems] = useState<Array<{
+    id: string;
     item_type: "LABOUR" | "PART" | "DIAGNOSTIC" | "DISPOSAL" | "OTHER";
     description: string;
     part_number?: string;
@@ -190,7 +200,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
     unit_price: string;
     estimated_labour_minutes?: number;
   }>>([
-    { item_type: "LABOUR", description: "", quantity: "1", unit_price: "0.00", estimated_labour_minutes: 60 }
+    { id: "co-item-init-1", item_type: "LABOUR", description: "", quantity: "1", unit_price: "0.00", estimated_labour_minutes: 60 }
   ]);
   const [coActionLoading, setCoActionLoading] = useState(false);
 
@@ -474,13 +484,19 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
   }, [invoicesPage, invoicesFilter, invoicesSearch]);
 
   useEffect(() => {
-    if (activeTab === "settlements") {
+    if (activeTab !== "settlements") return;
+    let ignore = false;
+    queueMicrotask(() => {
+      if (ignore) return;
       if (settlementSubTab === "settlements") {
-        loadSettlements();
+        void loadSettlements();
       } else {
-        loadInvoices();
+        void loadInvoices();
       }
-    }
+    });
+    return () => {
+      ignore = true;
+    };
   }, [activeTab, settlementSubTab, loadSettlements, loadInvoices]);
 
   const openSettlementDetail = async (workOrderId: string) => {
@@ -753,7 +769,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
   const handleAddCoLineItem = () => {
     setCoLineItems((prev) => [
       ...prev,
-      { item_type: "PART", description: "", quantity: "1", unit_price: "0.00" }
+      { id: createClientLineId("co-item"), item_type: "PART", description: "", quantity: "1", unit_price: "0.00" }
     ]);
   };
 
@@ -797,7 +813,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
       setNewCoModalOpen(false);
       setCoReason("");
       setCoWorkshopNotes("");
-      setCoLineItems([{ item_type: "LABOUR", description: "", quantity: "1", unit_price: "0.00", estimated_labour_minutes: 60 }]);
+      setCoLineItems([{ id: createClientLineId("co-item"), item_type: "LABOUR", description: "", quantity: "1", unit_price: "0.00", estimated_labour_minutes: 60 }]);
       await handleRefreshSelectedWorkOrder();
     } catch (err: unknown) {
       console.error(err);
@@ -2534,8 +2550,10 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                           </td>
                         </tr>
                       ) : (
-                        settlementsList.map((item) => (
-                          <tr key={item.work_order_id} className="hover:bg-slate-50/70 transition">
+                        settlementsList.map((item) => {
+                          const settlementRowId = item.work_order_id || item.id || item.work_order_number;
+                          return (
+                          <tr key={settlementRowId} className="hover:bg-slate-50/70 transition">
                             <td className="py-3 px-4">
                               <span className="font-mono font-bold text-slate-900 block">{item.work_order_number}</span>
                               <span className="text-[10px] text-slate-400 font-mono">Ref: {item.booking_number}</span>
@@ -2589,7 +2607,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                               <div className="flex items-center justify-center gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => openSettlementDetail(item.work_order_id)}
+                                  onClick={() => openSettlementDetail(settlementRowId)}
                                   className="px-2.5 py-1 rounded-lg bg-purple-50 hover:bg-purple-100 text-purple-700 font-bold text-[11px] transition flex items-center gap-1"
                                   title="View Settlement Breakdown"
                                 >
@@ -2599,7 +2617,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                                 {item.has_invoice && (
                                   <button
                                     type="button"
-                                    onClick={() => openInvoiceModal(item.work_order_id)}
+                                    onClick={() => openInvoiceModal(settlementRowId)}
                                     className="p-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 transition"
                                     title="View Tax Invoice"
                                   >
@@ -2609,7 +2627,8 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                               </div>
                             </td>
                           </tr>
-                        ))
+                          );
+                        })
                       )}
                     </tbody>
                   </table>
@@ -3046,7 +3065,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                     setQuoteLineItems([
                       ...quoteLineItems,
                       {
-                        id: String(Date.now()),
+                        id: createClientLineId("quote-item"),
                         item_type: "LABOUR",
                         description: "",
                         part_number: "",
@@ -4310,7 +4329,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
 
                 <div className="space-y-2">
                   {coLineItems.map((item, idx) => (
-                    <div key={idx} className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
+                    <div key={item.id} className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
                       <div className="grid grid-cols-12 gap-2">
                         <div className="col-span-3">
                           <label className="block text-[10px] text-slate-500 font-bold">Type</label>

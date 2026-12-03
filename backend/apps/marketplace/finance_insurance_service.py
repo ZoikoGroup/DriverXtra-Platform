@@ -21,6 +21,12 @@ from apps.marketplace.models import (
     FinanceInsurancePartner,
     FinanceInsurancePartnerTypeChoices,
     InsuranceTypeChoices,
+    ListingStatusChoices,
+    PartnerApplication,
+    PartnerApplicationStatusChoices,
+    PartnerApprovalStatusChoices,
+    PartnerQuoteReviewStatusChoices,
+    PartnerQuoteSubmission,
     VehicleFinanceEnquiry,
     VehicleInsuranceEnquiry,
     VehicleListing,
@@ -48,14 +54,44 @@ class FinanceInsuranceService:
         requested_loan_amount: Union[Decimal, float, str],
         loan_tenure_months: int = 36,
         down_payment_amount: Union[Decimal, float, str] = Decimal('0.00'),
+        currency: str = '',
         employment_status: str = EmploymentStatusChoices.FULL_TIME,
         annual_income_range: str = '',
         buyer_notes: str = '',
         buyer_phone: str = '',
+        share_contact_with_partner: bool = False,
     ) -> VehicleFinanceEnquiry:
         """Create and submit a vehicle finance enquiry for a buyer."""
         if not buyer or not buyer.is_authenticated:
             raise ValidationError("Authenticated buyer is required to submit a finance enquiry.")
+
+        if listing.status != ListingStatusChoices.APPROVED:
+            raise ValidationError({'listing_id': 'Finance enquiries can only be submitted for approved vehicle listings.'})
+
+        listing_currency = (listing.currency or 'GBP').strip().upper()
+        if listing_currency not in ('GBP', 'INR'):
+            raise ValidationError({
+                'currency': f"Vehicle currency '{listing_currency}' is not supported for financing. Supported currencies are GBP and INR."
+            })
+
+        supplied_currency = (currency or '').strip().upper()
+        if supplied_currency and supplied_currency != listing_currency:
+            raise ValidationError({
+                'currency': f"Currency mismatch: the selected vehicle is priced in {listing_currency}, not {supplied_currency}."
+            })
+
+        listing_price = Decimal(str(listing.price or '0.00'))
+        if listing_price <= Decimal('0.00'):
+            raise ValidationError({'listing_id': 'Selected vehicle listing does not have a valid price.'})
+
+        if not employment_status or employment_status not in EmploymentStatusChoices.values:
+            raise ValidationError({
+                'employment_status': (
+                    'Please select a valid employment status: '
+                    'Employed (Full-Time), Employed (Part-Time), '
+                    'Self-Employed / Business Owner, Retired, or Other.'
+                )
+            })
 
         loan_amt = Decimal(str(requested_loan_amount))
         down_pmt = Decimal(str(down_payment_amount or '0.00'))
@@ -65,6 +101,30 @@ class FinanceInsuranceService:
 
         if down_pmt < 0:
             raise ValidationError({'down_payment_amount': 'Down payment cannot be negative.'})
+
+        if loan_amt > listing_price:
+            raise ValidationError({
+                'requested_loan_amount': (
+                    f"Requested loan amount ({listing_currency} {loan_amt:,.2f}) cannot exceed "
+                    f"the vehicle price ({listing_currency} {listing_price:,.2f})."
+                )
+            })
+
+        if down_pmt >= listing_price:
+            raise ValidationError({
+                'down_payment_amount': (
+                    f"Down payment ({listing_currency} {down_pmt:,.2f}) must be less than "
+                    f"the vehicle price ({listing_currency} {listing_price:,.2f}) when applying for financing."
+                )
+            })
+
+        if loan_amt + down_pmt > listing_price:
+            raise ValidationError({
+                'requested_loan_amount': (
+                    f"Combined loan amount and down payment ({listing_currency} {(loan_amt + down_pmt):,.2f}) "
+                    f"cannot exceed the vehicle price ({listing_currency} {listing_price:,.2f})."
+                )
+            })
 
         if loan_tenure_months < 6 or loan_tenure_months > 84:
             raise ValidationError({'loan_tenure_months': 'Loan tenure must be between 6 and 84 months.'})
@@ -97,11 +157,12 @@ class FinanceInsuranceService:
             requested_loan_amount=loan_amt,
             loan_tenure_months=loan_tenure_months,
             down_payment_amount=down_pmt,
-            currency=listing.currency or 'GBP',
+            currency=listing_currency,
             employment_status=employment_status,
             annual_income_range=annual_income_range,
             buyer_notes=buyer_notes,
             buyer_phone=buyer_phone or getattr(buyer, 'phone_number', ''),
+            share_contact_with_partner=bool(share_contact_with_partner),
             status=EnquiryStatusChoices.SUBMITTED,
         )
 
@@ -114,6 +175,7 @@ class FinanceInsuranceService:
             to_status=EnquiryStatusChoices.SUBMITTED,
             notes='Buyer submitted vehicle finance enquiry.',
             is_internal=False,
+            visibility_scope=EnquiryReferralActivity.VisibilityScopeChoices.ALL_PARTIES,
         )
 
         # Audit logging
@@ -152,6 +214,7 @@ class FinanceInsuranceService:
         no_claims_bonus_years: int = 3,
         buyer_notes: str = '',
         buyer_phone: str = '',
+        share_contact_with_partner: bool = False,
     ) -> VehicleInsuranceEnquiry:
         """Create and submit a vehicle insurance quote enquiry for a buyer."""
         if not buyer or not buyer.is_authenticated:
@@ -193,6 +256,7 @@ class FinanceInsuranceService:
             no_claims_bonus_years=no_claims_bonus_years,
             buyer_notes=buyer_notes,
             buyer_phone=buyer_phone or getattr(buyer, 'phone_number', ''),
+            share_contact_with_partner=bool(share_contact_with_partner),
             status=EnquiryStatusChoices.SUBMITTED,
         )
 
@@ -205,6 +269,7 @@ class FinanceInsuranceService:
             to_status=EnquiryStatusChoices.SUBMITTED,
             notes='Buyer submitted vehicle insurance quote enquiry.',
             is_internal=False,
+            visibility_scope=EnquiryReferralActivity.VisibilityScopeChoices.ALL_PARTIES,
         )
 
         # Audit logging
@@ -243,9 +308,22 @@ class FinanceInsuranceService:
                 f"Enquiry {enquiry.enquiry_number} cannot be cancelled in status '{enquiry.get_status_display()}'."
             )
 
-        # If not staff, must be the buyer
-        is_staff = actor.is_staff or getattr(actor, 'has_role', lambda r: False)('STAFF') or getattr(actor, 'has_role', lambda r: False)('ADMIN')
-        if not is_staff and enquiry.buyer != actor:
+        # If not authorized F&I staff/effective admin, must be the buyer
+        is_finance = isinstance(enquiry, VehicleFinanceEnquiry)
+        required_perm = 'fi.finance_enquiry.manage' if is_finance else 'fi.insurance_enquiry.manage'
+        is_authorized_staff = bool(
+            actor
+            and getattr(actor, 'is_authenticated', False)
+            and (
+                getattr(actor, 'is_effective_admin', False)
+                or (
+                    getattr(actor, 'is_platform_staff', False)
+                    and hasattr(actor, 'has_permission')
+                    and actor.has_permission(required_perm)
+                )
+            )
+        )
+        if not is_authorized_staff and enquiry.buyer != actor:
             raise ValidationError("You do not have permission to cancel this enquiry.")
 
         old_status = enquiry.status
@@ -255,7 +333,6 @@ class FinanceInsuranceService:
         enquiry.save(update_fields=['status', 'cancellation_reason', 'cancelled_at', 'updated_at'])
 
         # Activity log
-        is_finance = isinstance(enquiry, VehicleFinanceEnquiry)
         EnquiryReferralActivity.objects.create(
             finance_enquiry=enquiry if is_finance else None,
             insurance_enquiry=enquiry if not is_finance else None,
@@ -265,6 +342,7 @@ class FinanceInsuranceService:
             to_status=EnquiryStatusChoices.CANCELLED,
             notes=f"Enquiry cancelled. Reason: {reason or 'No reason provided'}",
             is_internal=False,
+            visibility_scope=EnquiryReferralActivity.VisibilityScopeChoices.ALL_PARTIES,
         )
 
         record_audit_entry(
@@ -302,6 +380,8 @@ class FinanceInsuranceService:
         supported_products: Optional[List[str]] = None,
         notes: str = '',
         is_active: bool = True,
+        regulator_license_number: str = '',
+        sla_response_hours: int = 48,
         organisation=None,
         actor=None,
     ) -> FinanceInsurancePartner:
@@ -327,6 +407,16 @@ class FinanceInsuranceService:
             supported_products=supported_products or [],
             notes=notes.strip(),
             is_active=is_active,
+            approval_status=(
+                PartnerApprovalStatusChoices.APPROVED
+                if is_active
+                else PartnerApprovalStatusChoices.SUSPENDED
+            ),
+            portal_enabled=False,
+            regulator_license_number=(regulator_license_number or '').strip(),
+            sla_response_hours=sla_response_hours or 48,
+            approved_by=actor if is_active else None,
+            approved_at=timezone.now() if is_active else None,
             organisation=organisation,
             created_by=actor,
         )
@@ -380,8 +470,100 @@ class FinanceInsuranceService:
         return partner
 
     # -------------------------------------------------------------------------
-    # Staff Enquiry Assignment & Referral Lifecycle
+    # Partner Eligibility Helpers & Referral Lifecycle
     # -------------------------------------------------------------------------
+
+    _CURRENCY_COUNTRY_MAP = {
+        'INR': 'IN',
+        'GBP': 'GB',
+    }
+
+    @classmethod
+    def resolve_enquiry_country(cls, enquiry: Union[VehicleFinanceEnquiry, VehicleInsuranceEnquiry]) -> str:
+        """Resolve ISO-2 country code from the listing organisation or currency."""
+        listing = getattr(enquiry, 'listing', None)
+        org = getattr(listing, 'organisation', None) if listing else None
+        org_country = (getattr(org, 'country', '') or '').strip().upper()
+        if org_country:
+            return org_country
+        currency = (getattr(enquiry, 'currency', '') or getattr(listing, 'currency', '') or 'GBP').strip().upper()
+        return cls._CURRENCY_COUNTRY_MAP.get(currency, 'GB')
+
+    @classmethod
+    def check_partner_eligibility(
+        cls,
+        partner: FinanceInsurancePartner,
+        enquiry: Union[VehicleFinanceEnquiry, VehicleInsuranceEnquiry],
+    ) -> Tuple[bool, str]:
+        """Validate active status, partner category, country, and product compatibility."""
+        if not partner.is_active:
+            return False, f"Partner '{partner.name}' is disabled and cannot receive referrals."
+        if partner.approval_status != PartnerApprovalStatusChoices.APPROVED:
+            return False, f"Partner '{partner.name}' is not approved ({partner.approval_status}) and cannot receive referrals."
+
+        is_finance = isinstance(enquiry, VehicleFinanceEnquiry)
+
+        if is_finance:
+            if partner.partner_type not in (
+                FinanceInsurancePartnerTypeChoices.FINANCE,
+                FinanceInsurancePartnerTypeChoices.BOTH,
+            ):
+                return (
+                    False,
+                    f"Partner '{partner.name}' is an insurance-only provider and cannot receive finance enquiries.",
+                )
+        else:
+            if partner.partner_type not in (
+                FinanceInsurancePartnerTypeChoices.INSURANCE,
+                FinanceInsurancePartnerTypeChoices.BOTH,
+            ):
+                return (
+                    False,
+                    f"Partner '{partner.name}' is a finance-only provider and cannot receive insurance enquiries.",
+                )
+
+        country = cls.resolve_enquiry_country(enquiry)
+        if not partner.supports_country(country):
+            return False, f"Partner '{partner.name}' does not support referrals in region '{country}'."
+
+        product_code = '' if is_finance else (getattr(enquiry, 'insurance_type', '') or '')
+        if not partner.supports_product(product_code, is_finance=is_finance):
+            if is_finance:
+                return (
+                    False,
+                    f"Partner '{partner.name}' does not support compatible automotive finance products for this enquiry.",
+                )
+            return (
+                False,
+                f"Partner '{partner.name}' does not support insurance product '{product_code}'.",
+            )
+
+        return True, ''
+
+    @classmethod
+    def get_eligible_partners_for_enquiry(
+        cls,
+        enquiry: Union[VehicleFinanceEnquiry, VehicleInsuranceEnquiry],
+    ) -> List[FinanceInsurancePartner]:
+        """Return active partners eligible for the given finance or insurance enquiry."""
+        is_finance = isinstance(enquiry, VehicleFinanceEnquiry)
+        allowed_types = (
+            [FinanceInsurancePartnerTypeChoices.FINANCE, FinanceInsurancePartnerTypeChoices.BOTH]
+            if is_finance
+            else [FinanceInsurancePartnerTypeChoices.INSURANCE, FinanceInsurancePartnerTypeChoices.BOTH]
+        )
+        candidates = FinanceInsurancePartner.objects.filter(
+            is_active=True,
+            approval_status=PartnerApprovalStatusChoices.APPROVED,
+            partner_type__in=allowed_types,
+        ).order_by('name')
+
+        eligible: List[FinanceInsurancePartner] = []
+        for partner in candidates:
+            ok, _ = cls.check_partner_eligibility(partner, enquiry)
+            if ok:
+                eligible.append(partner)
+        return eligible
 
     @classmethod
     @transaction.atomic
@@ -398,29 +580,9 @@ class FinanceInsuranceService:
             raise ValidationError("Cannot assign referral to a disabled partner. Please select an active partner.")
 
         is_finance = isinstance(enquiry, VehicleFinanceEnquiry)
-
-        # Validate partner capability match
-        if is_finance:
-            if partner.partner_type not in (
-                FinanceInsurancePartnerTypeChoices.FINANCE,
-                FinanceInsurancePartnerTypeChoices.BOTH,
-            ):
-                raise ValidationError(f"Partner '{partner.name}' is an insurance-only provider and cannot receive finance enquiries.")
-        else:
-            if partner.partner_type not in (
-                FinanceInsurancePartnerTypeChoices.INSURANCE,
-                FinanceInsurancePartnerTypeChoices.BOTH,
-            ):
-                raise ValidationError(f"Partner '{partner.name}' is a finance-only provider and cannot receive insurance enquiries.")
-
-        # Country compatibility check
-        country = (
-            getattr(enquiry.listing.organisation, 'country', 'GB')
-            if getattr(enquiry.listing, 'organisation', None)
-            else 'GB'
-        )
-        if not partner.can_receive_referrals(country_code=country):
-            raise ValidationError(f"Partner '{partner.name}' does not support referrals in region '{country}'.")
+        eligible, reason = cls.check_partner_eligibility(partner, enquiry)
+        if not eligible:
+            raise ValidationError(reason)
 
         old_partner = enquiry.assigned_partner
         is_reassignment = old_partner is not None and old_partner != partner
@@ -462,6 +624,7 @@ class FinanceInsuranceService:
             partner=partner,
             notes=notes or f"Enquiry assigned to {partner.name}.",
             is_internal=True,
+            visibility_scope=EnquiryReferralActivity.VisibilityScopeChoices.STAFF_ONLY,
         )
 
         record_audit_entry(
@@ -490,11 +653,24 @@ class FinanceInsuranceService:
         notes: str = '',
     ) -> Union[VehicleFinanceEnquiry, VehicleInsuranceEnquiry]:
         """Dispatch/refer the enquiry packet to the assigned partner."""
+        if enquiry.status in (
+            EnquiryStatusChoices.CANCELLED,
+            EnquiryStatusChoices.REJECTED,
+            EnquiryStatusChoices.COMPLETED,
+        ):
+            raise ValidationError(
+                f"Enquiry {enquiry.enquiry_number} cannot be dispatched in status '{enquiry.get_status_display()}'."
+            )
+
         if not enquiry.assigned_partner:
             raise ValidationError("Enquiry must have an assigned partner before it can be referred.")
 
         if not enquiry.assigned_partner.is_active:
             raise ValidationError("Assigned partner is disabled. Please reassign to an active partner before referring.")
+
+        eligible, reason = cls.check_partner_eligibility(enquiry.assigned_partner, enquiry)
+        if not eligible:
+            raise ValidationError(f"{reason} Please reassign to an eligible partner before dispatching.")
 
         old_status = enquiry.status
         enquiry.status = EnquiryStatusChoices.REFERRED
@@ -523,6 +699,7 @@ class FinanceInsuranceService:
             partner=enquiry.assigned_partner,
             notes=notes or f"Application packet referred to {enquiry.assigned_partner.name}.",
             is_internal=False,
+            visibility_scope=EnquiryReferralActivity.VisibilityScopeChoices.ALL_PARTIES,
         )
 
         record_audit_entry(
@@ -552,7 +729,7 @@ class FinanceInsuranceService:
         staff_internal_notes: str = '',
         buyer_visible_remarks: str = '',
     ) -> Union[VehicleFinanceEnquiry, VehicleInsuranceEnquiry]:
-        """Update enquiry lifecycle status, record partner decision, or append follow-up notes."""
+        """Update enquiry lifecycle status, record offline manual partner decision, or append follow-up notes."""
         if new_status not in EnquiryStatusChoices.values:
             raise ValidationError(f"Invalid enquiry status '{new_status}'.")
 
@@ -562,10 +739,32 @@ class FinanceInsuranceService:
         if old_status == EnquiryStatusChoices.CANCELLED:
             raise ValidationError("Cannot update a cancelled enquiry.")
 
+        # Prevent silent bypass of versioned portal quote governance when portal quotes exist
+        has_portal_quotes = enquiry.quote_submissions.exists()
+        has_approved_portal_quote = has_portal_quotes and enquiry.quote_submissions.filter(
+            review_status=PartnerQuoteReviewStatusChoices.APPROVED_FOR_BUYER
+        ).exists()
+        if has_portal_quotes:
+            if partner_quote_details:
+                raise ValidationError(
+                    "This enquiry uses portal-submitted partner quotes. Review or request a revised quote "
+                    "through the F&I Quote Review workflow instead of overwriting quote details manually."
+                )
+            if new_status == EnquiryStatusChoices.APPROVED and not has_approved_portal_quote:
+                raise ValidationError(
+                    "Cannot mark an enquiry APPROVED while portal-submitted quotes are unapproved. "
+                    "Approve a quote submission in the Quote Review queue."
+                )
+
         enquiry.status = new_status
+        quote_source = ''
 
         if partner_quote_details:
-            enquiry.partner_quote_details = partner_quote_details
+            quote_source = 'STAFF_MANUAL'
+            enquiry.partner_quote_details = {
+                **partner_quote_details,
+                'quote_source': quote_source,
+            }
             enquiry.partner_responded_at = timezone.now()
 
         if staff_internal_notes:
@@ -584,17 +783,40 @@ class FinanceInsuranceService:
         ])
 
         is_finance = isinstance(enquiry, VehicleFinanceEnquiry)
+        is_internal_entry = not bool(buyer_visible_remarks)
+        activity_type = (
+            EnquiryReferralActivity.ActivityTypeChoices.PARTNER_RESPONSE_RECORDED
+            if partner_quote_details
+            else EnquiryReferralActivity.ActivityTypeChoices.STATUS_CHANGED
+        )
+        # Preserve activity_type == STATUS_CHANGED compatibility if no manual quote payload, else record status change semantics
+        if partner_quote_details and old_status != new_status:
+            activity_type = EnquiryReferralActivity.ActivityTypeChoices.STATUS_CHANGED
+
         EnquiryReferralActivity.objects.create(
             finance_enquiry=enquiry if is_finance else None,
             insurance_enquiry=enquiry if not is_finance else None,
-            activity_type=EnquiryReferralActivity.ActivityTypeChoices.STATUS_CHANGED,
+            activity_type=activity_type,
             actor=staff_user,
             from_status=old_status,
             to_status=new_status,
             partner=enquiry.assigned_partner,
             notes=buyer_visible_remarks or staff_internal_notes or f"Status updated from {old_status} to {new_status}.",
-            is_internal=not bool(buyer_visible_remarks),
+            is_internal=is_internal_entry,
+            visibility_scope=(
+                EnquiryReferralActivity.VisibilityScopeChoices.STAFF_ONLY
+                if is_internal_entry
+                else EnquiryReferralActivity.VisibilityScopeChoices.ALL_PARTIES
+            ),
         )
+
+        audit_meta: Dict[str, Any] = {
+            'enquiry_number': enquiry.enquiry_number,
+            'from_status': old_status,
+            'to_status': new_status,
+        }
+        if quote_source:
+            audit_meta['quote_source'] = quote_source
 
         record_audit_entry(
             event_type='ENQUIRY_STATUS_UPDATED',
@@ -602,11 +824,7 @@ class FinanceInsuranceService:
             resource_type='VehicleFinanceEnquiry' if is_finance else 'VehicleInsuranceEnquiry',
             resource_id=str(enquiry.id),
             actor_id=staff_user.id,
-            metadata={
-                'enquiry_number': enquiry.enquiry_number,
-                'from_status': old_status,
-                'to_status': new_status,
-            },
+            metadata=audit_meta,
         )
 
         return enquiry
@@ -634,6 +852,12 @@ class FinanceInsuranceService:
 
         approved_finance = finance_qs.filter(status=EnquiryStatusChoices.APPROVED).count()
         approved_insurance = insurance_qs.filter(status=EnquiryStatusChoices.APPROVED).count()
+        pending_partner_applications = PartnerApplication.objects.filter(
+            status=PartnerApplicationStatusChoices.PENDING_REVIEW
+        ).count()
+        pending_quote_reviews = PartnerQuoteSubmission.objects.filter(
+            review_status=PartnerQuoteReviewStatusChoices.PENDING_STAFF_REVIEW
+        ).count()
 
         return {
             'total_finance_enquiries': total_finance,
@@ -642,6 +866,8 @@ class FinanceInsuranceService:
             'total_pending_assignment': pending_finance + pending_insurance,
             'total_referred': referred_finance + referred_insurance,
             'total_approved': approved_finance + approved_insurance,
+            'pending_partner_applications': pending_partner_applications,
+            'pending_quote_reviews': pending_quote_reviews,
             'finance_by_status': {
                 'submitted': finance_qs.filter(status=EnquiryStatusChoices.SUBMITTED).count(),
                 'under_review': finance_qs.filter(status=EnquiryStatusChoices.UNDER_REVIEW).count(),

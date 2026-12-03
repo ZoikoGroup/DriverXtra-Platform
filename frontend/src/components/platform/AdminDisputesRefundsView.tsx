@@ -52,11 +52,14 @@ function formatMonetaryAmount(value: unknown): string {
 
 export default function AdminDisputesRefundsView() {
   const { user } = useAuth();
-  const isPlatformAdmin = Boolean(user?.is_superuser || user?.activeRole === "ADMIN" || user?.rawRoles?.includes("ADMIN"));
+  const isPlatformAdmin = Boolean(
+    user?.activeRole === "ADMIN" ||
+    (!user?.activeRole && (user?.is_superuser || user?.rawRoles?.includes("ADMIN")))
+  );
   const userPerms = Array.isArray(user?.permissions) ? user.permissions : [];
-  const canManageDisputes = isPlatformAdmin || userPerms.includes("dispute.manage") || user?.staff_role?.code === "DISPUTE_MANAGER";
+  const canManageDisputes = isPlatformAdmin || userPerms.includes("dispute.manage");
   const canManageRefunds = isPlatformAdmin || userPerms.includes("order.refund") || userPerms.includes("finance.payout");
-  const canSettleRefunds = isPlatformAdmin || userPerms.includes("finance.payout") || user?.staff_role?.code === "FINANCE_OFFICER";
+  const canSettleRefunds = isPlatformAdmin || userPerms.includes("finance.payout");
 
   // Navigation
   const [activeTab, setActiveTab] = useState<"disputes" | "refunds" | "issue_refund">(

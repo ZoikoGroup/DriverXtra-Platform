@@ -15,10 +15,12 @@ def _authenticate_token(token_string: str):
     """Returns (user, session_version) for a valid access token, else (AnonymousUser(), None).
 
     Applies the same account rules as HTTP authentication: the account must be usable
-    (is_active and not SUSPENDED/DEACTIVATED) and the token's session version ('sv', missing = 0)
-    must equal the user's current session version.
+    (is_active and not SUSPENDED/DEACTIVATED), the token's session version ('sv', missing = 0)
+    must equal the user's current session version, and any 'active_role' claim must still
+    be held by the user and is bound to ``user._token_active_role`` for RBAC checks.
     """
     from apps.identity.authentication import (
+        bind_token_active_role,
         claimed_session_version,
         is_account_usable,
         session_version_matches,
@@ -32,6 +34,7 @@ def _authenticate_token(token_string: str):
         if not is_account_usable(user) or not session_version_matches(user, access_token):
             logger.info("WebSocket JWT rejected: account unusable or session revoked (user %s).", user_id)
             return AnonymousUser(), None
+        bind_token_active_role(user, access_token)
         return user, claimed_session_version(access_token)
     except (InvalidToken, TokenError, User.DoesNotExist, Exception) as exc:
         logger.debug("WebSocket JWT authentication failed: %s", exc)
@@ -73,9 +76,10 @@ class JWTAuthMiddleware:
         if token:
             user, session_version = await get_user_and_session_version_from_token(token)
             scope["user"] = user
-            # Session version the connection was authenticated with; the consumer re-checks it
-            # against the database on every incoming message and outgoing broadcast.
+            # Session version and active role the connection was authenticated with; the consumer
+            # re-checks them against the database on every incoming message and outgoing broadcast.
             scope["jwt_session_version"] = session_version
+            scope["jwt_active_role"] = getattr(user, "_token_active_role", None)
         else:
             scope["user"] = AnonymousUser()
 

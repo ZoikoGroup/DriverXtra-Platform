@@ -57,9 +57,6 @@ import {
   Check,
   Lock,
   Megaphone,
-  Percent,
-  Calculator,
-  BadgePercent,
 } from "lucide-react";
 
 export default function SellerInventoryView() {
