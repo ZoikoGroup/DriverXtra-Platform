@@ -10,22 +10,13 @@ import {
   Search,
   Filter,
   RefreshCw,
-  Eye,
-  ShieldAlert,
   ShieldCheck,
   CheckCircle2,
-  XCircle,
   AlertTriangle,
-  Building2,
-  Phone,
-  Mail,
-  MapPin,
   Wrench,
-  Calendar,
   ChevronLeft,
   ChevronRight,
   X,
-  ClipboardList,
 } from "lucide-react";
 
 export default function AdminWorkshopManagementView() {

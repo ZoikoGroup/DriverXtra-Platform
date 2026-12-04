@@ -22,7 +22,15 @@ SEEDED_ROLE_PERMISSIONS = {
     'SUPPORT_AGENT': {'support.ticket.manage'},
     'VERIFICATION_OFFICER': {'seller.verify', 'listing.review', 'review.moderate'},
     'DISPUTE_MANAGER': {'dispute.manage', 'order.refund'},
-    'FINANCE_OFFICER': {'finance.payout', 'order.refund'},
+    'FINANCE_OFFICER': {
+        'finance.payout',
+        'order.refund',
+        'fi.finance_enquiry.manage',
+        'fi.insurance_enquiry.manage',
+        'fi.partner.manage',
+        'fi.referral.dispatch',
+        'fi.quote.record',
+    },
 }
 
 
@@ -116,10 +124,18 @@ def test_migration_graph_order():
     m12 = loader.disk_migrations[('identity', '0012_assign_unassigned_staff_verification_officer')]
     m13 = loader.disk_migrations[('identity', '0013_staffprofile_staff_role_protect')]
     m14 = loader.disk_migrations[('identity', '0014_add_advertising_permissions')]
+    m15 = loader.disk_migrations[('identity', '0015_deliveryaddress')]
+    m16 = loader.disk_migrations[('identity', '0016_phase1_staff_rbac_permissions')]
+    m17 = loader.disk_migrations[('identity', '0017_staffprofile_pending_totp_secret_and_more')]
+    m18 = loader.disk_migrations[('identity', '0018_alter_userrole_role')]
     assert ('identity', '0011_user_session_version') in m12.dependencies
     assert ('identity', '0012_assign_unassigned_staff_verification_officer') in m13.dependencies
     assert ('identity', '0013_staffprofile_staff_role_protect') in m14.dependencies
-    assert loader.graph.leaf_nodes('identity') == [('identity', '0014_add_advertising_permissions')]
+    assert ('identity', '0014_add_advertising_permissions') in m15.dependencies
+    assert ('identity', '0015_deliveryaddress') in m16.dependencies
+    assert ('identity', '0016_phase1_staff_rbac_permissions') in m17.dependencies
+    assert ('identity', '0017_staffprofile_pending_totp_secret_and_more') in m18.dependencies
+    assert loader.graph.leaf_nodes('identity') == [('identity', '0018_alter_userrole_role')]
 
 
 @pytest.mark.django_db

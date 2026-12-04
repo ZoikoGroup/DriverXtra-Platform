@@ -208,8 +208,8 @@ class WorkshopProfileManageSerializer(serializers.ModelSerializer):
         if 'can_collect_tax' in self.initial_data:
             request = self.context.get('request')
             user = getattr(request, 'user', None)
-            from apps.workshops.permissions import is_platform_admin_or_staff
-            if not (user and is_platform_admin_or_staff(user)):
+            from apps.workshops.permissions import can_manage_workshop_tax
+            if not (user and can_manage_workshop_tax(user)):
                 raise serializers.ValidationError({
                     'can_collect_tax': "Workshop owners and operators cannot grant themselves tax collection authorization. This requires platform administrator verification."
                 })

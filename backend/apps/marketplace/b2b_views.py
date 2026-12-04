@@ -10,6 +10,7 @@ from rest_framework import status, views, generics, permissions
 from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError, PermissionDenied, NotFound
 
+from common.permissions import IsPlatformStaff, HasAnyPermission
 from apps.identity.models import User, RoleChoices
 from apps.organisations.models import (
     Organisation,
@@ -85,18 +86,16 @@ logger = logging.getLogger(__name__)
 
 
 class IsStaffOrPricingAdmin(permissions.BasePermission):
-    """Allows access to staff, superusers, or users with administrative/commercial permissions."""
+    """Allows access only to effective platform admins or staff with commercial.manage permission."""
 
     def has_permission(self, request, view):
         user = request.user
         if not (user and user.is_authenticated):
             return False
-        return (
-            user.is_superuser
-            or user.is_staff
-            or user.has_role(RoleChoices.ADMIN)
-            or user.has_role(RoleChoices.STAFF)
-            or user.has_permission('commercial.manage')
+        is_admin = getattr(user, 'is_effective_admin', False)
+        return bool(
+            is_admin
+            or (hasattr(user, 'has_permission') and user.has_permission('commercial.manage'))
         )
 
 
@@ -141,11 +140,8 @@ class DealerPricingRuleListCreateView(views.APIView):
 
     def get(self, request):
         user = request.user
-        is_admin = (
-            user.is_superuser
-            or user.is_staff
-            or user.has_role(RoleChoices.ADMIN)
-            or user.has_role(RoleChoices.STAFF)
+        is_admin = getattr(user, 'is_effective_admin', False) or (
+            hasattr(user, 'has_permission') and user.has_permission('commercial.manage')
         )
 
         queryset = DealerPricingRule.objects.all().select_related(
@@ -216,11 +212,8 @@ class DealerPricingRuleDetailView(views.APIView):
     def get(self, request, pk):
         rule = self.get_object(pk)
         user = request.user
-        is_admin = (
-            user.is_superuser
-            or user.is_staff
-            or user.has_role(RoleChoices.ADMIN)
-            or user.has_role(RoleChoices.STAFF)
+        is_admin = getattr(user, 'is_effective_admin', False) or (
+            hasattr(user, 'has_permission') and user.has_permission('commercial.manage')
         )
         if not is_admin:
             is_eligible, _, org, profile, tier = DealerPricingService.evaluate_dealer_eligibility(user=user)
@@ -466,11 +459,9 @@ class DealerApplicationSubmitView(views.APIView):
 
     def get(self, request):
         user = request.user
-        is_admin = (
-            user.is_superuser
-            or user.is_staff
-            or user.has_role(RoleChoices.ADMIN)
-            or user.has_role(RoleChoices.STAFF)
+        is_admin = getattr(user, 'is_effective_admin', False) or (
+            hasattr(user, 'has_permission')
+            and (user.has_permission('commercial.manage') or user.has_permission('seller.verify'))
         )
         if is_admin:
             status_param = request.query_params.get('status')
@@ -556,7 +547,11 @@ class DealerApplicationMeView(views.APIView):
             target_org = Organisation.objects.filter(pk=org_id).first()
             if not target_org:
                 return Response({"error": "Organisation not found."}, status=status.HTTP_404_NOT_FOUND)
-            if not (user.is_superuser or user.is_staff or target_org.is_member(user)):
+            is_b2b_admin = getattr(user, 'is_effective_admin', False) or (
+                hasattr(user, 'has_permission')
+                and (user.has_permission('commercial.manage') or user.has_permission('seller.verify'))
+            )
+            if not (is_b2b_admin or target_org.is_member(user)):
                 raise PermissionDenied("You do not have access to view this organisation's application.")
         else:
             membership = user.organisation_memberships.filter(is_active=True).select_related('organisation').first()
@@ -596,7 +591,7 @@ class AdminDealerApplicationListView(views.APIView):
     GET /api/v1/marketplace/b2b/admin/applications/
     Filters: ?status=PENDING, ?search=
     """
-    permission_classes = [IsStaffOrPricingAdmin]
+    permission_classes = [IsPlatformStaff, HasAnyPermission('commercial.manage', 'seller.verify')]
 
     def get(self, request):
         status_param = request.query_params.get('status', 'PENDING')
@@ -624,7 +619,7 @@ class AdminDealerApplicationDetailView(views.APIView):
     Platform admin view of specific dealer application.
     GET /api/v1/marketplace/b2b/admin/applications/<uuid:pk>/
     """
-    permission_classes = [IsStaffOrPricingAdmin]
+    permission_classes = [IsPlatformStaff, HasAnyPermission('commercial.manage', 'seller.verify')]
 
     def get(self, request, pk):
         profile = DealerOrganisationProfile.objects.filter(pk=pk).select_related(
@@ -647,7 +642,7 @@ class AdminDealerApplicationReviewView(views.APIView):
     Platform admin endpoint to approve or reject a dealer application.
     POST /api/v1/marketplace/b2b/admin/applications/<uuid:pk>/review/
     """
-    permission_classes = [IsStaffOrPricingAdmin]
+    permission_classes = [IsPlatformStaff, HasAnyPermission('commercial.manage', 'seller.verify')]
 
     def post(self, request, pk):
         profile = DealerOrganisationProfile.objects.filter(pk=pk).select_related(
@@ -709,8 +704,8 @@ class PurchaseOrderListCreateView(views.APIView):
         user = request.user
         qs = PurchaseOrder.objects.select_related('organisation', 'created_by', 'order').prefetch_related('items')
 
-        # Multi-tenant isolation: Platform staff can view all, otherwise strictly scoped to user's organisations
-        is_platform_admin = user.is_superuser or getattr(user, 'role', '') in ('ADMIN', 'MARKETPLACE_ADMIN')
+        # Multi-tenant isolation: Effective platform admin can view all, otherwise scoped to user's organisations
+        is_platform_admin = getattr(user, 'is_effective_admin', False)
         if not is_platform_admin:
             user_org_ids = list(
                 OrganisationMembership.objects.filter(
@@ -802,7 +797,7 @@ class PurchaseOrderDetailView(views.APIView):
         if not po:
             raise NotFound("Purchase Order not found.")
 
-        is_platform_admin = user.is_superuser or getattr(user, 'role', '') in ('ADMIN', 'MARKETPLACE_ADMIN')
+        is_platform_admin = getattr(user, 'is_effective_admin', False)
         if not is_platform_admin:
             is_member = po.organisation.memberships.filter(user=user, is_active=True).exists()
             if not is_member:
@@ -1116,7 +1111,7 @@ class PurchaseOrderPDFView(views.APIView):
             raise NotFound("Purchase Order not found.")
 
         # Multi-tenant isolation
-        is_platform_admin = request.user.is_superuser or getattr(request.user, 'role', '') in ('ADMIN', 'MARKETPLACE_ADMIN')
+        is_platform_admin = getattr(request.user, 'is_effective_admin', False)
         if not is_platform_admin:
             is_member = po.organisation.memberships.filter(user=request.user, is_active=True).exists()
             if not is_member:
@@ -1140,15 +1135,11 @@ class PurchaseOrderPDFView(views.APIView):
 def is_finance_or_admin(user: Any) -> bool:
     if not user or not user.is_authenticated:
         return False
-    if user.is_superuser or getattr(user, 'role', '') in ('ADMIN', 'MARKETPLACE_ADMIN'):
+    if getattr(user, 'is_effective_admin', False):
         return True
-    if hasattr(user, 'has_role') and (user.has_role('ADMIN') or user.has_role('MARKETPLACE_ADMIN')):
-        return True
-    if hasattr(user, 'staff_role') and getattr(user.staff_role, 'code', '') == 'FINANCE_OFFICER':
-        return True
-    if hasattr(user, 'has_permission') and user.has_permission('finance.payout'):
-        return True
-    return False
+    if not getattr(user, 'is_platform_staff', False):
+        return False
+    return bool(hasattr(user, 'has_permission') and user.has_permission('finance.payout'))
 
 
 def resolve_dealer_org_for_user(user: Any, requested_org_id: Optional[str] = None) -> DealerOrganisationProfile:

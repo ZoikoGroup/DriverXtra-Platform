@@ -78,10 +78,18 @@ class TicketMessageSerializer(serializers.ModelSerializer):
 
     def get_attachments(self, obj):
         request = self.context.get('request')
-        is_staff = request and (
-            getattr(request.user, 'is_superuser', False)
-            or getattr(request.user, 'role', '') == 'ADMIN'
-            or (hasattr(request.user, 'has_permission') and request.user.has_permission('support.ticket.manage'))
+        user = getattr(request, 'user', None)
+        is_staff = bool(
+            user
+            and user.is_authenticated
+            and (
+                getattr(user, 'is_effective_admin', False)
+                or (
+                    getattr(user, 'is_platform_staff', False)
+                    and hasattr(user, 'has_permission')
+                    and user.has_permission('support.ticket.manage')
+                )
+            )
         )
         qs = obj.attachments.all()
         if not is_staff:

@@ -307,9 +307,9 @@ class TestSellerCampaignApi:
 
 @pytest.mark.django_db
 class TestAdminAdvertisingApi:
-    """Verifies platform staff review and administration endpoints."""
+    """Verifies platform staff review and administration endpoints require advertising permissions."""
 
-    def test_admin_approve_campaign(self, staff_user, seller_user, seller_vehicle):
+    def test_admin_approve_campaign(self, admin_user, seller_user, seller_vehicle):
         today = timezone.localdate()
         campaign = AdvertisingCampaignService.create_campaign(
             seller=seller_user,
@@ -322,17 +322,17 @@ class TestAdminAdvertisingApi:
         AdvertisingCampaignService.submit_campaign(campaign, seller_user)
 
         client = APIClient()
-        client.force_authenticate(user=staff_user)
+        client.force_authenticate(user=admin_user)
 
         response = client.post(
             f'/api/v1/marketplace/advertising/admin/campaigns/{campaign.id}/review/',
-            data={"action": "APPROVE", "notes": "Approved by staff."},
+            data={"action": "APPROVE", "notes": "Approved by admin."},
             format='json',
         )
         assert response.status_code == status.HTTP_200_OK
         assert response.data['campaign']['status'] == CampaignStatusChoices.APPROVED
 
-    def test_admin_reject_campaign_with_mandatory_reason(self, staff_user, seller_user, seller_vehicle):
+    def test_admin_reject_campaign_with_mandatory_reason(self, admin_user, seller_user, seller_vehicle):
         today = timezone.localdate()
         campaign = AdvertisingCampaignService.create_campaign(
             seller=seller_user,
@@ -345,7 +345,7 @@ class TestAdminAdvertisingApi:
         AdvertisingCampaignService.submit_campaign(campaign, seller_user)
 
         client = APIClient()
-        client.force_authenticate(user=staff_user)
+        client.force_authenticate(user=admin_user)
 
         # Rejection without reason fails
         resp_fail = client.post(
@@ -365,21 +365,31 @@ class TestAdminAdvertisingApi:
         assert resp_ok.data['campaign']['status'] == CampaignStatusChoices.REJECTED
         assert resp_ok.data['campaign']['rejection_reason'] == "Low quality imagery."
 
-    def test_admin_self_approval_guard(self, staff_user, seller_vehicle):
-        """Staff user cannot approve their own campaign."""
+    def test_admin_self_approval_guard(self, seller_vehicle):
+        """Non-superuser reviewer/admin cannot approve their own campaign."""
+        reviewer = User.objects.create_user(
+            email='ad_reviewer@driverxtra.com',
+            password='SecurePassword123!',
+            is_staff=True,
+            is_email_verified=True,
+        )
+        reviewer.add_role(RoleChoices.ADMIN)
+        seller_vehicle.seller = reviewer
+        seller_vehicle.save(update_fields=['seller'])
+
         today = timezone.localdate()
         campaign = AdvertisingCampaignService.create_campaign(
-            seller=staff_user,
-            title="Staff Self Campaign",
+            seller=reviewer,
+            title="Admin Self Campaign",
             campaign_type=CampaignTypeChoices.VEHICLES,
             currency="GBP",
             start_date=today,
         )
-        AdvertisingCampaignService.attach_listings(campaign, [seller_vehicle.id], staff_user)
-        AdvertisingCampaignService.submit_campaign(campaign, staff_user)
+        AdvertisingCampaignService.attach_listings(campaign, [seller_vehicle.id], reviewer)
+        AdvertisingCampaignService.submit_campaign(campaign, reviewer)
 
         client = APIClient()
-        client.force_authenticate(user=staff_user)
+        client.force_authenticate(user=reviewer)
 
         response = client.post(
             f'/api/v1/marketplace/advertising/admin/campaigns/{campaign.id}/review/',
@@ -388,15 +398,22 @@ class TestAdminAdvertisingApi:
         )
         assert response.status_code in (status.HTTP_400_BAD_REQUEST, status.HTTP_403_FORBIDDEN)
 
-    def test_admin_overview_metrics(self, staff_user, active_sponsored_vehicle):
+    def test_admin_overview_metrics(self, admin_user, active_sponsored_vehicle):
         client = APIClient()
-        client.force_authenticate(user=staff_user)
+        client.force_authenticate(user=admin_user)
 
         response = client.get('/api/v1/marketplace/advertising/admin/overview/')
         assert response.status_code == status.HTTP_200_OK
         assert response.data['total_campaigns'] >= 1
         assert response.data['active_campaigns'] >= 1
         assert response.data['total_revenue_minor'] >= active_sponsored_vehicle.total_budget_minor
+
+    def test_staff_without_advertising_permission_forbidden(self, staff_user):
+        client = APIClient()
+        client.force_authenticate(user=staff_user)
+
+        assert client.get('/api/v1/marketplace/advertising/admin/campaigns/').status_code == status.HTTP_403_FORBIDDEN
+        assert client.get('/api/v1/marketplace/advertising/admin/overview/').status_code == status.HTTP_403_FORBIDDEN
 
     def test_non_staff_forbidden_from_admin_endpoints(self, seller_user):
         client = APIClient()
@@ -615,7 +632,7 @@ class TestAdvertisingCampaignPaymentSessionApi:
         data = response.data
         assert data['currency'] == "GBP"
         assert 'session_data' in data
-        assert data['session_data']['provider_order_id'].startswith("pi_test_")
+        assert data['session_data']['provider_order_id'].startswith("cs_test_")
 
         approved_vehicle_campaign.refresh_from_db()
         assert approved_vehicle_campaign.status == CampaignStatusChoices.PAYMENT_PENDING
@@ -625,7 +642,7 @@ class TestAdvertisingCampaignPaymentSessionApi:
     def test_payment_session_get_resumes_existing_session(self, approved_vehicle_campaign, seller_user):
         approved_vehicle_campaign.status = CampaignStatusChoices.PAYMENT_PENDING
         approved_vehicle_campaign.payment_status = CampaignPaymentStatusChoices.PENDING
-        approved_vehicle_campaign.payment_reference = "pi_test_resume_9876543210"
+        approved_vehicle_campaign.payment_reference = "cs_test_resume_9876543210"
         approved_vehicle_campaign.save()
 
         client = APIClient()
@@ -636,7 +653,7 @@ class TestAdvertisingCampaignPaymentSessionApi:
         )
         assert response.status_code == status.HTTP_200_OK
         data = response.data
-        assert data['session_data']['provider_order_id'] == "pi_test_resume_9876543210"
+        assert data['session_data']['provider_order_id'] == "cs_test_resume_9876543210"
 
     def test_payment_session_confirm_action(self, approved_vehicle_campaign, seller_user):
         approved_vehicle_campaign.status = CampaignStatusChoices.PAYMENT_PENDING

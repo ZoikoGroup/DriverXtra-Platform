@@ -135,7 +135,7 @@ class WorkshopChatConsumer(AsyncJsonWebsocketConsumer):
 
     @database_sync_to_async
     def _session_still_valid(self):
-        """Fresh database check: account usable and session version unchanged since connect.
+        """Fresh database check: account usable, session version and active role valid.
 
         The expected version comes from the JWT used to connect (set by JWTAuthMiddleware);
         a missing value means version 0, matching tokens issued before session versions existed.
@@ -147,13 +147,18 @@ class WorkshopChatConsumer(AsyncJsonWebsocketConsumer):
             return False
         current = (
             get_user_model().objects.filter(pk=user_id)
-            .only("is_active", "status", "session_version")
+            .only("is_active", "status", "session_version", "is_superuser")
             .first()
         )
         if current is None or not is_account_usable(current):
             return False
         expected = self.scope.get("jwt_session_version", 0)
-        return expected is not None and current.session_version == expected
+        if expected is None or current.session_version != expected:
+            return False
+        active_role = self.scope.get("jwt_active_role")
+        if active_role and not current.has_role(active_role):
+            return False
+        return True
 
     @database_sync_to_async
     def _get_and_authorize_conversation(self):

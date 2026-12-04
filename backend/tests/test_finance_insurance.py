@@ -671,3 +671,579 @@ def test_staff_fi_overview_metrics(test_setup):
     assert data['total_insurance_enquiries'] >= 1
     assert data['total_active_partners'] >= 2
     assert data['total_pending_assignment'] >= 2
+
+
+# =============================================================================
+# Regression Tests: Employment Status, Currency & Amount Validation
+# =============================================================================
+
+@pytest.mark.parametrize(
+    "employment_value,expected_label",
+    [
+        (EmploymentStatusChoices.FULL_TIME, "Employed (Full-Time)"),
+        (EmploymentStatusChoices.PART_TIME, "Employed (Part-Time)"),
+        (EmploymentStatusChoices.SELF_EMPLOYED, "Self-Employed / Business Owner"),
+        (EmploymentStatusChoices.RETIRED, "Retired"),
+        (EmploymentStatusChoices.OTHER, "Other"),
+    ],
+)
+def test_finance_enquiry_all_supported_employment_statuses_and_visibility(
+    test_setup, employment_value, expected_label
+):
+    """Every supported EmploymentStatusChoices value creates an enquiry visible to both buyer and admin."""
+    buyer_client = test_setup['buyer_client']
+    staff_client = test_setup['staff_client']
+    seller = test_setup['seller']
+    base_listing = test_setup['listing']
+
+    vehicle = VehicleListing.objects.create(
+        seller=seller,
+        organisation=base_listing.organisation,
+        title=f"2024 BMW Test ({employment_value})",
+        make=base_listing.make,
+        model=base_listing.model,
+        year=2024,
+        price=Decimal("45000.00"),
+        currency="GBP",
+        status=ListingStatusChoices.APPROVED,
+        mileage=1200,
+    )
+
+    payload = {
+        'listing_id': str(vehicle.id),
+        'requested_loan_amount': '35000.00',
+        'loan_tenure_months': 48,
+        'down_payment_amount': '10000.00',
+        'currency': 'GBP',
+        'employment_status': employment_value,
+        'annual_income_range': '£35,000 - £50,000',
+        'buyer_phone': '+44 7700 900123',
+        'buyer_notes': f'Finance test for {employment_value}',
+    }
+
+    res = buyer_client.post('/api/v1/marketplace/finance-enquiries/', data=payload, format='json')
+    assert res.status_code == status.HTTP_201_CREATED
+    created = res.json()
+    assert created['employment_status'] == employment_value
+    assert created['employment_status_display'] == expected_label
+    assert created['currency'] == 'GBP'
+    assert Decimal(created['listing']['price']) == Decimal('45000.00')
+    assert Decimal(created['requested_loan_amount']) == Decimal('35000.00')
+    assert Decimal(created['down_payment_amount']) == Decimal('10000.00')
+
+    # Buyer can view the submitted enquiry
+    buyer_list = buyer_client.get('/api/v1/marketplace/finance-enquiries/')
+    assert buyer_list.status_code == status.HTTP_200_OK
+    buyer_ids = [item['id'] for item in buyer_list.json()['results']]
+    assert created['id'] in buyer_ids
+
+    # Admin / staff sees the exact same enquiry in Finance Applications
+    admin_list = staff_client.get('/api/v1/marketplace/admin/finance-enquiries/')
+    assert admin_list.status_code == status.HTTP_200_OK
+    admin_match = next((item for item in admin_list.json()['results'] if item['id'] == created['id']), None)
+    assert admin_match is not None
+    assert admin_match['employment_status'] == employment_value
+    assert admin_match['employment_status_display'] == expected_label
+    assert admin_match['annual_income_range'] == '£35,000 - £50,000'
+
+
+@pytest.mark.parametrize("bad_status", ["EMPLOYED", "BUSINESS_OWNER", "CONTRACTOR", "INVALID"])
+def test_finance_enquiry_rejects_invalid_employment_status(test_setup, bad_status):
+    """Invalid employment_status values (including legacy 'EMPLOYED') fail cleanly with 400."""
+    buyer_client = test_setup['buyer_client']
+    listing = test_setup['listing']
+
+    res = buyer_client.post(
+        '/api/v1/marketplace/finance-enquiries/',
+        data={
+            'listing_id': str(listing.id),
+            'requested_loan_amount': '30000.00',
+            'loan_tenure_months': 36,
+            'down_payment_amount': '5000.00',
+            'employment_status': bad_status,
+        },
+        format='json',
+    )
+    assert res.status_code == status.HTTP_400_BAD_REQUEST
+    body = res.json()
+    fields = body.get('details', body)
+    assert 'employment_status' in fields
+    assert 'Please select a valid employment status' in str(fields['employment_status'])
+
+
+def test_finance_enquiry_inr_currency_and_price_consistency_checks(test_setup):
+    """Finance submission respects INR currency and rejects mismatched currencies or inconsistent amounts."""
+    buyer_client = test_setup['buyer_client']
+    seller = test_setup['seller']
+    base_listing = test_setup['listing']
+
+    inr_org = Organisation.objects.create(
+        name="Mumbai Prestige Motors",
+        type=OrganisationTypeChoices.DEALER_GROUP,
+        country="IN",
+        jurisdiction="IN-MH",
+        created_by=seller,
+        is_active=True,
+    )
+    inr_vehicle = VehicleListing.objects.create(
+        seller=seller,
+        organisation=inr_org,
+        title="2024 BMW M340i xDrive India",
+        make=base_listing.make,
+        model=base_listing.model,
+        year=2024,
+        price=Decimal("7200000.00"),
+        currency="INR",
+        status=ListingStatusChoices.APPROVED,
+        mileage=500,
+    )
+
+    # Mixed currency (GBP supplied for an INR listing) is rejected
+    res_mixed = buyer_client.post(
+        '/api/v1/marketplace/finance-enquiries/',
+        data={
+            'listing_id': str(inr_vehicle.id),
+            'requested_loan_amount': '5000000.00',
+            'down_payment_amount': '1000000.00',
+            'currency': 'GBP',
+            'employment_status': EmploymentStatusChoices.FULL_TIME,
+        },
+        format='json',
+    )
+    assert res_mixed.status_code == status.HTTP_400_BAD_REQUEST
+    assert 'Currency mismatch' in str(res_mixed.json())
+
+    # Loan + down payment exceeding listing price is rejected
+    res_over = buyer_client.post(
+        '/api/v1/marketplace/finance-enquiries/',
+        data={
+            'listing_id': str(inr_vehicle.id),
+            'requested_loan_amount': '6500000.00',
+            'down_payment_amount': '1500000.00',
+            'currency': 'INR',
+            'employment_status': EmploymentStatusChoices.SELF_EMPLOYED,
+        },
+        format='json',
+    )
+    assert res_over.status_code == status.HTTP_400_BAD_REQUEST
+    assert 'cannot exceed the vehicle price' in str(res_over.json())
+
+    # Invalid phone rejected
+    res_phone = buyer_client.post(
+        '/api/v1/marketplace/finance-enquiries/',
+        data={
+            'listing_id': str(inr_vehicle.id),
+            'requested_loan_amount': '5000000.00',
+            'down_payment_amount': '2200000.00',
+            'currency': 'INR',
+            'employment_status': EmploymentStatusChoices.PART_TIME,
+            'buyer_phone': '123',
+        },
+        format='json',
+    )
+    assert res_phone.status_code == status.HTTP_400_BAD_REQUEST
+    phone_body = res_phone.json()
+    assert 'buyer_phone' in phone_body.get('details', phone_body)
+
+    # Valid INR submission succeeds and records INR currency
+    res_ok = buyer_client.post(
+        '/api/v1/marketplace/finance-enquiries/',
+        data={
+            'listing_id': str(inr_vehicle.id),
+            'requested_loan_amount': '5500000.00',
+            'down_payment_amount': '1700000.00',
+            'loan_tenure_months': 60,
+            'currency': 'INR',
+            'employment_status': EmploymentStatusChoices.SELF_EMPLOYED,
+            'annual_income_range': '₹12,00,000 - ₹20,00,000',
+            'buyer_phone': '+91 98765 43210',
+        },
+        format='json',
+    )
+    assert res_ok.status_code == status.HTTP_201_CREATED
+    assert res_ok.json()['currency'] == 'INR'
+    assert Decimal(res_ok.json()['requested_loan_amount']) == Decimal('5500000.00')
+
+
+# =============================================================================
+# Regression Tests: Admin Finance & Insurance Details & Activity History
+# =============================================================================
+
+def test_admin_finance_detail_activity_history_lifecycle_and_buyer_isolation(test_setup):
+    """Admin Details payload normalizes activities across submit, assign, refer, status update, and blank optional fields."""
+    buyer_client = test_setup['buyer_client']
+    staff_client = test_setup['staff_client']
+    listing = test_setup['listing']
+    partner = test_setup['finance_partner']
+
+    # 1. Newly submitted finance enquiry
+    create_res = buyer_client.post(
+        '/api/v1/marketplace/finance-enquiries/',
+        data={
+            'listing_id': str(listing.id),
+            'requested_loan_amount': '50000.00',
+            'down_payment_amount': '18500.00',
+            'loan_tenure_months': 48,
+            'currency': 'GBP',
+            'employment_status': EmploymentStatusChoices.FULL_TIME,
+            'annual_income_range': '£50,000 - £80,000',
+            'buyer_phone': '+44 7911 123456',
+            'buyer_notes': 'Looking for flexible PCP terms.',
+        },
+        format='json',
+    )
+    assert create_res.status_code == status.HTTP_201_CREATED
+    enquiry_id = create_res.json()['id']
+
+    initial_detail = staff_client.get(f'/api/v1/marketplace/admin/finance-enquiries/{enquiry_id}/')
+    assert initial_detail.status_code == status.HTTP_200_OK
+    detail_data = initial_detail.json()
+    assert len(detail_data['activities']) == 1
+    first_act = detail_data['activities'][0]
+    assert first_act['activity_type'] == EnquiryReferralActivity.ActivityTypeChoices.STATUS_CHANGED
+    assert first_act['action_type'] == EnquiryReferralActivity.ActivityTypeChoices.STATUS_CHANGED
+    assert first_act['to_status'] == EnquiryStatusChoices.SUBMITTED
+    assert first_act['actor_email'] == test_setup['buyer'].email
+    assert first_act['created_at']
+
+    # 2. Assign + Refer + Update Status (multiple activity records)
+    assign_res = staff_client.post(
+        f'/api/v1/marketplace/admin/finance-enquiries/{enquiry_id}/assign/',
+        data={'partner_id': str(partner.id), 'notes': 'Assigned to specialist desk.'},
+        format='json',
+    )
+    assert assign_res.status_code == status.HTTP_200_OK
+    assert assign_res.json()['enquiry']['assigned_partner_name'] == partner.name
+
+    refer_res = staff_client.post(
+        f'/api/v1/marketplace/admin/finance-enquiries/{enquiry_id}/refer/',
+        data={'notes': 'Sent dossier to partner.'},
+        format='json',
+    )
+    assert refer_res.status_code == status.HTTP_200_OK
+
+    update_res = staff_client.post(
+        f'/api/v1/marketplace/admin/finance-enquiries/{enquiry_id}/update-status/',
+        data={
+            'new_status': EnquiryStatusChoices.PARTNER_RESPONDED,
+            'partner_quote_details': {'apr_percent': '6.5', 'monthly_payment': '1050.00'},
+            'staff_internal_notes': 'CONFIDENTIAL ADMIN NOTE: Verified payslips.',
+            'buyer_visible_remarks': 'Partner responded with an indicative 6.5% APR quote.',
+        },
+        format='json',
+    )
+    assert update_res.status_code == status.HTTP_200_OK
+    updated_payload = update_res.json()['enquiry']
+    assert len(updated_payload['activities']) == 4
+    assert updated_payload['activities'][0]['to_status'] == EnquiryStatusChoices.PARTNER_RESPONDED
+    assert updated_payload['activities'][0]['activity_type'] == EnquiryReferralActivity.ActivityTypeChoices.STATUS_CHANGED
+    assert updated_payload['activities'][0]['action_type'] == EnquiryReferralActivity.ActivityTypeChoices.STATUS_CHANGED
+
+    # 3. Historical/incomplete activity record with missing optional fields
+    enquiry_obj = VehicleFinanceEnquiry.objects.get(id=enquiry_id)
+    EnquiryReferralActivity.objects.create(
+        finance_enquiry=enquiry_obj,
+        activity_type='',
+        actor=None,
+        from_status='',
+        to_status='',
+        partner=None,
+        notes='',
+        is_internal=True,
+    )
+
+    detail_with_partial = staff_client.get(f'/api/v1/marketplace/admin/finance-enquiries/{enquiry_id}/')
+    assert detail_with_partial.status_code == status.HTTP_200_OK
+    full_data = detail_with_partial.json()
+    assert len(full_data['activities']) == 5
+    partial_entry = next((a for a in full_data['activities'] if a['activity_type'] == ''), None)
+    assert partial_entry is not None
+    assert partial_entry['action_type'] == ''
+    assert partial_entry['actor_email'] == ''
+    assert partial_entry['actor_name'] == ''
+    assert partial_entry['partner_name'] == ''
+
+    # 4. Buyer endpoint continues to exclude staff_internal_notes and activities
+    buyer_detail = buyer_client.get(f'/api/v1/marketplace/finance-enquiries/{enquiry_id}/')
+    assert buyer_detail.status_code == status.HTTP_200_OK
+    buyer_json = buyer_detail.json()
+    assert 'staff_internal_notes' not in buyer_json
+    assert 'CONFIDENTIAL ADMIN NOTE' not in str(buyer_json)
+    assert 'activities' not in buyer_json
+
+
+def test_admin_finance_detail_empty_activities_and_insurance_detail(test_setup):
+    """Admin Details serializes empty activity arrays cleanly and Insurance Details remains functional."""
+    staff_client = test_setup['staff_client']
+    listing = test_setup['listing']
+    buyer = test_setup['buyer']
+
+    # Enquiry with zero activity records
+    enquiry = FinanceInsuranceService.create_finance_enquiry(
+        buyer=buyer,
+        listing=listing,
+        requested_loan_amount=Decimal('40000.00'),
+        down_payment_amount=Decimal('10000.00'),
+    )
+    enquiry.activities.all().delete()
+
+    res_empty = staff_client.get(f'/api/v1/marketplace/admin/finance-enquiries/{enquiry.id}/')
+    assert res_empty.status_code == status.HTTP_200_OK
+    assert res_empty.json()['activities'] == []
+
+    # Insurance enquiry full staff detail & status update
+    ins_enquiry = FinanceInsuranceService.create_insurance_enquiry(
+        buyer=buyer,
+        listing=listing,
+        insurance_type=InsuranceTypeChoices.COMPREHENSIVE,
+        vehicle_usage=VehicleUsageChoices.PERSONAL,
+        estimated_annual_mileage=9000,
+    )
+    ins_detail = staff_client.get(f'/api/v1/marketplace/admin/insurance-enquiries/{ins_enquiry.id}/')
+    assert ins_detail.status_code == status.HTTP_200_OK
+    ins_data = ins_detail.json()
+    assert ins_data['currency'] == 'GBP'
+    assert ins_data['insurance_type_display'] == 'Comprehensive'
+    assert ins_data['vehicle_usage_display'] == 'Social, Domestic & Pleasure'
+    assert len(ins_data['activities']) == 1
+    assert ins_data['activities'][0]['activity_type'] == EnquiryReferralActivity.ActivityTypeChoices.STATUS_CHANGED
+    assert ins_data['activities'][0]['action_type'] == EnquiryReferralActivity.ActivityTypeChoices.STATUS_CHANGED
+
+
+# =============================================================================
+# Regression Tests: Partner Directory, Eligibility Filtering & Governance
+# =============================================================================
+
+def test_partner_eligibility_matrix_for_finance_and_insurance(test_setup):
+    """Eligible-partners API and assign endpoint enforce active, category, country, and product rules."""
+    staff_client = test_setup['staff_client']
+    seller = test_setup['seller']
+    buyer = test_setup['buyer']
+    gb_listing = test_setup['listing']
+    uk_fin = test_setup['finance_partner']
+    uk_ins = test_setup['insurance_partner']
+    disabled_both = test_setup['disabled_partner']
+
+    # Active India finance partner
+    in_fin = FinanceInsurancePartner.objects.create(
+        name="Bharat Auto Credit Ltd",
+        partner_type=FinanceInsurancePartnerTypeChoices.FINANCE,
+        contact_name="Arjun Verma",
+        contact_email="arjun@bharatautocredit.in",
+        supported_countries=["IN"],
+        supported_products=["HP", "AUTO_LOAN"],
+        is_active=True,
+        created_by=test_setup['staff_user'],
+    )
+    # Active BOTH UK & India partner supporting normalized alias names
+    both_partner = FinanceInsurancePartner.objects.create(
+        name="Global Mobility Finance & Shield",
+        partner_type=FinanceInsurancePartnerTypeChoices.BOTH,
+        contact_name="Claire Hunt",
+        contact_email="claire@globalmobility.co",
+        supported_countries=["GB", "IN"],
+        supported_products=["Hire Purchase", "PCP", "Comprehensive", "GAP"],
+        is_active=True,
+        created_by=test_setup['staff_user'],
+    )
+    # UK Finance partner with incompatible product list (no automotive finance products)
+    incompat_fin = FinanceInsurancePartner.objects.create(
+        name="Marine & Aviation Capital",
+        partner_type=FinanceInsurancePartnerTypeChoices.FINANCE,
+        contact_name="Peter Grant",
+        contact_email="peter@marinecap.co.uk",
+        supported_countries=["GB"],
+        supported_products=["MARINE_FINANCE", "AVIATION_LEASE"],
+        is_active=True,
+        created_by=test_setup['staff_user'],
+    )
+    # UK Insurance partner supporting only GAP (incompatible with COMPREHENSIVE enquiry)
+    gap_only_ins = FinanceInsurancePartner.objects.create(
+        name="GapShield UK Ltd",
+        partner_type=FinanceInsurancePartnerTypeChoices.INSURANCE,
+        contact_name="Nina Cole",
+        contact_email="nina@gapshield.co.uk",
+        supported_countries=["GB"],
+        supported_products=["GAP"],
+        is_active=True,
+        created_by=test_setup['staff_user'],
+    )
+
+    # 1. UK Finance enquiry (GB)
+    gb_fin_enq = FinanceInsuranceService.create_finance_enquiry(
+        buyer=buyer,
+        listing=gb_listing,
+        requested_loan_amount=Decimal("40000.00"),
+    )
+    res_gb_elig = staff_client.get(
+        f'/api/v1/marketplace/admin/finance-enquiries/{gb_fin_enq.id}/eligible-partners/'
+    )
+    assert res_gb_elig.status_code == status.HTTP_200_OK
+    elig_gb_ids = {p['id'] for p in res_gb_elig.json()['results']}
+    assert res_gb_elig.json()['country'] == 'GB'
+    assert str(uk_fin.id) in elig_gb_ids
+    assert str(both_partner.id) in elig_gb_ids
+    assert str(in_fin.id) not in elig_gb_ids
+    assert str(uk_ins.id) not in elig_gb_ids
+    assert str(disabled_both.id) not in elig_gb_ids
+    assert str(incompat_fin.id) not in elig_gb_ids
+
+    # Direct assignment of incompatible product or India-only partner fails with 400
+    res_bad_prod = staff_client.post(
+        f'/api/v1/marketplace/admin/finance-enquiries/{gb_fin_enq.id}/assign/',
+        data={'partner_id': str(incompat_fin.id)},
+        format='json',
+    )
+    assert res_bad_prod.status_code == status.HTTP_400_BAD_REQUEST
+    assert 'compatible automotive finance products' in str(res_bad_prod.json())
+
+    res_bad_country = staff_client.post(
+        f'/api/v1/marketplace/admin/finance-enquiries/{gb_fin_enq.id}/assign/',
+        data={'partner_id': str(in_fin.id)},
+        format='json',
+    )
+    assert res_bad_country.status_code == status.HTTP_400_BAD_REQUEST
+    assert "region 'GB'" in str(res_bad_country.json())
+
+    # 2. India Finance enquiry (individual seller listing with organisation=None and INR currency)
+    in_listing = VehicleListing.objects.create(
+        seller=seller,
+        organisation=None,
+        title="2024 BMW X5 M Sport India Individual",
+        make=gb_listing.make,
+        model=gb_listing.model,
+        year=2024,
+        price=Decimal("8500000.00"),
+        currency="INR",
+        status=ListingStatusChoices.APPROVED,
+        mileage=400,
+    )
+    in_fin_enq = FinanceInsuranceService.create_finance_enquiry(
+        buyer=buyer,
+        listing=in_listing,
+        requested_loan_amount=Decimal("6000000.00"),
+    )
+    res_in_elig = staff_client.get(
+        f'/api/v1/marketplace/admin/finance-enquiries/{in_fin_enq.id}/eligible-partners/'
+    )
+    assert res_in_elig.status_code == status.HTTP_200_OK
+    elig_in_ids = {p['id'] for p in res_in_elig.json()['results']}
+    assert res_in_elig.json()['country'] == 'IN'
+    assert str(in_fin.id) in elig_in_ids
+    assert str(both_partner.id) in elig_in_ids
+    assert str(uk_fin.id) not in elig_in_ids
+    assert str(incompat_fin.id) not in elig_in_ids
+
+    # 3. UK Comprehensive Insurance enquiry checks category, country, active, and COMPREHENSIVE product
+    uk_ins_enq = FinanceInsuranceService.create_insurance_enquiry(
+        buyer=buyer,
+        listing=gb_listing,
+        insurance_type=InsuranceTypeChoices.COMPREHENSIVE,
+    )
+    res_ins_elig = staff_client.get(
+        f'/api/v1/marketplace/admin/insurance-enquiries/{uk_ins_enq.id}/eligible-partners/'
+    )
+    assert res_ins_elig.status_code == status.HTTP_200_OK
+    elig_ins_ids = {p['id'] for p in res_ins_elig.json()['results']}
+    assert str(uk_ins.id) in elig_ins_ids
+    assert str(both_partner.id) in elig_ins_ids
+    assert str(gap_only_ins.id) not in elig_ins_ids
+    assert str(uk_fin.id) not in elig_ins_ids
+    assert str(in_fin.id) not in elig_ins_ids
+    assert str(disabled_both.id) not in elig_ins_ids
+
+
+def test_partner_governance_disabled_before_dispatch_requires_reassignment_and_preserves_history(test_setup):
+    """Disabling an assigned partner blocks dispatch until reassigned while preserving audit/activity history."""
+    buyer_client = test_setup['buyer_client']
+    staff_client = test_setup['staff_client']
+    listing = test_setup['listing']
+    partner_a = test_setup['finance_partner']
+
+    partner_b = FinanceInsurancePartner.objects.create(
+        name="Sterling Prime Finance",
+        partner_type=FinanceInsurancePartnerTypeChoices.FINANCE,
+        contact_name="Oliver White",
+        contact_email="oliver@sterlingprime.co.uk",
+        supported_countries=["GB"],
+        supported_products=["HP", "PCP"],
+        is_active=True,
+        created_by=test_setup['staff_user'],
+    )
+
+    enquiry = FinanceInsuranceService.create_finance_enquiry(
+        buyer=test_setup['buyer'],
+        listing=listing,
+        requested_loan_amount=Decimal("52000.00"),
+    )
+
+    # Step 1: Assign Partner A (does not auto-dispatch)
+    assign_res = staff_client.post(
+        f'/api/v1/marketplace/admin/finance-enquiries/{enquiry.id}/assign/',
+        data={'partner_id': str(partner_a.id), 'notes': 'Initial partner match A.'},
+        format='json',
+    )
+    assert assign_res.status_code == status.HTTP_200_OK
+    enquiry.refresh_from_db()
+    assert enquiry.status == EnquiryStatusChoices.ASSIGNED
+    assert enquiry.referred_at is None
+    assert enquiry.assigned_partner == partner_a
+
+    # Buyer sees assigned partner_name, never internal staff notes
+    buyer_view = buyer_client.get(f'/api/v1/marketplace/finance-enquiries/{enquiry.id}/').json()
+    assert buyer_view['partner_name'] == partner_a.name
+    assert 'Initial partner match A.' not in str(buyer_view)
+
+    # Step 2: Disable Partner A before dispatch
+    toggle_res = staff_client.post(
+        f'/api/v1/marketplace/admin/partners/{partner_a.id}/toggle-status/',
+        data={'is_active': False, 'reason': 'FCA license renewal pending.'},
+        format='json',
+    )
+    assert toggle_res.status_code == status.HTTP_200_OK
+
+    # Dispatch must be blocked while Partner A is disabled
+    blocked_refer = staff_client.post(
+        f'/api/v1/marketplace/admin/finance-enquiries/{enquiry.id}/refer/',
+        data={'notes': 'Attempting dispatch with disabled partner.'},
+        format='json',
+    )
+    assert blocked_refer.status_code == status.HTTP_400_BAD_REQUEST
+    assert 'disabled' in str(blocked_refer.json()).lower()
+
+    enquiry.refresh_from_db()
+    assert enquiry.status == EnquiryStatusChoices.ASSIGNED
+    assert enquiry.referred_at is None
+
+    # Partner A no longer appears in eligible partners
+    elig_after_disable = staff_client.get(
+        f'/api/v1/marketplace/admin/finance-enquiries/{enquiry.id}/eligible-partners/'
+    ).json()['results']
+    elig_ids = {p['id'] for p in elig_after_disable}
+    assert str(partner_a.id) not in elig_ids
+    assert str(partner_b.id) in elig_ids
+
+    # Step 3: Reassign to Partner B and Dispatch
+    reassign_res = staff_client.post(
+        f'/api/v1/marketplace/admin/finance-enquiries/{enquiry.id}/assign/',
+        data={'partner_id': str(partner_b.id), 'notes': 'Reassigned to Sterling Prime.'},
+        format='json',
+    )
+    assert reassign_res.status_code == status.HTTP_200_OK
+
+    refer_res = staff_client.post(
+        f'/api/v1/marketplace/admin/finance-enquiries/{enquiry.id}/refer/',
+        data={'notes': 'Dispatched to Sterling Prime.'},
+        format='json',
+    )
+    assert refer_res.status_code == status.HTTP_200_OK
+    dispatched = refer_res.json()['enquiry']
+    assert dispatched['status'] == EnquiryStatusChoices.REFERRED
+    assert dispatched['referred_at'] is not None
+    assert dispatched['assigned_partner_name'] == partner_b.name
+
+    # Verify historical activities preserved (SUBMITTED, ASSIGNED A, REASSIGNED B, REFERRED B)
+    act_types = [a['activity_type'] for a in dispatched['activities']]
+    assert EnquiryReferralActivity.ActivityTypeChoices.PARTNER_ASSIGNED in act_types
+    assert EnquiryReferralActivity.ActivityTypeChoices.PARTNER_REASSIGNED in act_types
+    assert EnquiryReferralActivity.ActivityTypeChoices.REFERRED in act_types

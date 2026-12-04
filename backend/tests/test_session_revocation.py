@@ -377,20 +377,27 @@ def test_migration_0011_is_reversible():
     assert 'session_version' in _user_columns() and _trigger_present()
 
     executor = MigrationExecutor(connection)
-    executor.migrate([('identity', '0010_add_review_moderate_permission')])
-    assert 'session_version' not in _user_columns()
-    assert not _trigger_present()
+    try:
+        executor.migrate([('identity', '0010_add_review_moderate_permission')])
+        assert 'session_version' not in _user_columns()
+        assert not _trigger_present()
 
-    executor = MigrationExecutor(connection)
-    executor.loader.build_graph()
-    executor.migrate([('identity', '0011_user_session_version')])
-    assert 'session_version' in _user_columns()
-    assert _trigger_present()
+        executor = MigrationExecutor(connection)
+        executor.loader.build_graph()
+        executor.migrate([('identity', '0011_user_session_version')])
+        assert 'session_version' in _user_columns()
+        assert _trigger_present()
 
-    # Behaviour restored after re-applying.
-    user = User.objects.create_user(email='rev_check@driverxtra.com', password=PASSWORD)
-    User.objects.filter(pk=user.pk).update(status=AccountStatusChoices.SUSPENDED)
-    assert _version(user) == 1
+        # Behaviour restored after re-applying.
+        user = User.objects.create_user(email='rev_check@driverxtra.com', password=PASSWORD)
+        User.objects.filter(pk=user.pk).update(status=AccountStatusChoices.SUSPENDED)
+        assert _version(user) == 1
+    finally:
+        # Always restore shared test DB to all latest leaf migrations so subsequent tests
+        # (including StaffProfile pending_totp_secret & UserRole) see the full schema.
+        executor = MigrationExecutor(connection)
+        executor.loader.build_graph()
+        executor.migrate(executor.loader.graph.leaf_nodes())
 
 
 # --------------------------------------------------------------------------- merge regressions (main + indra)

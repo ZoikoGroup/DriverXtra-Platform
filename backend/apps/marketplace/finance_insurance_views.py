@@ -7,13 +7,14 @@ and status update workflows.
 
 import logging
 from django.core.exceptions import ValidationError
-from django.db.models import Q
+from django.db.models import Prefetch, Q
 from rest_framework import generics, permissions, status, views
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 
-from common.permissions import IsPlatformStaff
+from common.permissions import IsPlatformStaff, HasPermission, HasAnyPermission, IsNotFIPartnerSession
 from apps.marketplace.models import (
+    EnquiryReferralActivity,
     EnquiryStatusChoices,
     FinanceInsurancePartner,
     VehicleFinanceEnquiry,
@@ -43,13 +44,30 @@ class StandardResultsSetPagination(PageNumberPagination):
     max_page_size = 100
 
 
+def _format_validation_error_response(exc: ValidationError) -> Response:
+    """Convert Django ValidationError into structured, human-readable DRF 400 JSON."""
+    if hasattr(exc, 'message_dict'):
+        field_errors = {
+            k: (v if isinstance(v, list) else [str(v)])
+            for k, v in exc.message_dict.items()
+        }
+        flat_messages = [str(m) for msgs in field_errors.values() for m in msgs]
+        detail_msg = ' '.join(flat_messages) if flat_messages else 'Validation failed.'
+        payload = {'detail': detail_msg, **field_errors}
+        return Response(payload, status=status.HTTP_400_BAD_REQUEST)
+
+    messages = [str(m) for m in exc.messages] if hasattr(exc, 'messages') else [str(exc)]
+    detail_msg = ' '.join(messages) if messages else 'Validation failed.'
+    return Response({'detail': detail_msg}, status=status.HTTP_400_BAD_REQUEST)
+
+
 # =============================================================================
 # Buyer Views
 # =============================================================================
 
 class BuyerFinanceEnquiryListCreateView(generics.ListCreateAPIView):
     """List buyer's submitted finance enquiries or submit a new one."""
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsNotFIPartnerSession]
     pagination_class = StandardResultsSetPagination
 
     def get_serializer_class(self):
@@ -88,16 +106,15 @@ class BuyerFinanceEnquiryListCreateView(generics.ListCreateAPIView):
                 requested_loan_amount=data['requested_loan_amount'],
                 loan_tenure_months=data['loan_tenure_months'],
                 down_payment_amount=data['down_payment_amount'],
+                currency=data.get('currency', ''),
                 employment_status=data.get('employment_status', ''),
                 annual_income_range=data.get('annual_income_range', ''),
                 buyer_notes=data.get('buyer_notes', ''),
                 buyer_phone=data.get('buyer_phone', ''),
+                share_contact_with_partner=data.get('share_contact_with_partner', False),
             )
         except ValidationError as e:
-            return Response(
-                {'detail': e.messages if hasattr(e, 'messages') else str(e)},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            return _format_validation_error_response(e)
 
         read_serializer = VehicleFinanceEnquiryBuyerSerializer(enquiry)
         return Response(read_serializer.data, status=status.HTTP_201_CREATED)
@@ -105,7 +122,7 @@ class BuyerFinanceEnquiryListCreateView(generics.ListCreateAPIView):
 
 class BuyerFinanceEnquiryDetailView(generics.RetrieveAPIView):
     """Retrieve details of a buyer's finance enquiry or cancel it."""
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsNotFIPartnerSession]
     serializer_class = VehicleFinanceEnquiryBuyerSerializer
 
     def get_queryset(self):
@@ -116,7 +133,7 @@ class BuyerFinanceEnquiryDetailView(generics.RetrieveAPIView):
 
 class BuyerFinanceEnquiryCancelView(views.APIView):
     """Cancel a buyer's open finance enquiry."""
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsNotFIPartnerSession]
 
     def post(self, request, pk, *args, **kwargs):
         try:
@@ -151,7 +168,7 @@ class BuyerFinanceEnquiryCancelView(views.APIView):
 
 class BuyerInsuranceEnquiryListCreateView(generics.ListCreateAPIView):
     """List buyer's submitted insurance quote enquiries or submit a new one."""
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsNotFIPartnerSession]
     pagination_class = StandardResultsSetPagination
 
     def get_serializer_class(self):
@@ -195,6 +212,7 @@ class BuyerInsuranceEnquiryListCreateView(generics.ListCreateAPIView):
                 no_claims_bonus_years=data.get('no_claims_bonus_years', 3),
                 buyer_notes=data.get('buyer_notes', ''),
                 buyer_phone=data.get('buyer_phone', ''),
+                share_contact_with_partner=data.get('share_contact_with_partner', False),
             )
         except ValidationError as e:
             return Response(
@@ -208,7 +226,7 @@ class BuyerInsuranceEnquiryListCreateView(generics.ListCreateAPIView):
 
 class BuyerInsuranceEnquiryDetailView(generics.RetrieveAPIView):
     """Retrieve details of a buyer's insurance enquiry."""
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsNotFIPartnerSession]
     serializer_class = VehicleInsuranceEnquiryBuyerSerializer
 
     def get_queryset(self):
@@ -219,7 +237,7 @@ class BuyerInsuranceEnquiryDetailView(generics.RetrieveAPIView):
 
 class BuyerInsuranceEnquiryCancelView(views.APIView):
     """Cancel a buyer's open insurance enquiry."""
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsNotFIPartnerSession]
 
     def post(self, request, pk, *args, **kwargs):
         try:
@@ -258,7 +276,14 @@ class BuyerInsuranceEnquiryCancelView(views.APIView):
 
 class StaffFinanceInsuranceMetricsView(views.APIView):
     """High-level metrics for the Finance & Insurance Control Plane."""
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [
+        IsPlatformStaff,
+        HasAnyPermission(
+            'fi.finance_enquiry.manage',
+            'fi.insurance_enquiry.manage',
+            'fi.partner.manage',
+        ),
+    ]
 
     def get(self, request, *args, **kwargs):
         metrics = FinanceInsuranceService.get_overview_metrics()
@@ -266,10 +291,14 @@ class StaffFinanceInsuranceMetricsView(views.APIView):
 
 
 class FinanceInsurancePartnerListCreateView(generics.ListCreateAPIView):
-    """List or create referral partners (Staff/Admin only)."""
-    permission_classes = [IsPlatformStaff]
+    """List or create referral partners (Staff/Admin with F&I partner/dispatch permissions)."""
     serializer_class = FinanceInsurancePartnerSerializer
     pagination_class = StandardResultsSetPagination
+
+    def get_permissions(self):
+        if self.request.method in permissions.SAFE_METHODS:
+            return [IsPlatformStaff(), HasAnyPermission('fi.partner.manage', 'fi.referral.dispatch')()]
+        return [IsPlatformStaff(), HasPermission('fi.partner.manage')()]
 
     def get_queryset(self):
         qs = FinanceInsurancePartner.objects.all().order_by('name')
@@ -298,14 +327,14 @@ class FinanceInsurancePartnerListCreateView(generics.ListCreateAPIView):
 
 class FinanceInsurancePartnerDetailView(generics.RetrieveUpdateDestroyAPIView):
     """Retrieve, update, or soft-delete a partner profile."""
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [IsPlatformStaff, HasPermission('fi.partner.manage')]
     serializer_class = FinanceInsurancePartnerSerializer
     queryset = FinanceInsurancePartner.objects.all()
 
 
 class FinanceInsurancePartnerToggleStatusView(views.APIView):
     """Enable or disable a partner. Disabled partners cannot receive new referrals."""
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [IsPlatformStaff, HasPermission('fi.partner.manage')]
 
     def post(self, request, pk, *args, **kwargs):
         try:
@@ -344,14 +373,18 @@ class FinanceInsurancePartnerToggleStatusView(views.APIView):
 
 class StaffFinanceEnquiryListView(generics.ListAPIView):
     """List all finance enquiries with comprehensive administrative filters."""
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [IsPlatformStaff, HasPermission('fi.finance_enquiry.manage')]
     serializer_class = VehicleFinanceEnquiryStaffSerializer
     pagination_class = StandardResultsSetPagination
 
     def get_queryset(self):
+        activities_prefetch = Prefetch(
+            'activities',
+            queryset=EnquiryReferralActivity.objects.select_related('actor', 'partner').order_by('-created_at'),
+        )
         qs = VehicleFinanceEnquiry.objects.select_related(
             'buyer', 'listing', 'listing__make', 'assigned_partner', 'assigned_by'
-        ).prefetch_related('activities').order_by('-created_at')
+        ).prefetch_related(activities_prefetch).order_by('-created_at')
 
         status_param = self.request.query_params.get('status')
         if status_param and status_param != 'ALL':
@@ -374,16 +407,50 @@ class StaffFinanceEnquiryListView(generics.ListAPIView):
 
 class StaffFinanceEnquiryDetailView(generics.RetrieveAPIView):
     """Retrieve full details, activity logs, and internal notes of a finance enquiry."""
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [IsPlatformStaff, HasPermission('fi.finance_enquiry.manage')]
     serializer_class = VehicleFinanceEnquiryStaffSerializer
     queryset = VehicleFinanceEnquiry.objects.select_related(
         'buyer', 'listing', 'listing__make', 'assigned_partner', 'assigned_by'
-    ).prefetch_related('activities')
+    ).prefetch_related(
+        Prefetch(
+            'activities',
+            queryset=EnquiryReferralActivity.objects.select_related('actor', 'partner').order_by('-created_at'),
+        )
+    )
+
+
+class StaffFinanceEnquiryEligiblePartnersView(views.APIView):
+    """List active, category/country/product-compatible partners for a finance enquiry."""
+    permission_classes = [
+        IsPlatformStaff,
+        HasPermission('fi.finance_enquiry.manage'),
+        HasPermission('fi.referral.dispatch'),
+    ]
+
+    def get(self, request, pk, *args, **kwargs):
+        try:
+            enquiry = VehicleFinanceEnquiry.objects.select_related('listing', 'listing__organisation').get(id=pk)
+        except VehicleFinanceEnquiry.DoesNotExist:
+            return Response({'detail': 'Finance enquiry not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        eligible = FinanceInsuranceService.get_eligible_partners_for_enquiry(enquiry)
+        return Response(
+            {
+                'count': len(eligible),
+                'country': FinanceInsuranceService.resolve_enquiry_country(enquiry),
+                'results': FinanceInsurancePartnerSerializer(eligible, many=True).data,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class StaffFinanceEnquiryAssignView(views.APIView):
     """Assign or reassign an enquiry to a certified partner."""
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [
+        IsPlatformStaff,
+        HasPermission('fi.finance_enquiry.manage'),
+        HasPermission('fi.referral.dispatch'),
+    ]
 
     def post(self, request, pk, *args, **kwargs):
         try:
@@ -407,10 +474,7 @@ class StaffFinanceEnquiryAssignView(views.APIView):
                 notes=serializer.validated_data.get('notes', ''),
             )
         except ValidationError as e:
-            return Response(
-                {'detail': e.messages if hasattr(e, 'messages') else str(e)},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            return _format_validation_error_response(e)
 
         return Response(
             {
@@ -424,7 +488,11 @@ class StaffFinanceEnquiryAssignView(views.APIView):
 
 class StaffFinanceEnquiryReferView(views.APIView):
     """Dispatch/refer an enquiry to its assigned partner."""
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [
+        IsPlatformStaff,
+        HasPermission('fi.finance_enquiry.manage'),
+        HasPermission('fi.referral.dispatch'),
+    ]
 
     def post(self, request, pk, *args, **kwargs):
         try:
@@ -441,10 +509,7 @@ class StaffFinanceEnquiryReferView(views.APIView):
                 notes=notes,
             )
         except ValidationError as e:
-            return Response(
-                {'detail': e.messages if hasattr(e, 'messages') else str(e)},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            return _format_validation_error_response(e)
 
         return Response(
             {
@@ -458,7 +523,11 @@ class StaffFinanceEnquiryReferView(views.APIView):
 
 class StaffFinanceEnquiryStatusUpdateView(views.APIView):
     """Update status, record partner decision, or append follow-up notes."""
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [
+        IsPlatformStaff,
+        HasPermission('fi.finance_enquiry.manage'),
+        HasPermission('fi.quote.record'),
+    ]
 
     def post(self, request, pk, *args, **kwargs):
         try:
@@ -501,14 +570,18 @@ class StaffFinanceEnquiryStatusUpdateView(views.APIView):
 
 class StaffInsuranceEnquiryListView(generics.ListAPIView):
     """List all insurance enquiries with administrative filters."""
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [IsPlatformStaff, HasPermission('fi.insurance_enquiry.manage')]
     serializer_class = VehicleInsuranceEnquiryStaffSerializer
     pagination_class = StandardResultsSetPagination
 
     def get_queryset(self):
+        activities_prefetch = Prefetch(
+            'activities',
+            queryset=EnquiryReferralActivity.objects.select_related('actor', 'partner').order_by('-created_at'),
+        )
         qs = VehicleInsuranceEnquiry.objects.select_related(
             'buyer', 'listing', 'listing__make', 'assigned_partner', 'assigned_by'
-        ).prefetch_related('activities').order_by('-created_at')
+        ).prefetch_related(activities_prefetch).order_by('-created_at')
 
         status_param = self.request.query_params.get('status')
         if status_param and status_param != 'ALL':
@@ -531,16 +604,51 @@ class StaffInsuranceEnquiryListView(generics.ListAPIView):
 
 class StaffInsuranceEnquiryDetailView(generics.RetrieveAPIView):
     """Retrieve full details, activity logs, and internal notes of an insurance enquiry."""
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [IsPlatformStaff, HasPermission('fi.insurance_enquiry.manage')]
     serializer_class = VehicleInsuranceEnquiryStaffSerializer
     queryset = VehicleInsuranceEnquiry.objects.select_related(
         'buyer', 'listing', 'listing__make', 'assigned_partner', 'assigned_by'
-    ).prefetch_related('activities')
+    ).prefetch_related(
+        Prefetch(
+            'activities',
+            queryset=EnquiryReferralActivity.objects.select_related('actor', 'partner').order_by('-created_at'),
+        )
+    )
+
+
+class StaffInsuranceEnquiryEligiblePartnersView(views.APIView):
+    """List active, category/country/product-compatible partners for an insurance enquiry."""
+    permission_classes = [
+        IsPlatformStaff,
+        HasPermission('fi.insurance_enquiry.manage'),
+        HasPermission('fi.referral.dispatch'),
+    ]
+
+    def get(self, request, pk, *args, **kwargs):
+        try:
+            enquiry = VehicleInsuranceEnquiry.objects.select_related('listing', 'listing__organisation').get(id=pk)
+        except VehicleInsuranceEnquiry.DoesNotExist:
+            return Response({'detail': 'Insurance enquiry not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        eligible = FinanceInsuranceService.get_eligible_partners_for_enquiry(enquiry)
+        return Response(
+            {
+                'count': len(eligible),
+                'country': FinanceInsuranceService.resolve_enquiry_country(enquiry),
+                'insurance_type': enquiry.insurance_type,
+                'results': FinanceInsurancePartnerSerializer(eligible, many=True).data,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class StaffInsuranceEnquiryAssignView(views.APIView):
     """Assign or reassign an insurance enquiry to a certified partner."""
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [
+        IsPlatformStaff,
+        HasPermission('fi.insurance_enquiry.manage'),
+        HasPermission('fi.referral.dispatch'),
+    ]
 
     def post(self, request, pk, *args, **kwargs):
         try:
@@ -564,10 +672,7 @@ class StaffInsuranceEnquiryAssignView(views.APIView):
                 notes=serializer.validated_data.get('notes', ''),
             )
         except ValidationError as e:
-            return Response(
-                {'detail': e.messages if hasattr(e, 'messages') else str(e)},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            return _format_validation_error_response(e)
 
         return Response(
             {
@@ -581,7 +686,11 @@ class StaffInsuranceEnquiryAssignView(views.APIView):
 
 class StaffInsuranceEnquiryReferView(views.APIView):
     """Dispatch/refer an insurance enquiry to its assigned partner."""
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [
+        IsPlatformStaff,
+        HasPermission('fi.insurance_enquiry.manage'),
+        HasPermission('fi.referral.dispatch'),
+    ]
 
     def post(self, request, pk, *args, **kwargs):
         try:
@@ -598,10 +707,7 @@ class StaffInsuranceEnquiryReferView(views.APIView):
                 notes=notes,
             )
         except ValidationError as e:
-            return Response(
-                {'detail': e.messages if hasattr(e, 'messages') else str(e)},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            return _format_validation_error_response(e)
 
         return Response(
             {
@@ -615,7 +721,11 @@ class StaffInsuranceEnquiryReferView(views.APIView):
 
 class StaffInsuranceEnquiryStatusUpdateView(views.APIView):
     """Update status, record partner decision, or append follow-up notes."""
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [
+        IsPlatformStaff,
+        HasPermission('fi.insurance_enquiry.manage'),
+        HasPermission('fi.quote.record'),
+    ]
 
     def post(self, request, pk, *args, **kwargs):
         try:

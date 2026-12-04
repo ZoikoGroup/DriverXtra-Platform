@@ -1,18 +1,22 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef, useId } from "react";
 import Image from "next/image";
 import {
   api,
+  ApiError,
   resolveMediaUrl,
   VehicleFinanceEnquiry,
   VehicleInsuranceEnquiry,
   EmploymentStatus,
+  EMPLOYMENT_STATUS_OPTIONS,
+  getEmploymentStatusLabel,
   InsuranceType,
   VehicleUsage,
   EnquiryStatus,
   MarketplaceVehicleListing,
 } from "@/lib/api/client";
+import { getCurrencySymbol } from "@/lib/currencies";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
 import {
   Landmark,
@@ -32,6 +36,81 @@ import {
 
 interface BuyerFinanceInsuranceViewProps {
   onNavigateToBrowse?: () => void;
+}
+
+const SUPPORTED_FINANCE_CURRENCIES = ["GBP", "INR"] as const;
+
+const INCOME_RANGES_BY_CURRENCY: Record<string, ReadonlyArray<{ value: string; label: string }>> = {
+  GBP: [
+    { value: "Under £20,000", label: "Under £20,000" },
+    { value: "£20,000 - £35,000", label: "£20,000 - £35,000" },
+    { value: "£35,000 - £50,000", label: "£35,000 - £50,000" },
+    { value: "£50,000 - £80,000", label: "£50,000 - £80,000" },
+    { value: "Over £80,000", label: "Over £80,000" },
+  ],
+  INR: [
+    { value: "Under ₹4,00,000", label: "Under ₹4,00,000" },
+    { value: "₹4,00,000 - ₹8,00,000", label: "₹4,00,000 - ₹8,00,000" },
+    { value: "₹8,00,000 - ₹12,00,000", label: "₹8,00,000 - ₹12,00,000" },
+    { value: "₹12,00,000 - ₹20,00,000", label: "₹12,00,000 - ₹20,00,000" },
+    { value: "Over ₹20,00,000", label: "Over ₹20,00,000" },
+  ],
+};
+
+function getIncomeRangesForCurrency(currency?: string) {
+  const code = (currency || "GBP").toUpperCase();
+  return INCOME_RANGES_BY_CURRENCY[code] || INCOME_RANGES_BY_CURRENCY.GBP;
+}
+
+function getDefaultIncomeForCurrency(currency?: string): string {
+  const ranges = getIncomeRangesForCurrency(currency);
+  return ranges[2]?.value || ranges[0].value;
+}
+
+function parseFinanceSubmissionError(err: unknown): {
+  banner: string;
+  fields: Record<string, string>;
+} {
+  const fields: Record<string, string> = {};
+  let banner = "Unable to submit your finance enquiry. Please review your entries and try again.";
+
+  if (err instanceof ApiError) {
+    const details = err.details;
+    if (details && typeof details === "object" && !Array.isArray(details)) {
+      const record = details as Record<string, unknown>;
+      for (const [key, rawVal] of Object.entries(record)) {
+        if (["status", "code", "message", "details"].includes(key)) continue;
+        const msg = Array.isArray(rawVal)
+          ? String(rawVal[0] || "")
+          : typeof rawVal === "string"
+          ? rawVal
+          : "";
+        if (!msg) continue;
+
+        if (key === "detail" || key === "non_field_errors" || key === "error") {
+          banner = msg;
+        } else if (key === "employment_status" && msg.includes("is not a valid choice")) {
+          fields[key] = "Please select one of the listed employment status options.";
+        } else {
+          fields[key] = msg;
+        }
+      }
+      if (Object.keys(fields).length > 0 && typeof record.detail !== "string") {
+        banner = "Please check the highlighted finance application fields below.";
+      }
+      return { banner, fields };
+    }
+    if (err.message && !err.message.includes("is not a valid choice")) {
+      banner = err.message;
+    } else if (err.message?.includes("employment_status")) {
+      fields.employment_status = "Please select one of the listed employment status options.";
+      banner = "Please check the highlighted finance application fields below.";
+    }
+  } else if (err instanceof Error && err.message) {
+    banner = err.message;
+  }
+
+  return { banner, fields };
 }
 
 const STATUS_CONFIG: Record<
@@ -134,16 +213,87 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
   const [cancelLoading, setCancelLoading] = useState(false);
   const [showDetailModal, setShowDetailModal] = useState(false);
 
+  // Native <dialog> ref & accessible IDs for New Finance Enquiry modal
+  const finDialogRef = useRef<HTMLDialogElement>(null);
+  const finFormBaseId = useId();
+  const finModalTitleId = `${finFormBaseId}-fin-title`;
+  const finErrorSummaryId = `${finFormBaseId}-fin-error-summary`;
+
   // Form states for New Finance Enquiry
   const [finVehicleId, setFinVehicleId] = useState("");
   const [finLoanAmount, setFinLoanAmount] = useState("");
   const [finTenureMonths, setFinTenureMonths] = useState("36");
   const [finDownPayment, setFinDownPayment] = useState("0");
-  const [finEmployment, setFinEmployment] = useState<EmploymentStatus>("EMPLOYED");
-  const [finAnnualIncome, setFinAnnualIncome] = useState("£30,000 - £50,000");
+  const [finEmployment, setFinEmployment] = useState<EmploymentStatus>("FULL_TIME");
+  const [finAnnualIncome, setFinAnnualIncome] = useState(() => getDefaultIncomeForCurrency("GBP"));
   const [finPhone, setFinPhone] = useState("");
   const [finNotes, setFinNotes] = useState("");
+  const [finShareContact, setFinShareContact] = useState(false);
+  const [finFieldErrors, setFinFieldErrors] = useState<Record<string, string>>({});
+  const [finSubmitError, setFinSubmitError] = useState<string | null>(null);
   const [finSubmitting, setFinSubmitting] = useState(false);
+
+  // Selected vehicle & active currency context
+  const selectedFinVehicle = useMemo(
+    () => availableVehicles.find((v) => v.id === finVehicleId) || null,
+    [availableVehicles, finVehicleId]
+  );
+  const finCurrency = (selectedFinVehicle?.currency || "GBP").toUpperCase();
+  const finCurrencySymbol = getCurrencySymbol(finCurrency);
+  const finVehiclePrice = selectedFinVehicle ? parseFloat(String(selectedFinVehicle.price || "0")) : 0;
+  const finIncomeOptions = useMemo(() => getIncomeRangesForCurrency(finCurrency), [finCurrency]);
+
+  // Sync native top-layer <dialog> for New Finance Enquiry
+  useEffect(() => {
+    const dialog = finDialogRef.current;
+    if (!dialog) return;
+    if (showFinanceModal) {
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [showFinanceModal]);
+
+  const clearFinFieldError = (field: string) => {
+    if (finFieldErrors[field]) {
+      setFinFieldErrors((prev) => {
+        const next = { ...prev };
+        delete next[field];
+        return next;
+      });
+    }
+    if (finSubmitError) {
+      setFinSubmitError(null);
+    }
+  };
+
+  const focusFirstInvalidFinField = (errors: Record<string, string>) => {
+    const fieldOrder: Array<[string, string]> = [
+      ["listing_id", `${finFormBaseId}-listing`],
+      ["requested_loan_amount", `${finFormBaseId}-loan`],
+      ["down_payment_amount", `${finFormBaseId}-downpayment`],
+      ["loan_tenure_months", `${finFormBaseId}-tenure`],
+      ["employment_status", `${finFormBaseId}-employment`],
+      ["annual_income_range", `${finFormBaseId}-income`],
+      ["buyer_phone", `${finFormBaseId}-phone`],
+      ["buyer_notes", `${finFormBaseId}-notes`],
+    ];
+    for (const [key, domId] of fieldOrder) {
+      if (errors[key]) {
+        const el = document.getElementById(domId);
+        if (el instanceof HTMLElement) {
+          el.focus();
+          return;
+        }
+      }
+    }
+    const summaryEl = document.getElementById(finErrorSummaryId);
+    if (summaryEl instanceof HTMLElement) {
+      summaryEl.focus();
+    }
+  };
 
   // Form states for New Insurance Enquiry
   const [insVehicleId, setInsVehicleId] = useState("");
@@ -155,6 +305,7 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
   const [insNcbYears, setInsNcbYears] = useState("3");
   const [insPhone, setInsPhone] = useState("");
   const [insNotes, setInsNotes] = useState("");
+  const [insShareContact, setInsShareContact] = useState(false);
   const [insSubmitting, setInsSubmitting] = useState(false);
 
   const loadData = useCallback(async () => {
@@ -201,59 +352,143 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
     };
   }, [loadData]);
 
-  // Handle vehicle select in finance form to auto-fill requested loan amount
+  // Handle vehicle select in finance form to auto-fill requested loan amount & sync currency income options
   const handleFinVehicleChange = (vId: string) => {
     setFinVehicleId(vId);
+    setFinFieldErrors({});
+    setFinSubmitError(null);
+
     const vehicle = availableVehicles.find((v) => v.id === vId);
-    if (vehicle && vehicle.price) {
+    if (!vehicle) return;
+
+    const vCurrency = (vehicle.currency || "GBP").toUpperCase();
+    const validRanges = getIncomeRangesForCurrency(vCurrency);
+    if (!validRanges.some((opt) => opt.value === finAnnualIncome)) {
+      setFinAnnualIncome(getDefaultIncomeForCurrency(vCurrency));
+    }
+
+    if (vehicle.price) {
       const priceNum = parseFloat(String(vehicle.price));
       if (!isNaN(priceNum) && priceNum > 0) {
         const dp = Math.round(priceNum * 0.1);
         setFinDownPayment(String(dp));
-        setFinLoanAmount(String(priceNum - dp));
+        setFinLoanAmount(String(Math.max(1, priceNum - dp)));
       }
     }
   };
 
-  // Submit Finance Enquiry
+  // Validate and submit Finance Enquiry
   const handleFinanceSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!finVehicleId) {
-      setError("Please select a vehicle listing.");
-      return;
+    if (finSubmitting) return;
+
+    const validationErrors: Record<string, string> = {};
+    const vehicle = availableVehicles.find((v) => v.id === finVehicleId);
+
+    if (!finVehicleId || !vehicle) {
+      validationErrors.listing_id = "Please select a vehicle listing to finance.";
+    } else {
+      const vehicleCurrency = (vehicle.currency || "").toUpperCase();
+      if (!SUPPORTED_FINANCE_CURRENCIES.includes(vehicleCurrency as "GBP" | "INR")) {
+        validationErrors.listing_id = `Vehicle financing is only available for GBP (£) and INR (₹) listings. Selected vehicle uses ${vehicleCurrency || "an unsupported currency"}.`;
+      }
+
+      const vehiclePrice = parseFloat(String(vehicle.price || "0"));
+      if (isNaN(vehiclePrice) || vehiclePrice <= 0) {
+        validationErrors.listing_id = "Selected vehicle does not have a valid listing price.";
+      } else {
+        const loanNum = parseFloat(finLoanAmount);
+        const downNum = finDownPayment.trim() === "" ? 0 : parseFloat(finDownPayment);
+
+        if (isNaN(loanNum) || loanNum <= 0) {
+          validationErrors.requested_loan_amount = "Enter a valid requested loan amount greater than zero.";
+        } else if (loanNum > vehiclePrice) {
+          validationErrors.requested_loan_amount = `Requested loan amount cannot exceed the vehicle price (${vehicleCurrency} ${vehiclePrice.toLocaleString()}).`;
+        }
+
+        if (isNaN(downNum) || downNum < 0) {
+          validationErrors.down_payment_amount = "Down payment amount cannot be negative.";
+        } else if (downNum >= vehiclePrice) {
+          validationErrors.down_payment_amount = `Down payment must be less than the vehicle price (${vehicleCurrency} ${vehiclePrice.toLocaleString()}).`;
+        } else if (!isNaN(loanNum) && loanNum > 0 && loanNum + downNum > vehiclePrice) {
+          validationErrors.requested_loan_amount = `Loan amount plus down payment cannot exceed the vehicle price (${vehicleCurrency} ${vehiclePrice.toLocaleString()}).`;
+        }
+      }
     }
-    const loanNum = parseFloat(finLoanAmount);
-    if (isNaN(loanNum) || loanNum <= 0) {
-      setError("Please enter a valid requested loan amount greater than zero.");
+
+    const tenureNum = parseInt(finTenureMonths, 10);
+    if (isNaN(tenureNum) || tenureNum < 6 || tenureNum > 84) {
+      validationErrors.loan_tenure_months = "Select a loan tenure between 6 and 84 months.";
+    }
+
+    const validEmploymentValues = EMPLOYMENT_STATUS_OPTIONS.map((opt) => opt.value);
+    if (!validEmploymentValues.includes(finEmployment)) {
+      validationErrors.employment_status = "Please select a valid employment status.";
+    }
+
+    const validIncomeValues = finIncomeOptions.map((opt) => opt.value);
+    if (!finAnnualIncome || !validIncomeValues.includes(finAnnualIncome)) {
+      validationErrors.annual_income_range = "Please select your annual income range.";
+    }
+
+    const cleanedPhone = finPhone.trim();
+    const phoneDigits = cleanedPhone.replace(/\D/g, "");
+    if (!cleanedPhone) {
+      validationErrors.buyer_phone = "Please provide a contact phone number for finance follow-up.";
+    } else if (!/^[0-9+\-\s().]+$/.test(cleanedPhone) || phoneDigits.length < 7 || phoneDigits.length > 20) {
+      validationErrors.buyer_phone = "Enter a valid phone number (7 to 20 digits).";
+    }
+
+    if (finNotes.length > 2000) {
+      validationErrors.buyer_notes = "Additional notes must be 2,000 characters or fewer.";
+    }
+
+    if (Object.keys(validationErrors).length > 0) {
+      setFinFieldErrors(validationErrors);
+      setFinSubmitError("Please fix the highlighted fields below before submitting.");
+      focusFirstInvalidFinField(validationErrors);
       return;
     }
 
     setFinSubmitting(true);
+    setFinFieldErrors({});
+    setFinSubmitError(null);
     setError(null);
+
     try {
       const newEnquiry = await api.financeInsurance.buyer.createFinanceEnquiry({
         listing_id: finVehicleId,
-        requested_loan_amount: finLoanAmount,
-        loan_tenure_months: parseInt(finTenureMonths, 10) || 36,
-        down_payment_amount: finDownPayment || "0",
+        requested_loan_amount: parseFloat(finLoanAmount).toFixed(2),
+        loan_tenure_months: tenureNum,
+        down_payment_amount: (finDownPayment.trim() === "" ? 0 : parseFloat(finDownPayment)).toFixed(2),
+        currency: (vehicle?.currency || "GBP").toUpperCase(),
         employment_status: finEmployment,
         annual_income_range: finAnnualIncome,
-        buyer_phone: finPhone,
-        buyer_notes: finNotes,
+        buyer_phone: cleanedPhone,
+        buyer_notes: finNotes.trim(),
+        share_contact_with_partner: finShareContact,
       });
 
       setFinanceEnquiries((prev) => [newEnquiry, ...prev]);
       setShowFinanceModal(false);
       setSuccessMsg(`Finance enquiry ${newEnquiry.enquiry_number} submitted successfully!`);
-      // Reset form
+      // Reset form only after confirmed creation
       setFinVehicleId("");
       setFinLoanAmount("");
       setFinDownPayment("0");
+      setFinTenureMonths("36");
+      setFinEmployment("FULL_TIME");
+      setFinAnnualIncome(getDefaultIncomeForCurrency("GBP"));
       setFinNotes("");
+      setFinShareContact(false);
+      setFinFieldErrors({});
+      setFinSubmitError(null);
     } catch (err: unknown) {
       console.error("Finance submission failed", err);
-      const msg = err instanceof Error ? err.message : "Failed to submit finance enquiry.";
-      setError(msg);
+      const parsed = parseFinanceSubmissionError(err);
+      setFinFieldErrors(parsed.fields);
+      setFinSubmitError(parsed.banner);
+      focusFirstInvalidFinField(parsed.fields);
     } finally {
       setFinSubmitting(false);
     }
@@ -280,6 +515,7 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
         no_claims_bonus_years: parseInt(insNcbYears, 10) || 0,
         buyer_phone: insPhone,
         buyer_notes: insNotes,
+        share_contact_with_partner: insShareContact,
       });
 
       setInsuranceEnquiries((prev) => [newEnquiry, ...prev]);
@@ -288,6 +524,7 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
       // Reset form
       setInsVehicleId("");
       setInsNotes("");
+      setInsShareContact(false);
     } catch (err: unknown) {
       console.error("Insurance submission failed", err);
       const msg = err instanceof Error ? err.message : "Failed to submit insurance enquiry.";
@@ -382,8 +619,10 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
           <div className="flex flex-wrap items-center gap-3">
             <button
               onClick={() => {
-                setShowFinanceModal(true);
+                setFinFieldErrors({});
+                setFinSubmitError(null);
                 setError(null);
+                setShowFinanceModal(true);
               }}
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-sm transition-all duration-150 shadow-md hover:shadow-indigo-500/25 cursor-pointer"
             >
@@ -523,7 +762,15 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
               You haven&apos;t submitted any finance applications yet. Browse marketplace vehicles and submit an enquiry to get custom interest rates.
             </p>
             <button
-              onClick={onNavigateToBrowse || (() => setShowFinanceModal(true))}
+              onClick={
+                onNavigateToBrowse ||
+                (() => {
+                  setFinFieldErrors({});
+                  setFinSubmitError(null);
+                  setError(null);
+                  setShowFinanceModal(true);
+                })
+              }
               className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 text-white font-medium text-sm hover:bg-indigo-700 cursor-pointer shadow-sm"
             >
               <Plus className="w-4 h-4" />
@@ -578,7 +825,10 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                         <p className="text-xs text-slate-500 mt-0.5">
                           Asking:{" "}
                           <span className="font-semibold text-slate-800">
-                            {enquiry.currency} {parseFloat(enquiry.listing?.asking_price || "0").toLocaleString()}
+                            {enquiry.currency}{" "}
+                            {parseFloat(
+                              String(enquiry.listing?.price || enquiry.listing?.asking_price || "0")
+                            ).toLocaleString()}
                           </span>
                         </p>
                       </div>
@@ -606,18 +856,18 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                       </div>
                       <div>
                         <span className="text-slate-400 block">Employment</span>
-                        <span className="font-semibold text-slate-800 capitalize">
-                          {enquiry.employment_status?.toLowerCase().replace("_", " ") || "Not specified"}
+                        <span className="font-semibold text-slate-800">
+                          {enquiry.employment_status_display || getEmploymentStatusLabel(enquiry.employment_status)}
                         </span>
                       </div>
                     </div>
 
                     {/* Partner Referral Notice or Quotes */}
-                    {enquiry.assigned_partner_name && (
+                    {(enquiry.partner_name || enquiry.assigned_partner_name) && (
                       <div className="rounded-xl p-2.5 bg-indigo-50/70 border border-indigo-100 flex items-center gap-2 text-xs text-indigo-900">
                         <Landmark className="w-4 h-4 text-indigo-600 flex-shrink-0" />
                         <span className="truncate">
-                          Partner: <strong className="font-semibold">{enquiry.assigned_partner_name}</strong>
+                          Partner: <strong className="font-semibold">{enquiry.partner_name || enquiry.assigned_partner_name}</strong>
                         </span>
                       </div>
                     )}
@@ -754,11 +1004,11 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                   </div>
 
                   {/* Partner Referral Notice */}
-                  {enquiry.assigned_partner_name && (
+                  {(enquiry.partner_name || enquiry.assigned_partner_name) && (
                     <div className="rounded-xl p-2.5 bg-cyan-50/70 border border-cyan-100 flex items-center gap-2 text-xs text-cyan-900">
                       <Shield className="w-4 h-4 text-cyan-600 flex-shrink-0" />
                       <span className="truncate">
-                        Underwriter: <strong className="font-semibold">{enquiry.assigned_partner_name}</strong>
+                        Underwriter: <strong className="font-semibold">{enquiry.partner_name || enquiry.assigned_partner_name}</strong>
                       </span>
                     </div>
                   )}
@@ -802,42 +1052,89 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
       )}
 
       {/* ========================================================================= */}
-      {/* Modal: New Finance Enquiry */}
+      {/* Modal: New Finance Enquiry (Native Top-Layer <dialog>) */}
       {/* ========================================================================= */}
-      {showFinanceModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in">
-          <div className="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto">
+      <dialog
+        ref={finDialogRef}
+        aria-labelledby={finModalTitleId}
+        onCancel={(e) => {
+          e.preventDefault();
+          if (!finSubmitting) {
+            setShowFinanceModal(false);
+          }
+        }}
+        className="m-auto w-[calc(100%-1.5rem)] max-w-xl rounded-2xl border border-slate-200 bg-white p-0 shadow-2xl overscroll-contain backdrop:bg-slate-950/60 backdrop:backdrop-blur-xs open:flex open:flex-col max-h-[90dvh]"
+      >
+        {showFinanceModal && (
+          <div className="p-6 space-y-5 overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2 text-indigo-700 font-bold text-lg">
                 <Landmark className="w-5 h-5" />
-                New Vehicle Finance Enquiry
+                <h1 id={finModalTitleId}>New Vehicle Finance Enquiry</h1>
               </div>
               <button
-                onClick={() => setShowFinanceModal(false)}
-                className="text-slate-400 hover:text-slate-600 p-1"
+                type="button"
+                onClick={() => {
+                  if (!finSubmitting) setShowFinanceModal(false);
+                }}
+                disabled={finSubmitting}
+                aria-label="Close finance enquiry dialog"
+                className="text-slate-400 hover:text-slate-600 p-1 disabled:opacity-50"
               >
                 <XCircle className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleFinanceSubmit} className="space-y-4">
+            {finSubmitError && (
+              <div
+                id={finErrorSummaryId}
+                tabIndex={-1}
+                role="alert"
+                aria-live="polite"
+                className="flex items-start gap-2.5 p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs"
+              >
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <p className="font-semibold">{finSubmitError}</p>
+              </div>
+            )}
+
+            <form onSubmit={handleFinanceSubmit} noValidate className="space-y-4">
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
+                <label htmlFor={`${finFormBaseId}-listing`} className="block text-xs font-bold text-slate-700 mb-1">
                   Select Vehicle Listing <span className="text-rose-500">*</span>
                 </label>
                 <select
+                  id={`${finFormBaseId}-listing`}
+                  name="listing_id"
                   value={finVehicleId}
                   onChange={(e) => handleFinVehicleChange(e.target.value)}
                   required
-                  className="w-full text-sm border border-slate-300 rounded-xl px-3 py-2.5 bg-white text-slate-800 focus:ring-2 focus:ring-indigo-500"
+                  aria-invalid={Boolean(finFieldErrors.listing_id)}
+                  aria-describedby={finFieldErrors.listing_id ? `${finFormBaseId}-listing-error` : undefined}
+                  className={`w-full text-sm border rounded-xl px-3 py-2.5 bg-white text-slate-800 focus:ring-2 focus:ring-indigo-500 ${
+                    finFieldErrors.listing_id ? "border-rose-400 bg-rose-50/40" : "border-slate-300"
+                  }`}
                 >
                   <option value="">-- Choose from available marketplace vehicles --</option>
                   {availableVehicles.map((v) => (
                     <option key={v.id} value={v.id}>
-                      {v.title} ({v.currency || "GBP"} {parseFloat(String(v.price || "0")).toLocaleString()})
+                      {v.title} ({(v.currency || "GBP").toUpperCase()} {parseFloat(String(v.price || "0")).toLocaleString()})
                     </option>
                   ))}
                 </select>
+                {finFieldErrors.listing_id && (
+                  <p id={`${finFormBaseId}-listing-error`} className="text-xs text-rose-600 font-medium mt-1">
+                    {finFieldErrors.listing_id}
+                  </p>
+                )}
+                {selectedFinVehicle && finVehiclePrice > 0 && (
+                  <p className="text-xs text-slate-600 mt-1.5 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">
+                    Vehicle Price:{" "}
+                    <strong className="text-slate-900">
+                      {finCurrency} ({finCurrencySymbol}) {finVehiclePrice.toLocaleString()}
+                    </strong>
+                  </p>
+                )}
                 {availableVehicles.length === 0 && (
                   <p className="text-xs text-amber-600 mt-1">
                     No approved vehicles found. You can browse the marketplace to view listings first.
@@ -847,52 +1144,103 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Requested Loan Amount <span className="text-rose-500">*</span>
+                  <label htmlFor={`${finFormBaseId}-loan`} className="block text-xs font-bold text-slate-700 mb-1">
+                    Requested Loan Amount ({finCurrency}) <span className="text-rose-500">*</span>
                   </label>
                   <div className="relative">
-                    <span className="absolute left-3 top-2.5 text-slate-400 text-sm font-semibold">£/₹</span>
+                    <span className="absolute left-3 top-2.5 text-slate-500 text-sm font-semibold">
+                      {finCurrencySymbol}
+                    </span>
                     <input
+                      id={`${finFormBaseId}-loan`}
+                      name="requested_loan_amount"
                       type="number"
-                      step="100"
-                      min="100"
+                      step="0.01"
+                      min="1"
+                      inputMode="decimal"
                       value={finLoanAmount}
-                      onChange={(e) => setFinLoanAmount(e.target.value)}
+                      onChange={(e) => {
+                        setFinLoanAmount(e.target.value);
+                        clearFinFieldError("requested_loan_amount");
+                      }}
                       required
+                      aria-invalid={Boolean(finFieldErrors.requested_loan_amount)}
+                      aria-describedby={
+                        finFieldErrors.requested_loan_amount ? `${finFormBaseId}-loan-error` : undefined
+                      }
                       placeholder="e.g. 15000"
-                      className="w-full text-sm border border-slate-300 rounded-xl pl-8 pr-3 py-2 text-slate-800 focus:ring-2 focus:ring-indigo-500"
+                      className={`w-full text-sm border rounded-xl pl-8 pr-3 py-2 text-slate-800 focus:ring-2 focus:ring-indigo-500 ${
+                        finFieldErrors.requested_loan_amount ? "border-rose-400 bg-rose-50/40" : "border-slate-300"
+                      }`}
                     />
                   </div>
+                  {finFieldErrors.requested_loan_amount && (
+                    <p id={`${finFormBaseId}-loan-error`} className="text-xs text-rose-600 font-medium mt-1">
+                      {finFieldErrors.requested_loan_amount}
+                    </p>
+                  )}
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Down Payment Amount
+                  <label htmlFor={`${finFormBaseId}-downpayment`} className="block text-xs font-bold text-slate-700 mb-1">
+                    Down Payment Amount ({finCurrency})
                   </label>
                   <div className="relative">
-                    <span className="absolute left-3 top-2.5 text-slate-400 text-sm font-semibold">£/₹</span>
+                    <span className="absolute left-3 top-2.5 text-slate-500 text-sm font-semibold">
+                      {finCurrencySymbol}
+                    </span>
                     <input
+                      id={`${finFormBaseId}-downpayment`}
+                      name="down_payment_amount"
                       type="number"
-                      step="50"
+                      step="0.01"
                       min="0"
+                      inputMode="decimal"
                       value={finDownPayment}
-                      onChange={(e) => setFinDownPayment(e.target.value)}
+                      onChange={(e) => {
+                        setFinDownPayment(e.target.value);
+                        clearFinFieldError("down_payment_amount");
+                        clearFinFieldError("requested_loan_amount");
+                      }}
+                      aria-invalid={Boolean(finFieldErrors.down_payment_amount)}
+                      aria-describedby={
+                        finFieldErrors.down_payment_amount ? `${finFormBaseId}-downpayment-error` : undefined
+                      }
                       placeholder="e.g. 2000"
-                      className="w-full text-sm border border-slate-300 rounded-xl pl-8 pr-3 py-2 text-slate-800 focus:ring-2 focus:ring-indigo-500"
+                      className={`w-full text-sm border rounded-xl pl-8 pr-3 py-2 text-slate-800 focus:ring-2 focus:ring-indigo-500 ${
+                        finFieldErrors.down_payment_amount ? "border-rose-400 bg-rose-50/40" : "border-slate-300"
+                      }`}
                     />
                   </div>
+                  {finFieldErrors.down_payment_amount && (
+                    <p id={`${finFormBaseId}-downpayment-error`} className="text-xs text-rose-600 font-medium mt-1">
+                      {finFieldErrors.down_payment_amount}
+                    </p>
+                  )}
                 </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Loan Tenure (Months)
+                  <label htmlFor={`${finFormBaseId}-tenure`} className="block text-xs font-bold text-slate-700 mb-1">
+                    Loan Tenure (Months) <span className="text-rose-500">*</span>
                   </label>
                   <select
+                    id={`${finFormBaseId}-tenure`}
+                    name="loan_tenure_months"
                     value={finTenureMonths}
-                    onChange={(e) => setFinTenureMonths(e.target.value)}
-                    className="w-full text-sm border border-slate-300 rounded-xl px-3 py-2 bg-white text-slate-800 focus:ring-2 focus:ring-indigo-500"
+                    onChange={(e) => {
+                      setFinTenureMonths(e.target.value);
+                      clearFinFieldError("loan_tenure_months");
+                    }}
+                    required
+                    aria-invalid={Boolean(finFieldErrors.loan_tenure_months)}
+                    aria-describedby={
+                      finFieldErrors.loan_tenure_months ? `${finFormBaseId}-tenure-error` : undefined
+                    }
+                    className={`w-full text-sm border rounded-xl px-3 py-2 bg-white text-slate-800 focus:ring-2 focus:ring-indigo-500 ${
+                      finFieldErrors.loan_tenure_months ? "border-rose-400 bg-rose-50/40" : "border-slate-300"
+                    }`}
                   >
                     <option value="12">12 Months (1 Year)</option>
                     <option value="24">24 Months (2 Years)</option>
@@ -902,76 +1250,162 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                     <option value="72">72 Months (6 Years)</option>
                     <option value="84">84 Months (7 Years)</option>
                   </select>
+                  {finFieldErrors.loan_tenure_months && (
+                    <p id={`${finFormBaseId}-tenure-error`} className="text-xs text-rose-600 font-medium mt-1">
+                      {finFieldErrors.loan_tenure_months}
+                    </p>
+                  )}
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Employment Status
+                  <label htmlFor={`${finFormBaseId}-employment`} className="block text-xs font-bold text-slate-700 mb-1">
+                    Employment Status <span className="text-rose-500">*</span>
                   </label>
                   <select
+                    id={`${finFormBaseId}-employment`}
+                    name="employment_status"
                     value={finEmployment}
-                    onChange={(e) => setFinEmployment(e.target.value as EmploymentStatus)}
-                    className="w-full text-sm border border-slate-300 rounded-xl px-3 py-2 bg-white text-slate-800 focus:ring-2 focus:ring-indigo-500"
+                    onChange={(e) => {
+                      setFinEmployment(e.target.value as EmploymentStatus);
+                      clearFinFieldError("employment_status");
+                    }}
+                    required
+                    aria-invalid={Boolean(finFieldErrors.employment_status)}
+                    aria-describedby={
+                      finFieldErrors.employment_status ? `${finFormBaseId}-employment-error` : undefined
+                    }
+                    className={`w-full text-sm border rounded-xl px-3 py-2 bg-white text-slate-800 focus:ring-2 focus:ring-indigo-500 ${
+                      finFieldErrors.employment_status ? "border-rose-400 bg-rose-50/40" : "border-slate-300"
+                    }`}
                   >
-                    <option value="EMPLOYED">Employed Full-Time</option>
-                    <option value="SELF_EMPLOYED">Self-Employed / Contractor</option>
-                    <option value="BUSINESS_OWNER">Business Owner</option>
-                    <option value="RETIRED">Retired</option>
-                    <option value="OTHER">Other</option>
+                    {EMPLOYMENT_STATUS_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
+                  {finFieldErrors.employment_status && (
+                    <p id={`${finFormBaseId}-employment-error`} className="text-xs text-rose-600 font-medium mt-1">
+                      {finFieldErrors.employment_status}
+                    </p>
+                  )}
                 </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Annual Income Range
+                  <label htmlFor={`${finFormBaseId}-income`} className="block text-xs font-bold text-slate-700 mb-1">
+                    Annual Income Range ({finCurrency}) <span className="text-rose-500">*</span>
                   </label>
                   <select
+                    id={`${finFormBaseId}-income`}
+                    name="annual_income_range"
                     value={finAnnualIncome}
-                    onChange={(e) => setFinAnnualIncome(e.target.value)}
-                    className="w-full text-sm border border-slate-300 rounded-xl px-3 py-2 bg-white text-slate-800 focus:ring-2 focus:ring-indigo-500"
+                    onChange={(e) => {
+                      setFinAnnualIncome(e.target.value);
+                      clearFinFieldError("annual_income_range");
+                    }}
+                    required
+                    aria-invalid={Boolean(finFieldErrors.annual_income_range)}
+                    aria-describedby={
+                      finFieldErrors.annual_income_range ? `${finFormBaseId}-income-error` : undefined
+                    }
+                    className={`w-full text-sm border rounded-xl px-3 py-2 bg-white text-slate-800 focus:ring-2 focus:ring-indigo-500 ${
+                      finFieldErrors.annual_income_range ? "border-rose-400 bg-rose-50/40" : "border-slate-300"
+                    }`}
                   >
-                    <option value="Under £20,000">Under £20,000 / ₹4,00,000</option>
-                    <option value="£20,000 - £35,000">£20,000 - £35,000 / ₹4L - ₹8L</option>
-                    <option value="£35,000 - £50,000">£35,000 - £50,000 / ₹8L - ₹12L</option>
-                    <option value="£50,000 - £80,000">£50,000 - £80,000 / ₹12L - ₹20L</option>
-                    <option value="Over £80,000">Over £80,000 / ₹20,00,000+</option>
+                    {finIncomeOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
+                  {finFieldErrors.annual_income_range && (
+                    <p id={`${finFormBaseId}-income-error`} className="text-xs text-rose-600 font-medium mt-1">
+                      {finFieldErrors.annual_income_range}
+                    </p>
+                  )}
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Contact Phone Number
+                  <label htmlFor={`${finFormBaseId}-phone`} className="block text-xs font-bold text-slate-700 mb-1">
+                    Contact Phone Number <span className="text-rose-500">*</span>
                   </label>
                   <input
+                    id={`${finFormBaseId}-phone`}
+                    name="buyer_phone"
                     type="tel"
+                    autoComplete="tel"
+                    inputMode="tel"
                     value={finPhone}
-                    onChange={(e) => setFinPhone(e.target.value)}
-                    placeholder="+44 7123 456789"
-                    className="w-full text-sm border border-slate-300 rounded-xl px-3 py-2 text-slate-800 focus:ring-2 focus:ring-indigo-500"
+                    onChange={(e) => {
+                      setFinPhone(e.target.value);
+                      clearFinFieldError("buyer_phone");
+                    }}
+                    required
+                    aria-invalid={Boolean(finFieldErrors.buyer_phone)}
+                    aria-describedby={finFieldErrors.buyer_phone ? `${finFormBaseId}-phone-error` : undefined}
+                    placeholder={finCurrency === "INR" ? "+91 98765 43210" : "+44 7123 456789"}
+                    className={`w-full text-sm border rounded-xl px-3 py-2 text-slate-800 focus:ring-2 focus:ring-indigo-500 ${
+                      finFieldErrors.buyer_phone ? "border-rose-400 bg-rose-50/40" : "border-slate-300"
+                    }`}
                   />
+                  {finFieldErrors.buyer_phone && (
+                    <p id={`${finFormBaseId}-phone-error`} className="text-xs text-rose-600 font-medium mt-1">
+                      {finFieldErrors.buyer_phone}
+                    </p>
+                  )}
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
+                <label htmlFor={`${finFormBaseId}-notes`} className="block text-xs font-bold text-slate-700 mb-1">
                   Additional Notes or Preferences
                 </label>
                 <textarea
+                  id={`${finFormBaseId}-notes`}
+                  name="buyer_notes"
                   rows={2}
+                  maxLength={2000}
                   value={finNotes}
-                  onChange={(e) => setFinNotes(e.target.value)}
+                  onChange={(e) => {
+                    setFinNotes(e.target.value);
+                    clearFinFieldError("buyer_notes");
+                  }}
+                  aria-invalid={Boolean(finFieldErrors.buyer_notes)}
+                  aria-describedby={finFieldErrors.buyer_notes ? `${finFormBaseId}-notes-error` : undefined}
                   placeholder="e.g. Prefer PCP structure with balloon payment, or balloon-free HP..."
-                  className="w-full text-sm border border-slate-300 rounded-xl px-3 py-2 text-slate-800 focus:ring-2 focus:ring-indigo-500"
+                  className={`w-full text-sm border rounded-xl px-3 py-2 text-slate-800 focus:ring-2 focus:ring-indigo-500 ${
+                    finFieldErrors.buyer_notes ? "border-rose-400 bg-rose-50/40" : "border-slate-300"
+                  }`}
                 />
+                {finFieldErrors.buyer_notes && (
+                  <p id={`${finFormBaseId}-notes-error`} className="text-xs text-rose-600 font-medium mt-1">
+                    {finFieldErrors.buyer_notes}
+                  </p>
+                )}
               </div>
+
+              <label className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={finShareContact}
+                  onChange={(e) => setFinShareContact(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <span>
+                  Allow DriverXtra to share my direct contact details (email and phone) with the assigned certified finance partner. If unchecked, communication stays masked via DriverXtra staff.
+                </span>
+              </label>
 
               <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
                 <button
                   type="button"
-                  onClick={() => setShowFinanceModal(false)}
-                  className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 text-sm font-semibold cursor-pointer"
+                  onClick={() => {
+                    if (!finSubmitting) setShowFinanceModal(false);
+                  }}
+                  disabled={finSubmitting}
+                  className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 text-sm font-semibold cursor-pointer disabled:opacity-50"
                 >
                   Cancel
                 </button>
@@ -981,13 +1415,13 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                   className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold shadow-md flex items-center gap-2 cursor-pointer disabled:opacity-50"
                 >
                   {finSubmitting && <RefreshCw className="w-4 h-4 animate-spin" />}
-                  Submit Application
+                  {finSubmitting ? "Submitting..." : "Submit Application"}
                 </button>
               </div>
             </form>
           </div>
-        </div>
-      )}
+        )}
+      </dialog>
 
       {/* ========================================================================= */}
       {/* Modal: New Insurance Enquiry */}
@@ -1150,6 +1584,18 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                 />
               </div>
 
+              <label className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={insShareContact}
+                  onChange={(e) => setInsShareContact(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-cyan-600 focus:ring-cyan-500"
+                />
+                <span>
+                  Allow DriverXtra to share my direct contact details (email and phone) with the assigned insurance partner. If unchecked, communication remains staff-mediated.
+                </span>
+              </label>
+
               <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
                 <button
                   type="button"
@@ -1286,7 +1732,10 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                   VIN: {selectedEnquiry.listing?.vin || "Not recorded"} | Reg: {selectedEnquiry.listing?.registration_number || "N/A"}
                 </p>
                 <p className="text-xs text-indigo-700 font-bold mt-1">
-                  Listing Price: {selectedEnquiry.currency} {parseFloat(selectedEnquiry.listing?.asking_price || "0").toLocaleString()}
+                  Listing Price: {selectedEnquiry.currency}{" "}
+                  {parseFloat(
+                    String(selectedEnquiry.listing?.price || selectedEnquiry.listing?.asking_price || "0")
+                  ).toLocaleString()}
                 </p>
               </div>
             </div>
@@ -1315,8 +1764,9 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                   </div>
                   <div>
                     <span className="text-slate-400 block">Employment Status</span>
-                    <span className="font-semibold text-slate-800 capitalize">
-                      {selectedEnquiry.employment_status?.toLowerCase().replace("_", " ")}
+                    <span className="font-semibold text-slate-800">
+                      {selectedEnquiry.employment_status_display ||
+                        getEmploymentStatusLabel(selectedEnquiry.employment_status)}
                     </span>
                   </div>
                   <div>
@@ -1368,22 +1818,108 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
               </div>
             )}
 
-            {/* Partner Decision & Quote Section */}
-            {selectedEnquiry.partner_quote_details && Object.keys(selectedEnquiry.partner_quote_details).length > 0 && (
-              <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 space-y-2">
-                <div className="flex items-center gap-2 text-emerald-800 font-bold text-sm">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                  Partner Quote Offer
+            {/* Partner Decision & Approved Quote Section (never shows unapproved/rejected quotes) */}
+            {selectedEnquiry.approved_quote ? (
+              <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-emerald-800 font-bold text-sm">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                    Official Staff-Approved Quote ({selectedEnquiry.approved_quote.partner_name})
+                  </div>
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-100 border border-emerald-300 text-emerald-900 text-[10px] font-bold">
+                    v{selectedEnquiry.approved_quote.version} · Valid until {selectedEnquiry.approved_quote.valid_until}
+                  </span>
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
-                  {Object.entries(selectedEnquiry.partner_quote_details).map(([key, val]) => (
-                    <div key={key} className="bg-white p-2 rounded-lg border border-emerald-100">
-                      <span className="text-slate-400 block capitalize">{key.replace(/_/g, " ")}</span>
-                      <span className="font-bold text-slate-800">{String(val)}</span>
+                  {selectedEnquiry.approved_quote.offered_loan_amount && (
+                    <div className="bg-white p-2 rounded-lg border border-emerald-100">
+                      <span className="text-slate-400 block">Offered Loan</span>
+                      <span className="font-bold text-slate-800">
+                        {selectedEnquiry.approved_quote.currency} {selectedEnquiry.approved_quote.offered_loan_amount}
+                      </span>
                     </div>
-                  ))}
+                  )}
+                  {selectedEnquiry.approved_quote.monthly_instalment && (
+                    <div className="bg-white p-2 rounded-lg border border-emerald-100">
+                      <span className="text-slate-400 block">Monthly Instalment</span>
+                      <span className="font-bold text-slate-800">
+                        {selectedEnquiry.approved_quote.currency} {selectedEnquiry.approved_quote.monthly_instalment}
+                      </span>
+                    </div>
+                  )}
+                  {selectedEnquiry.approved_quote.apr_percent && (
+                    <div className="bg-white p-2 rounded-lg border border-emerald-100">
+                      <span className="text-slate-400 block">APR %</span>
+                      <span className="font-bold text-slate-800">{selectedEnquiry.approved_quote.apr_percent}%</span>
+                    </div>
+                  )}
+                  {selectedEnquiry.approved_quote.loan_term_months && (
+                    <div className="bg-white p-2 rounded-lg border border-emerald-100">
+                      <span className="text-slate-400 block">Term</span>
+                      <span className="font-bold text-slate-800">{selectedEnquiry.approved_quote.loan_term_months} months</span>
+                    </div>
+                  )}
+                  {selectedEnquiry.approved_quote.annual_premium && (
+                    <div className="bg-white p-2 rounded-lg border border-emerald-100">
+                      <span className="text-slate-400 block">Annual Premium</span>
+                      <span className="font-bold text-slate-800">
+                        {selectedEnquiry.approved_quote.currency} {selectedEnquiry.approved_quote.annual_premium}
+                      </span>
+                    </div>
+                  )}
+                  {selectedEnquiry.approved_quote.monthly_premium && (
+                    <div className="bg-white p-2 rounded-lg border border-emerald-100">
+                      <span className="text-slate-400 block">Monthly Premium</span>
+                      <span className="font-bold text-slate-800">
+                        {selectedEnquiry.approved_quote.currency} {selectedEnquiry.approved_quote.monthly_premium}
+                      </span>
+                    </div>
+                  )}
+                  {selectedEnquiry.approved_quote.excess_amount && (
+                    <div className="bg-white p-2 rounded-lg border border-emerald-100">
+                      <span className="text-slate-400 block">Policy Excess</span>
+                      <span className="font-bold text-slate-800">
+                        {selectedEnquiry.approved_quote.currency} {selectedEnquiry.approved_quote.excess_amount}
+                      </span>
+                    </div>
+                  )}
+                  {selectedEnquiry.approved_quote.insurer_name && (
+                    <div className="bg-white p-2 rounded-lg border border-emerald-100">
+                      <span className="text-slate-400 block">Insurer</span>
+                      <span className="font-bold text-slate-800">{selectedEnquiry.approved_quote.insurer_name}</span>
+                    </div>
+                  )}
+                  {selectedEnquiry.approved_quote.external_reference && (
+                    <div className="bg-white p-2 rounded-lg border border-emerald-100">
+                      <span className="text-slate-400 block">Reference</span>
+                      <span className="font-bold text-slate-800 font-mono">{selectedEnquiry.approved_quote.external_reference}</span>
+                    </div>
+                  )}
                 </div>
+                {selectedEnquiry.approved_quote.conditions && (
+                  <p className="text-xs text-emerald-900 bg-white/80 p-2.5 rounded-lg border border-emerald-100">
+                    <strong>Conditions:</strong> {selectedEnquiry.approved_quote.conditions}
+                  </p>
+                )}
               </div>
+            ) : (
+              selectedEnquiry.partner_quote_details &&
+              Object.keys(selectedEnquiry.partner_quote_details).length > 0 && (
+                <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 space-y-2">
+                  <div className="flex items-center gap-2 text-emerald-800 font-bold text-sm">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                    Partner Quote Offer
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+                    {Object.entries(selectedEnquiry.partner_quote_details).map(([key, val]) => (
+                      <div key={key} className="bg-white p-2 rounded-lg border border-emerald-100">
+                        <span className="text-slate-400 block capitalize">{key.replace(/_/g, " ")}</span>
+                        <span className="font-bold text-slate-800">{String(val)}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )
             )}
 
             {/* Remarks / Notes */}

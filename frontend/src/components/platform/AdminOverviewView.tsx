@@ -4,9 +4,7 @@ import React, { useState, useEffect, useCallback } from "react";
 import { api, AdminOverviewResponse } from "@/lib/api/client";
 import {
   Users,
-  Building2,
   Wrench,
-  ShieldCheck,
   ShoppingBag,
   Scale,
   AlertTriangle,
@@ -20,7 +18,6 @@ import {
   Activity,
   Shield,
   Briefcase,
-  Search,
   ExternalLink,
   ChevronRight,
 } from "lucide-react";

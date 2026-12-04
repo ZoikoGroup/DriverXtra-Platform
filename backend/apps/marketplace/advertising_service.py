@@ -55,6 +55,18 @@ from platform_core.audit.writer import record_audit_entry
 logger = logging.getLogger(__name__)
 
 
+def _is_advertising_manager(user) -> bool:
+    if not (user and user.is_authenticated):
+        return False
+    if getattr(user, 'is_effective_admin', False):
+        return True
+    return bool(
+        getattr(user, 'is_platform_staff', False)
+        and hasattr(user, 'has_permission')
+        and user.has_permission('advertising.manage')
+    )
+
+
 class AdvertisingOrderAdapter:
     """Adapter class presenting an AdvertisingCampaign as an Order-compatible object for payment providers."""
     def __init__(self, campaign: AdvertisingCampaign):
@@ -128,7 +140,7 @@ class AdvertisingCampaignService:
                     raise ValidationError({"organisation": "Specified dealership organisation not found."})
 
         if org_obj:
-            if not (seller.is_staff or (hasattr(seller, 'has_role') and seller.has_role('ADMIN'))):
+            if not _is_advertising_manager(seller):
                 membership = OrganisationMembership.objects.filter(
                     organisation=org_obj,
                     user=seller,
@@ -268,7 +280,7 @@ class AdvertisingCampaignService:
                     if campaign.organisation_id:
                         if v_listing.organisation_id != campaign.organisation_id:
                             raise PermissionDenied(f"Vehicle {lid} does not belong to dealership {campaign.organisation.name}.")
-                    elif v_listing.seller_id != acting_user.id and not (acting_user.is_staff or (hasattr(acting_user, 'has_role') and acting_user.has_role('ADMIN'))):
+                    elif v_listing.seller_id != acting_user.id and not _is_advertising_manager(acting_user):
                         raise PermissionDenied(f"You do not own vehicle listing {lid}.")
 
                     entry, _ = SponsoredListing.objects.get_or_create(
@@ -288,7 +300,7 @@ class AdvertisingCampaignService:
                     if campaign.organisation_id:
                         if p_listing.organisation_id != campaign.organisation_id:
                             raise PermissionDenied(f"Part {lid} does not belong to dealership {campaign.organisation.name}.")
-                    elif p_listing.seller_id != acting_user.id and not (acting_user.is_staff or (hasattr(acting_user, 'has_role') and acting_user.has_role('ADMIN'))):
+                    elif p_listing.seller_id != acting_user.id and not _is_advertising_manager(acting_user):
                         raise PermissionDenied(f"You do not own spare part listing {lid}.")
 
                     entry, _ = SponsoredListing.objects.get_or_create(

@@ -1,6 +1,7 @@
 import logging
 from decimal import Decimal, ROUND_HALF_UP
 from apps.identity.models import User
+from common.permissions import IsPlatformStaff, HasPermission
 from apps.catalogue.models import Part
 from django.shortcuts import get_object_or_404
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -95,6 +96,8 @@ from apps.workshops.permissions import (
     IsWorkshopStaffOrMember,
     IsBookingBuyerOrWorkshopStaff,
     is_platform_admin_or_staff,
+    is_effective_platform_admin,
+    can_manage_workshop_tax,
 )
 from apps.organisations.models import Organisation, OrganisationTypeChoices, OrganisationRoleChoices
 
@@ -315,7 +318,7 @@ class BuyerBookingCancelView(views.APIView):
             WorkshopBooking.objects.select_related('buyer', 'workshop', 'workshop__organisation'),
             id=id,
         )
-        if booking.buyer_id != request.user.id and not request.user.is_staff and not request.user.is_superuser:
+        if booking.buyer_id != request.user.id and not is_effective_platform_admin(request.user):
             raise PermissionDenied("You can only cancel your own bookings.")
 
         serializer = BookingCancellationSerializer(data=request.data)
@@ -356,7 +359,10 @@ class WorkshopRefundReconcileView(views.APIView):
         from apps.workshops.serializers import WorkshopRefundSerializer
 
         rfnd = get_object_or_404(WorkshopRefund.objects.select_related('booking', 'booking__buyer'), id=id)
-        if rfnd.booking.buyer_id != request.user.id and not request.user.is_staff and not request.user.is_superuser:
+        can_reconcile_staff = is_effective_platform_admin(request.user) or (
+            getattr(request.user, 'is_platform_staff', False) and request.user.has_permission('order.refund')
+        )
+        if rfnd.booking.buyer_id != request.user.id and not can_reconcile_staff:
             raise PermissionDenied("You do not have permission to reconcile this refund.")
 
         try:
@@ -572,19 +578,22 @@ class WorkshopProfileManageView(views.APIView):
 
     def patch(self, request):
         profile = get_user_workshop_profile(request)
-        # Verify Owner or Admin role
-        is_staff_user = is_platform_admin_or_staff(request.user)
-        if not is_staff_user:
+        # Verify Owner or Admin role, or effective platform ADMIN (or tax permission only for tax toggle)
+        is_admin = is_effective_platform_admin(request.user)
+        can_tax = can_manage_workshop_tax(request.user)
+        if not is_admin:
             role = profile.organisation.get_member_role(request.user)
-            if role not in (OrganisationRoleChoices.OWNER, OrganisationRoleChoices.ADMIN):
-                raise PermissionDenied("Only workshop Owners and Admins can update profile settings.")
-            if 'can_collect_tax' in request.data:
+            is_org_manager = role in (OrganisationRoleChoices.OWNER, OrganisationRoleChoices.ADMIN)
+            tax_only_keys = set(request.data.keys()) <= {'can_collect_tax'} if request.data else False
+            if 'can_collect_tax' in request.data and not can_tax:
                 raise PermissionDenied(
                     "Workshop owners and operators cannot modify tax collection authorization. Only platform administrators can grant or revoke tax collection permissions."
                 )
+            if not is_org_manager and not (can_tax and tax_only_keys):
+                raise PermissionDenied("Only workshop Owners and Admins can update profile settings.")
 
-        # If staff user explicitly passed can_collect_tax, use the audited authorization service
-        if is_staff_user and 'can_collect_tax' in request.data:
+        # If authorized platform user explicitly passed can_collect_tax, use the audited authorization service
+        if can_tax and 'can_collect_tax' in request.data:
             tax_auth_requested = bool(request.data['can_collect_tax'])
             if tax_auth_requested != profile.can_collect_tax:
                 try:
@@ -620,7 +629,7 @@ class WorkshopOperatingHoursManageView(views.APIView):
 
     def put(self, request):
         profile = get_user_workshop_profile(request.user)
-        if not is_platform_admin_or_staff(request.user):
+        if not is_effective_platform_admin(request.user):
             role = profile.organisation.get_member_role(request.user)
             if role not in (OrganisationRoleChoices.OWNER, OrganisationRoleChoices.ADMIN):
                 raise PermissionDenied("Only workshop Owners and Admins can update operating hours.")
@@ -671,7 +680,7 @@ class WorkshopServiceListCreateView(views.APIView):
 
     def post(self, request):
         profile = get_user_workshop_profile(request.user)
-        if not is_platform_admin_or_staff(request.user):
+        if not is_effective_platform_admin(request.user):
             role = profile.organisation.get_member_role(request.user)
             if role not in (OrganisationRoleChoices.OWNER, OrganisationRoleChoices.ADMIN):
                 raise PermissionDenied("Only workshop Owners and Admins can create services.")
@@ -702,7 +711,7 @@ class WorkshopServiceDetailView(views.APIView):
     def patch(self, request, id):
         service = self.get_service(request, id)
         profile = service.workshop
-        if not is_platform_admin_or_staff(request.user):
+        if not is_effective_platform_admin(request.user):
             role = profile.organisation.get_member_role(request.user)
             if role not in (OrganisationRoleChoices.OWNER, OrganisationRoleChoices.ADMIN):
                 raise PermissionDenied("Only workshop Owners and Admins can update services.")
@@ -714,7 +723,7 @@ class WorkshopServiceDetailView(views.APIView):
 
     def delete(self, request, id):
         service = self.get_service(request, id)
-        if not is_platform_admin_or_staff(request.user):
+        if not is_effective_platform_admin(request.user):
             role = service.workshop.organisation.get_member_role(request.user)
             if role not in (OrganisationRoleChoices.OWNER, OrganisationRoleChoices.ADMIN):
                 raise PermissionDenied("Only workshop Owners and Admins can delete services.")
@@ -906,11 +915,9 @@ class AdminWorkshopBookingListView(generics.ListAPIView):
     Platform administration list of all workshop bookings.
     GET /api/v1/workshops/admin/bookings/
     """
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [IsPlatformStaff, HasPermission('workshop.oversight')]
 
     def get_queryset(self):
-        if not is_platform_admin_or_staff(self.request.user):
-            raise PermissionDenied("Requires platform staff or admin privileges.")
 
         qs = WorkshopBooking.objects.all().select_related(
             'workshop', 'workshop__organisation', 'buyer', 'vehicle', 'assigned_technician',
@@ -962,11 +969,9 @@ class AdminWorkshopTaxAuthorizationView(views.APIView):
     Platform administration endpoint to explicitly grant or revoke tax collection authorization.
     POST /api/v1/workshops/admin/<uuid:id>/tax-authorization/
     """
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [IsPlatformStaff, HasPermission('workshop.tax.manage')]
 
     def post(self, request, id):
-        if not is_platform_admin_or_staff(request.user):
-            raise PermissionDenied("Only authorized platform administrators and staff can modify workshop tax collection permissions.")
 
         workshop = get_object_or_404(WorkshopProfile, id=id)
         serializer = AdminWorkshopTaxAuthorizationSerializer(data=request.data)
@@ -1361,7 +1366,7 @@ class WorkOrderSettlementSessionCreateView(views.APIView):
         if work_order.buyer_id != request.user.id:
             raise PermissionDenied("You can only pay for work orders assigned to you.")
 
-        partial_amount = request.data.get('partial_amount')
+        partial_amount = request.data.get('partial_amount') or request.data.get('amount')
         preferred_provider = request.data.get('preferred_provider')
         return_url = request.data.get('return_url')
         cancel_url = request.data.get('cancel_url')
@@ -1399,7 +1404,7 @@ class WorkOrderSettlementVerifyView(views.APIView):
             WorkOrder.objects.select_related('quotation', 'workshop', 'booking', 'buyer'),
             id=id,
         )
-        if work_order.buyer_id != request.user.id and not (request.user.is_staff or request.user.is_superuser):
+        if work_order.buyer_id != request.user.id and not is_effective_platform_admin(request.user):
             raise PermissionDenied("You can only verify payments for your own work orders.")
 
         preferred_provider = request.data.get('preferred_provider')
@@ -1415,6 +1420,7 @@ class WorkOrderSettlementVerifyView(views.APIView):
 
             return Response({
                 'status': 'success',
+                'verified': True,
                 'work_order_id': str(wo.id),
                 'work_order_number': wo.work_order_number,
                 'payment_number': payment.payment_number,
@@ -1425,6 +1431,14 @@ class WorkOrderSettlementVerifyView(views.APIView):
                 'is_fully_settled': wo.is_fully_settled,
                 'outstanding_balance': balance_info["outstanding_balance"],
                 'invoice': invoice_data,
+                'payment': {
+                    'payment_number': payment.payment_number,
+                    'status': payment.status,
+                    'amount': str(payment.amount),
+                    'currency': payment.currency,
+                    'provider': payment.provider,
+                    'provider_payment_id': payment.provider_payment_id,
+                },
             }, status=status.HTTP_200_OK)
         except DjangoValidationError as exc:
             msg = exc.messages[0] if hasattr(exc, 'messages') else str(exc)
@@ -1620,6 +1634,7 @@ class WorkshopSettlementManageListView(views.APIView):
 
             results.append({
                 "id": str(wo.id),
+                "work_order_id": str(wo.id),
                 "work_order_number": wo.work_order_number,
                 "booking_id": str(wo.booking.id) if wo.booking else None,
                 "booking_number": wo.booking.booking_number if wo.booking else "",
@@ -1911,7 +1926,7 @@ class BuyerBookingReviewEligibilityView(views.APIView):
             WorkshopBooking.objects.select_related('workshop', 'work_order'),
             id=id,
         )
-        if booking.buyer_id != request.user.id and not request.user.is_staff:
+        if booking.buyer_id != request.user.id and not is_platform_admin_or_staff(request.user):
             raise PermissionDenied("You can only check review eligibility for your own bookings.")
 
         is_eligible, reason, work_order = WorkshopReviewService.check_review_eligibility(booking, request.user)
@@ -2217,7 +2232,7 @@ def check_technician_work_order_access(user, work_order) -> bool:
     - User is assigned to at least one task on the work order
     - User is the owner or active member of the workshop organisation
     """
-    if user.is_staff or user.is_superuser:
+    if is_platform_admin_or_staff(user):
         return True
     if work_order.lead_technician_id == user.id:
         return True
@@ -2246,7 +2261,7 @@ class TechnicianWorkOrderListView(views.APIView):
 
     def get(self, request):
         profile = get_user_workshop_profile(request.user)
-        is_owner_or_staff = (profile.organisation.created_by_id == request.user.id) or request.user.is_staff
+        is_owner_or_staff = (profile.organisation.created_by_id == request.user.id) or is_platform_admin_or_staff(request.user)
         show_all = request.query_params.get('all', '').lower() in ('true', '1') and is_owner_or_staff
 
         base_qs = WorkOrder.objects.filter(workshop=profile).select_related(

@@ -233,8 +233,8 @@ class VehicleListingSellerSerializer(serializers.ModelSerializer):
         if not value:
             return None
         user = self.context['request'].user
-        # Platform staff/admins bypass
-        if user.is_staff or user.has_role('ADMIN') or user.has_role('MARKETPLACE_ADMIN'):
+        # Effective platform admins bypass
+        if getattr(user, 'is_effective_admin', False):
             return value
 
         membership = value.memberships.filter(user=user, is_active=True).first()
@@ -565,7 +565,7 @@ class SparePartListingSellerSerializer(serializers.ModelSerializer):
         if not value:
             return None
         user = self.context['request'].user
-        if user.is_staff or user.has_role('ADMIN') or user.has_role('MARKETPLACE_ADMIN'):
+        if getattr(user, 'is_effective_admin', False):
             return value
 
         membership = value.memberships.filter(user=user, is_active=True).first()
@@ -1543,7 +1543,15 @@ class SellerOrderSerializer(serializers.ModelSerializer):
         if not request or not request.user.is_authenticated:
             return []
         user = request.user
-        if user.is_staff or user.is_superuser:
+        can_view_all_returns = bool(
+            getattr(user, 'is_effective_admin', False)
+            or (
+                getattr(user, 'is_platform_staff', False)
+                and hasattr(user, 'has_permission')
+                and (user.has_permission('order.refund') or user.has_permission('dispute.manage'))
+            )
+        )
+        if can_view_all_returns:
             return ReturnRequestSerializer(obj.return_requests.all(), many=True).data
 
         from apps.organisations.models import OrganisationMembership, OrganisationRoleChoices
@@ -1569,7 +1577,15 @@ class SellerOrderSerializer(serializers.ModelSerializer):
         if not request or not request.user.is_authenticated:
             return []
         user = request.user
-        if user.is_staff or user.is_superuser:
+        can_view_all_disputes = bool(
+            getattr(user, 'is_effective_admin', False)
+            or (
+                getattr(user, 'is_platform_staff', False)
+                and hasattr(user, 'has_permission')
+                and (user.has_permission('dispute.manage') or user.has_permission('order.refund'))
+            )
+        )
+        if can_view_all_disputes:
             return DisputeSerializer(obj.disputes.all(), many=True).data
         return DisputeSerializer(obj.disputes.filter(seller=user), many=True).data
 
@@ -1672,6 +1688,14 @@ class CheckoutPayloadSerializer(serializers.Serializer):
         default=PaymentMethodChoices.ONLINE,
         required=False,
     )
+    shipping_address_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    save_address = serializers.BooleanField(required=False, default=False)
+    address_label = serializers.ChoiceField(
+        choices=[('HOME', 'Home'), ('OFFICE', 'Office'), ('OTHER', 'Other')],
+        required=False,
+        default='HOME',
+    )
+    custom_address_label = serializers.CharField(max_length=50, required=False, allow_blank=True, default='')
     shipping_name = serializers.CharField(max_length=255, required=False, allow_blank=True, default='')
     shipping_phone = serializers.CharField(max_length=30, required=False, allow_blank=True, default='')
     shipping_address_line1 = serializers.CharField(max_length=255, required=False, allow_blank=True, default='')
@@ -1689,6 +1713,8 @@ class CheckoutPayloadSerializer(serializers.Serializer):
     )
     idempotency_key = serializers.CharField(max_length=100, required=False, allow_blank=True, default='')
     organisation_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    return_url = serializers.CharField(max_length=1000, required=False, allow_blank=True, default='')
+    cancel_url = serializers.CharField(max_length=1000, required=False, allow_blank=True, default='')
 
 
 class PaymentVerifyPayloadSerializer(serializers.Serializer):
@@ -1698,6 +1724,8 @@ class PaymentVerifyPayloadSerializer(serializers.Serializer):
     razorpay_signature = serializers.CharField(required=False, allow_blank=True, default='')
     payment_intent_id = serializers.CharField(required=False, allow_blank=True, default='')
     stripe_payment_intent_id = serializers.CharField(required=False, allow_blank=True, default='')
+    session_id = serializers.CharField(required=False, allow_blank=True, default='')
+    checkout_session_id = serializers.CharField(required=False, allow_blank=True, default='')
     client_secret = serializers.CharField(required=False, allow_blank=True, default='')
     amount = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True)
     currency = serializers.CharField(max_length=10, required=False, allow_blank=True, default='')
@@ -1710,6 +1738,11 @@ class PaymentVerifyPayloadSerializer(serializers.Serializer):
             pi = cs.split('_secret_')[0].strip()
         attrs['payment_intent_id'] = pi
         attrs['stripe_payment_intent_id'] = pi
+
+        # Normalize Stripe checkout session ID
+        session_id = (attrs.get('session_id') or attrs.get('checkout_session_id') or '').strip()
+        attrs['session_id'] = session_id
+        attrs['checkout_session_id'] = session_id
         return attrs
 
 
@@ -3236,7 +3269,15 @@ class AdvertisingCampaignCreateSerializer(serializers.Serializer):
                 user=user,
                 is_active=True,
             ).exists()
-            if not is_member and not user.is_staff:
+            is_advertising_manager = bool(
+                getattr(user, 'is_effective_admin', False)
+                or (
+                    getattr(user, 'is_platform_staff', False)
+                    and hasattr(user, 'has_permission')
+                    and user.has_permission('advertising.manage')
+                )
+            )
+            if not is_member and not is_advertising_manager:
                 raise serializers.ValidationError({"organisation": "You are not an active member of this organisation."})
 
         # Validate listing IDs exist, match campaign type, and are owned by user/org

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import Image from "next/image";
 import {
   api,
@@ -302,6 +302,113 @@ export default function BuyerOrdersView({
       }
     }
   }, [initialOrderId, orders]);
+
+  const processedStripeSessionsRef = useRef<Set<string>>(new Set());
+
+  const cleanStripeReturnUrl = () => {
+    if (typeof window === "undefined") return;
+    const currentUrl = new URL(window.location.href);
+    currentUrl.searchParams.delete("stripe_checkout");
+    currentUrl.searchParams.delete("session_id");
+    currentUrl.searchParams.delete("payment_intent");
+    currentUrl.searchParams.delete("payment_intent_id");
+    currentUrl.searchParams.delete("order_id");
+    if (!currentUrl.searchParams.has("tab")) {
+      currentUrl.searchParams.set("tab", "my_orders");
+    } else if (currentUrl.searchParams.get("tab") === "orders" || currentUrl.searchParams.get("tab") === "buyer_orders") {
+      currentUrl.searchParams.set("tab", "my_orders");
+    }
+    window.history.replaceState({}, document.title, currentUrl.pathname + currentUrl.search + currentUrl.hash);
+  };
+
+  // Handle return from Stripe hosted Checkout
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const searchParams = new URLSearchParams(window.location.search);
+    const stripeCheckout = searchParams.get("stripe_checkout");
+    const sessionId = searchParams.get("session_id");
+    const orderIdHint = searchParams.get("order_id");
+
+    if (stripeCheckout === "cancelled") {
+      cleanStripeReturnUrl();
+      setError("Stripe payment was cancelled or abandoned. You can complete payment for your order below.");
+      if (orderIdHint) {
+        api.marketplace
+          .listOrders()
+          .then((allOrders) => {
+            if (Array.isArray(allOrders)) {
+              setOrders(allOrders);
+              const found = allOrders.find(
+                (o) => o.id === orderIdHint || o.order_number === orderIdHint
+              );
+              if (found) {
+                setSelectedOrder(found);
+              }
+            }
+          })
+          .catch((e) => console.warn("Could not load order for cancelled checkout:", e));
+      }
+      return;
+    }
+
+    if (stripeCheckout === "true" && sessionId) {
+      if (processedStripeSessionsRef.current.has(sessionId)) {
+        return;
+      }
+      processedStripeSessionsRef.current.add(sessionId);
+
+      // Clean Stripe query parameters from the URL immediately so back/refresh doesn't re-trigger,
+      // while preserving tab=my_orders and any other parameters
+      cleanStripeReturnUrl();
+
+      api.marketplace
+        .listOrders()
+        .then(async (allOrders) => {
+          if (Array.isArray(allOrders)) {
+            setOrders(allOrders);
+
+            // Prioritize matching order by order_id hint if provided
+            let target: PlatformOrder | undefined;
+            if (orderIdHint) {
+              target = allOrders.find(
+                (o) => o.id === orderIdHint || o.order_number === orderIdHint
+              );
+            }
+            if (!target) {
+              target = allOrders.find(
+                (o) => o.payment_reference === sessionId || o.payment_status === "PENDING"
+              );
+            }
+
+            if (target) {
+              try {
+                const res = await api.marketplace.verifyPayment(target.id, {
+                  session_id: sessionId,
+                });
+                if (res.status === "success") {
+                  setSuccessBanner("Stripe payment confirmed and order verified successfully!");
+                  const updatedOrders = await api.marketplace.listOrders();
+                  if (Array.isArray(updatedOrders)) {
+                    setOrders(updatedOrders);
+                    const updatedTarget = updatedOrders.find((o) => o.id === target?.id);
+                    if (updatedTarget) {
+                      setSelectedOrder(updatedTarget);
+                    }
+                  }
+                } else {
+                  setError(res.error || "Payment verification could not be completed.");
+                  loadOrders();
+                }
+              } catch (vErr) {
+                console.warn("Stripe verification call failed:", vErr);
+                loadOrders();
+              }
+            }
+          }
+        })
+        .catch((e) => console.warn("Failed to load orders during Stripe return:", e));
+    }
+  }, [loadOrders]);
 
   // Direct cancel order (before confirmation)
   const handleCancelOrder = async () => {

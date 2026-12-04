@@ -140,9 +140,9 @@ def tech_client(workshop_tech_user, workshop_org):
 
 
 @pytest.fixture
-def admin_client(staff_user):
+def admin_client(admin_user):
     client = APIClient()
-    client.force_authenticate(user=staff_user)
+    client.force_authenticate(user=admin_user)
     return client
 
 
@@ -916,10 +916,12 @@ class TestAdminWorkshopOversight:
         matching_ids = [b['id'] for b in results if b['id'] == str(oversight_data['b_wo'].id)]
         assert len(matching_ids) == 1
 
-    def test_admin_staff_and_superuser_access(self, admin_client, admin_auth_client, oversight_data):
-        # Staff user access
-        staff_resp = admin_client.get('/api/v1/workshops/admin/bookings/')
-        assert staff_resp.status_code == status.HTTP_200_OK
+    def test_admin_staff_and_superuser_access(self, staff_user, admin_auth_client, oversight_data):
+        # Staff user without 'workshop.oversight' is forbidden
+        staff_client = APIClient()
+        staff_client.force_authenticate(user=staff_user)
+        staff_resp = staff_client.get('/api/v1/workshops/admin/bookings/')
+        assert staff_resp.status_code == status.HTTP_403_FORBIDDEN
 
         # Superuser access
         super_resp = admin_auth_client.get('/api/v1/workshops/admin/bookings/')

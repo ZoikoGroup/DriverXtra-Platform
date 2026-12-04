@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import {
   api,
   WorkshopProfilePublic,
@@ -35,6 +35,7 @@ import {
   Lock,
   FileText,
   Printer,
+  Loader2,
 } from "lucide-react";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
 import { WorkshopChatModal } from "./WorkshopChatModal";
@@ -334,11 +335,11 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
     try {
       const returnUrl =
         typeof window !== "undefined"
-          ? `${window.location.origin}/platform?tab=workshops&deposit_quote_id=${quote.id}`
+          ? `${window.location.origin}/platform?tab=workshops_browse&deposit_quote_id=${quote.id}`
           : undefined;
       const cancelUrl =
         typeof window !== "undefined"
-          ? `${window.location.origin}/platform?tab=workshops&deposit_cancelled=true`
+          ? `${window.location.origin}/platform?tab=workshops_browse&deposit_cancelled=true`
           : undefined;
 
       const session = await api.workshops.createDepositSession(quote.id, {
@@ -597,11 +598,11 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
     try {
       const returnUrl =
         typeof window !== "undefined"
-          ? `${window.location.origin}/platform?tab=workshops&settle_work_order_id=${workOrderId}`
+          ? `${window.location.origin}/platform?tab=workshops_browse&settle_work_order_id=${workOrderId}`
           : undefined;
       const cancelUrl =
         typeof window !== "undefined"
-          ? `${window.location.origin}/platform?tab=workshops&settle_cancelled=true`
+          ? `${window.location.origin}/platform?tab=workshops_browse&settle_cancelled=true`
           : undefined;
 
       const session = await api.workshops.createWorkOrderSettlementSession(workOrderId, {
@@ -658,7 +659,7 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
                 currency: settlementDetail.currency,
               });
 
-              if (verifyRes.status === "verified" || verifyRes.payment?.status === "VERIFIED") {
+              if (verifyRes.status === "verified" || verifyRes.status === "success" || verifyRes.verified === true || verifyRes.payment?.status === "VERIFIED" || verifyRes.payment?.status === "SUCCESS") {
                 setSettlementUIState("paid_and_verified");
                 setSettlementSuccess(
                   `Payment of ${settlementDetail.currency} ${payAmount.toFixed(2)} verified successfully!`
@@ -691,9 +692,13 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
         });
         rzp.open();
       } else if (provider === "STRIPE") {
-        if (session.payment_session?.checkout_url) {
+        const checkoutUrl = session.payment_session?.checkout_url || session.checkout_url;
+        if (checkoutUrl) {
           setSettlementUIState("processing");
-          window.location.assign(session.payment_session.checkout_url);
+          window.location.assign(checkoutUrl);
+        } else {
+          setSettlementUIState("failed");
+          setSettlementError("Unable to obtain Stripe Checkout URL from payment gateway.");
         }
       }
     } catch (err: unknown) {
@@ -730,7 +735,7 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
       };
 
       const res = await api.workshops.verifyWorkOrderSettlement(workOrderId, verifyPayload);
-      if (res.status === "verified" || res.payment?.status === "VERIFIED") {
+      if (res.status === "verified" || res.status === "success" || res.verified === true || res.payment?.status === "VERIFIED" || res.payment?.status === "SUCCESS") {
         setSettlementUIState("paid_and_verified");
         setSettlementSuccess(
           `Stripe balance payment of ${settlementDetail.currency} ${settlementSession.amount} verified!`
@@ -762,6 +767,26 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
     }
   };
 
+  const processedWorkshopPaymentsRef = useRef<Set<string>>(new Set());
+
+  const cleanWorkshopStripeUrl = () => {
+    if (typeof window === "undefined") return;
+    const currentUrl = new URL(window.location.href);
+    currentUrl.searchParams.delete("deposit_quote_id");
+    currentUrl.searchParams.delete("settle_work_order_id");
+    currentUrl.searchParams.delete("payment_intent");
+    currentUrl.searchParams.delete("payment_intent_id");
+    currentUrl.searchParams.delete("session_id");
+    currentUrl.searchParams.delete("deposit_cancelled");
+    currentUrl.searchParams.delete("settle_cancelled");
+    if (!currentUrl.searchParams.has("tab")) {
+      currentUrl.searchParams.set("tab", "workshops_browse");
+    } else if (currentUrl.searchParams.get("tab") === "workshops" || currentUrl.searchParams.get("tab") === "workshop") {
+      currentUrl.searchParams.set("tab", "workshops_browse");
+    }
+    window.history.replaceState({}, document.title, currentUrl.pathname + currentUrl.search + currentUrl.hash);
+  };
+
   // Authoritative URL Return Handler (Stripe Return / Callback / Cancelled)
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -769,12 +794,12 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
     const depositQuoteId = searchParams.get("deposit_quote_id");
     const settleWorkOrderId = searchParams.get("settle_work_order_id");
     const paymentIntent = searchParams.get("payment_intent") || searchParams.get("payment_intent_id");
+    const sessionId = searchParams.get("session_id");
     const depositCancelled = searchParams.get("deposit_cancelled");
     const settleCancelled = searchParams.get("settle_cancelled");
 
     if (depositCancelled === "true") {
-      const cleanUrl = window.location.pathname + (window.location.hash || "");
-      window.history.replaceState({}, document.title, cleanUrl);
+      cleanWorkshopStripeUrl();
       queueMicrotask(() => {
         setDepositUIState("cancelled");
         setDepositError("Stripe checkout was cancelled. You can retry payment whenever you are ready.");
@@ -783,8 +808,7 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
     }
 
     if (settleCancelled === "true") {
-      const cleanUrl = window.location.pathname + (window.location.hash || "");
-      window.history.replaceState({}, document.title, cleanUrl);
+      cleanWorkshopStripeUrl();
       queueMicrotask(() => {
         setSettlementUIState("cancelled");
         setSettlementError("Stripe balance payment checkout was cancelled. You can retry whenever you are ready.");
@@ -793,6 +817,12 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
     }
 
     if (settleWorkOrderId) {
+      const dedupeKey = `settle_${settleWorkOrderId}_${sessionId || paymentIntent || "default"}`;
+      if (processedWorkshopPaymentsRef.current.has(dedupeKey)) return;
+      processedWorkshopPaymentsRef.current.add(dedupeKey);
+
+      cleanWorkshopStripeUrl();
+
       queueMicrotask(() => {
         setSettlementUIState("processing");
         setSettlementModalOpen(true);
@@ -801,10 +831,11 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
       api.workshops
         .verifyWorkOrderSettlement(settleWorkOrderId, {
           payment_intent_id: paymentIntent || undefined,
+          session_id: sessionId || undefined,
           preferred_provider: "stripe",
         })
         .then((res) => {
-          if (res.status === "verified" || res.payment?.status === "VERIFIED") {
+          if (res.status === "verified" || res.status === "success" || res.verified === true || res.payment?.status === "VERIFIED" || res.payment?.status === "SUCCESS") {
             setSettlementUIState("paid_and_verified");
             setSettlementSuccess("Stripe balance payment confirmed & verified!");
             setActionSuccessMessage("Workshop balance payment verified successfully!");
@@ -817,15 +848,17 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
         .catch((err) => {
           setSettlementUIState("failed");
           setSettlementError(err instanceof Error ? err.message : "Authoritative balance payment verification failed.");
-        })
-        .finally(() => {
-          const cleanUrl = window.location.pathname + (window.location.hash || "");
-          window.history.replaceState({}, document.title, cleanUrl);
         });
       return;
     }
 
     if (depositQuoteId) {
+      const dedupeKey = `deposit_${depositQuoteId}_${sessionId || paymentIntent || "default"}`;
+      if (processedWorkshopPaymentsRef.current.has(dedupeKey)) return;
+      processedWorkshopPaymentsRef.current.add(dedupeKey);
+
+      cleanWorkshopStripeUrl();
+
       // NEVER trust URL query parameters alone as confirmation!
       // Must query backend verification endpoint authoritatively.
       queueMicrotask(() => {
@@ -835,6 +868,7 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
 
       api.workshops
         .verifyDeposit(depositQuoteId, {
+          session_id: sessionId || undefined,
           payment_intent_id: paymentIntent || undefined,
         })
         .then((res) => {
@@ -865,10 +899,6 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
               setDepositUIState("failed");
               setDepositError(err instanceof Error ? err.message : "Authoritative payment verification failed.");
             });
-        })
-        .finally(() => {
-          const cleanUrl = window.location.pathname + (window.location.hash || "");
-          window.history.replaceState({}, document.title, cleanUrl);
         });
     }
   }, [fetchMyBookings]);
@@ -3279,13 +3309,18 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
                   >
                     Cancel
                   </button>
-                  {settlementSession?.payment_session?.provider === "stripe" && (
+                  {settlementSession?.payment_session?.provider?.toUpperCase() === "STRIPE" && (
                     <button
                       type="button"
                       onClick={handleConfirmStripeSettlementPayment}
-                      className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs rounded-xl transition shadow-md flex items-center gap-2"
+                      disabled={settlementUIState === "initiated"}
+                      className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-black text-xs rounded-xl transition shadow-md flex items-center gap-2"
                     >
-                      <CheckCircle2 className="w-4 h-4" />
+                      {settlementUIState === "initiated" ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="w-4 h-4" />
+                      )}
                       <span>Confirm Stripe Payment</span>
                     </button>
                   )}
@@ -3295,7 +3330,11 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
                     disabled={settlementUIState === "initiated"}
                     className="px-6 py-2.5 bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50 text-slate-950 font-black text-xs rounded-xl transition shadow-md flex items-center gap-2"
                   >
-                    <CheckCircle2 className="w-4 h-4" />
+                    {settlementUIState === "initiated" ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="w-4 h-4" />
+                    )}
                     <span>
                       Pay Balance ({settlementDetail?.currency || "INR"}{" "}
                       {settlementCustomAmount || settlementDetail?.outstanding_balance || "0.00"})

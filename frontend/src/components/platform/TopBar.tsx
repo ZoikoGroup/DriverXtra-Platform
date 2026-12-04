@@ -70,6 +70,8 @@ export default function TopBar({
         return "Verified Seller";
       case "WORKSHOP":
         return "Workshop Partner";
+      case "FI_PARTNER":
+        return "F&I Partner Portal";
       case "BUYER":
       default:
         return "Vehicle Owner / Buyer";

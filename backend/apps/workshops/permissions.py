@@ -2,29 +2,57 @@ from rest_framework import permissions
 from apps.organisations.models import OrganisationRoleChoices
 
 
-def is_platform_admin_or_staff(user) -> bool:
+def is_effective_platform_admin(user) -> bool:
+    """True only when the user holds ADMIN/superuser and is operating in ADMIN context."""
     if not (user and user.is_authenticated):
         return False
-    return (
+    if hasattr(user, 'is_effective_admin'):
+        return bool(user.is_effective_admin)
+    return bool(
         user.is_superuser
-        or user.is_staff
         or user.has_role('ADMIN')
         or user.has_role('MARKETPLACE_ADMIN')
-        or user.has_role('STAFF')
-        or user.has_role('OPERATIONS')
     )
+
+
+def has_workshop_oversight(user) -> bool:
+    """Platform cross-tenant workshop inspection requires effective ADMIN or 'workshop.oversight'."""
+    if is_effective_platform_admin(user):
+        return True
+    if not (user and user.is_authenticated):
+        return False
+    if not getattr(user, 'is_platform_staff', False):
+        return False
+    return bool(hasattr(user, 'has_permission') and user.has_permission('workshop.oversight'))
+
+
+def can_manage_workshop_tax(user) -> bool:
+    """Tax collection authorization requires effective ADMIN or 'workshop.tax.manage'."""
+    if is_effective_platform_admin(user):
+        return True
+    if not (user and user.is_authenticated):
+        return False
+    if not getattr(user, 'is_platform_staff', False):
+        return False
+    return bool(hasattr(user, 'has_permission') and user.has_permission('workshop.tax.manage'))
+
+
+def is_platform_admin_or_staff(user) -> bool:
+    """Platform workshop oversight/admin helper respecting RBAC permissions and active_role."""
+    return has_workshop_oversight(user)
 
 
 def can_moderate_reviews(user) -> bool:
     """Workshop review moderation requires the 'review.moderate' permission.
 
-    Platform ADMIN / superusers hold every permission. Other workshop staff checks
-    (is_platform_admin_or_staff) are unchanged.
+    Platform ADMIN / superusers in ADMIN context hold every permission.
     """
     if not (user and user.is_authenticated):
         return False
-    if user.is_superuser or user.has_role('ADMIN') or user.has_role('MARKETPLACE_ADMIN'):
+    if is_effective_platform_admin(user):
         return True
+    if not getattr(user, 'is_platform_staff', False):
+        return False
     return bool(hasattr(user, 'has_permission') and user.has_permission('review.moderate'))
 
 

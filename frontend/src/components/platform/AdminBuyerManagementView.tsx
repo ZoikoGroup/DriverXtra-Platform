@@ -8,7 +8,6 @@ import {
 } from "@/lib/api/client";
 import {
   Search,
-  Filter,
   RefreshCw,
   Eye,
   ShieldAlert,

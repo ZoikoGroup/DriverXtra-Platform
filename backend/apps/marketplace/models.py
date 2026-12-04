@@ -2,9 +2,11 @@ import os
 import uuid
 from decimal import Decimal
 from pathlib import Path
+from typing import Optional
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.storage import FileSystemStorage
+from django.core.validators import MinValueValidator, MaxValueValidator
 from django.db import models
 from django.utils import timezone
 from common.models import BaseUUIDModel
@@ -4478,6 +4480,13 @@ class FinanceInsurancePartnerTypeChoices(models.TextChoices):
     BOTH = 'BOTH', 'Finance & Insurance Provider'
 
 
+class PartnerApprovalStatusChoices(models.TextChoices):
+    PENDING_REVIEW = 'PENDING_REVIEW', 'Pending Review'
+    APPROVED = 'APPROVED', 'Approved'
+    SUSPENDED = 'SUSPENDED', 'Suspended'
+    REJECTED = 'REJECTED', 'Rejected'
+
+
 class EnquiryStatusChoices(models.TextChoices):
     SUBMITTED = 'SUBMITTED', 'Submitted'
     UNDER_REVIEW = 'UNDER_REVIEW', 'Under Review'
@@ -4541,13 +4550,38 @@ class FinanceInsurancePartner(BaseUUIDModel):
         db_index=True,
         help_text="Disabled partners cannot receive new referrals.",
     )
+    approval_status = models.CharField(
+        max_length=20,
+        choices=PartnerApprovalStatusChoices.choices,
+        default=PartnerApprovalStatusChoices.APPROVED,
+        db_index=True,
+    )
+    portal_enabled = models.BooleanField(
+        default=False,
+        db_index=True,
+        help_text="Controls whether users in the linked FI_PARTNER organisation may access the partner portal.",
+    )
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='approved_fi_partners',
+    )
+    approved_at = models.DateTimeField(null=True, blank=True)
+    rejection_reason = models.TextField(blank=True, default='')
+    regulator_license_number = models.CharField(max_length=100, blank=True, default='')
+    sla_response_hours = models.PositiveIntegerField(
+        default=48,
+        validators=[MinValueValidator(1), MaxValueValidator(720)],
+    )
     organisation = models.ForeignKey(
         Organisation,
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
         related_name='fi_partner_profiles',
-        help_text="Optional linked platform organisation.",
+        help_text="Linked FI_PARTNER platform organisation.",
     )
     notes = models.TextField(blank=True, default='')
     created_by = models.ForeignKey(
@@ -4564,21 +4598,103 @@ class FinanceInsurancePartner(BaseUUIDModel):
         ordering = ['name']
         indexes = [
             models.Index(fields=['partner_type', 'is_active']),
+            models.Index(fields=['approval_status', 'portal_enabled']),
         ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['organisation'],
+                condition=models.Q(organisation__isnull=False),
+                name='unique_fi_partner_per_organisation',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(sla_response_hours__gte=1),
+                name='fi_partner_sla_response_hours_positive',
+            ),
+        ]
+
+    @property
+    def is_portal_accessible(self) -> bool:
+        return bool(
+            self.is_active
+            and self.approval_status == PartnerApprovalStatusChoices.APPROVED
+            and self.portal_enabled
+            and self.organisation_id
+            and self.organisation.is_active
+            and self.organisation.type == 'FI_PARTNER'
+        )
 
     def __str__(self):
         status_str = "Active" if self.is_active else "Disabled"
         return f"{self.name} ({self.get_partner_type_display()}) [{status_str}]"
 
-    def can_receive_referrals(self, product_code: str = '', country_code: str = '') -> bool:
-        if not self.is_active:
+    FINANCE_PRODUCT_ALIASES = {
+        'HP': 'HP',
+        'HIRE_PURCHASE': 'HP',
+        'PCP': 'PCP',
+        'PERSONAL_LOAN': 'PERSONAL_LOAN',
+        'AUTO_LOAN': 'AUTO_LOAN',
+        'CAR_LOAN': 'AUTO_LOAN',
+        'FINANCE': 'FINANCE',
+        'AUTO_FINANCE': 'AUTO_FINANCE',
+        'LEASE': 'LEASE',
+    }
+    INSURANCE_PRODUCT_ALIASES = {
+        'COMPREHENSIVE': 'COMPREHENSIVE',
+        'THIRD_PARTY': 'THIRD_PARTY',
+        'THIRD_PARTY_ONLY': 'THIRD_PARTY',
+        'THIRD_PARTY_FIRE_THEFT': 'THIRD_PARTY_FIRE_THEFT',
+        'THIRD_PARTY_FIRE_AND_THEFT': 'THIRD_PARTY_FIRE_THEFT',
+        'GAP': 'GAP_INSURANCE',
+        'GAP_INSURANCE': 'GAP_INSURANCE',
+    }
+    CANONICAL_FINANCE_PRODUCTS = frozenset(FINANCE_PRODUCT_ALIASES.values())
+
+    @classmethod
+    def normalize_product_code(cls, product: str) -> str:
+        token = (product or '').strip().upper().replace('&', 'AND').replace('-', '_').replace(',', '')
+        token = '_'.join(token.split())
+        if token in cls.FINANCE_PRODUCT_ALIASES:
+            return cls.FINANCE_PRODUCT_ALIASES[token]
+        if token in cls.INSURANCE_PRODUCT_ALIASES:
+            return cls.INSURANCE_PRODUCT_ALIASES[token]
+        return token
+
+    def normalized_supported_products(self) -> set[str]:
+        return {
+            self.normalize_product_code(p)
+            for p in (self.supported_products or [])
+            if str(p).strip()
+        }
+
+    def supports_country(self, country_code: str = '') -> bool:
+        if not country_code or not self.supported_countries:
+            return True
+        target = country_code.strip().upper()
+        return target in [str(c).strip().upper() for c in self.supported_countries if str(c).strip()]
+
+    def supports_product(self, product_code: str = '', *, is_finance: Optional[bool] = None) -> bool:
+        supported = self.normalized_supported_products()
+        if not supported:
+            return True
+        if product_code:
+            return self.normalize_product_code(product_code) in supported
+        if is_finance is True:
+            return bool(supported & self.CANONICAL_FINANCE_PRODUCTS)
+        return True
+
+    def can_receive_referrals(
+        self,
+        product_code: str = '',
+        country_code: str = '',
+        *,
+        is_finance: Optional[bool] = None,
+    ) -> bool:
+        if not self.is_active or self.approval_status != PartnerApprovalStatusChoices.APPROVED:
             return False
-        if country_code and self.supported_countries:
-            if country_code.upper() not in [c.upper() for c in self.supported_countries]:
-                return False
-        if product_code and self.supported_products:
-            if product_code not in self.supported_products:
-                return False
+        if not self.supports_country(country_code):
+            return False
+        if not self.supports_product(product_code, is_finance=is_finance):
+            return False
         return True
 
 
@@ -4615,6 +4731,10 @@ class VehicleFinanceEnquiry(BaseUUIDModel):
     annual_income_range = models.CharField(max_length=50, blank=True, default='')
     buyer_notes = models.TextField(blank=True, default='')
     buyer_phone = models.CharField(max_length=30, blank=True, default='')
+    share_contact_with_partner = models.BooleanField(
+        default=False,
+        help_text="Explicit buyer consent required before revealing buyer email/phone in partner portal.",
+    )
     status = models.CharField(
         max_length=30,
         choices=EnquiryStatusChoices.choices,
@@ -4723,6 +4843,10 @@ class VehicleInsuranceEnquiry(BaseUUIDModel):
     no_claims_bonus_years = models.IntegerField(default=3, blank=True)
     buyer_notes = models.TextField(blank=True, default='')
     buyer_phone = models.CharField(max_length=30, blank=True, default='')
+    share_contact_with_partner = models.BooleanField(
+        default=False,
+        help_text="Explicit buyer consent required before revealing buyer email/phone in partner portal.",
+    )
     status = models.CharField(
         max_length=30,
         choices=EnquiryStatusChoices.choices,
@@ -4789,6 +4913,16 @@ class VehicleInsuranceEnquiry(BaseUUIDModel):
         )
 
 
+class EnquiryReferralActivityManager(models.Manager):
+    """Ensures EnquiryReferralActivity always resolves a non-empty visibility_scope, even on bulk_create."""
+
+    def bulk_create(self, objs, *args, **kwargs):
+        obj_list = list(objs)
+        for obj in obj_list:
+            obj._sync_visibility()
+        return super().bulk_create(obj_list, *args, **kwargs)
+
+
 class EnquiryReferralActivity(BaseUUIDModel):
     class ActivityTypeChoices(models.TextChoices):
         STATUS_CHANGED = 'STATUS_CHANGED', 'Status Changed'
@@ -4799,6 +4933,22 @@ class EnquiryReferralActivity(BaseUUIDModel):
         INTERNAL_NOTE_ADDED = 'INTERNAL_NOTE_ADDED', 'Internal Note Added'
         BUYER_REMARK_ADDED = 'BUYER_REMARK_ADDED', 'Buyer Remark Added'
         CANCELLED = 'CANCELLED', 'Enquiry Cancelled'
+        PARTNER_INVITED = 'PARTNER_INVITED', 'Partner Invited'
+        PARTNER_ACCEPTED_INVITE = 'PARTNER_ACCEPTED_INVITE', 'Partner Accepted Invite'
+        REFERRAL_RECEIVED = 'REFERRAL_RECEIVED', 'Referral Received by Partner'
+        REFERRAL_ACCEPTED = 'REFERRAL_ACCEPTED', 'Referral Accepted by Partner'
+        PARTNER_STARTED_PROCESSING = 'PARTNER_STARTED_PROCESSING', 'Partner Started Processing'
+        PARTNER_DECLINED = 'PARTNER_DECLINED', 'Partner Declined Referral'
+        QUOTE_SUBMITTED = 'QUOTE_SUBMITTED', 'Partner Quote Submitted'
+        QUOTE_APPROVED = 'QUOTE_APPROVED', 'Quote Approved for Buyer'
+        QUOTE_REJECTED = 'QUOTE_REJECTED', 'Quote Rejected by Staff'
+        PARTNER_SUSPENDED = 'PARTNER_SUSPENDED', 'Partner Suspended'
+        PARTNER_ACCESS_REVOKED = 'PARTNER_ACCESS_REVOKED', 'Partner Access Revoked'
+
+    class VisibilityScopeChoices(models.TextChoices):
+        STAFF_ONLY = 'STAFF_ONLY', 'Staff Only'
+        PARTNER_AND_STAFF = 'PARTNER_AND_STAFF', 'Partner and Staff'
+        ALL_PARTIES = 'ALL_PARTIES', 'All Parties (Buyer, Partner, Staff)'
 
     finance_enquiry = models.ForeignKey(
         VehicleFinanceEnquiry,
@@ -4840,6 +4990,15 @@ class EnquiryReferralActivity(BaseUUIDModel):
         default=True,
         help_text="If True, activity is internal staff only and hidden from buyer.",
     )
+    visibility_scope = models.CharField(
+        max_length=25,
+        choices=VisibilityScopeChoices.choices,
+        blank=True,
+        default='',
+        db_index=True,
+    )
+
+    objects = EnquiryReferralActivityManager()
 
     class Meta:
         verbose_name = 'Enquiry Referral Activity'
@@ -4849,8 +5008,329 @@ class EnquiryReferralActivity(BaseUUIDModel):
             models.Index(fields=['finance_enquiry', '-created_at']),
             models.Index(fields=['insurance_enquiry', '-created_at']),
             models.Index(fields=['partner', '-created_at']),
+            models.Index(fields=['visibility_scope', '-created_at']),
         ]
+
+    def _sync_visibility(self):
+        if not self.visibility_scope or self.visibility_scope not in self.VisibilityScopeChoices.values:
+            self.visibility_scope = (
+                self.VisibilityScopeChoices.STAFF_ONLY
+                if self.is_internal
+                else self.VisibilityScopeChoices.ALL_PARTIES
+            )
+        else:
+            self.is_internal = self.visibility_scope != self.VisibilityScopeChoices.ALL_PARTIES
+
+    def clean(self):
+        self._sync_visibility()
+        super().clean()
+
+    def save(self, *args, **kwargs):
+        self._sync_visibility()
+        super().save(*args, **kwargs)
 
     def __str__(self):
         ref = self.finance_enquiry.enquiry_number if self.finance_enquiry else (self.insurance_enquiry.enquiry_number if self.insurance_enquiry else 'N/A')
         return f"{self.activity_type} on {ref} at {self.created_at}"
+
+
+class PartnerApplicationStatusChoices(models.TextChoices):
+    PENDING_REVIEW = 'PENDING_REVIEW', 'Pending Review'
+    APPROVED = 'APPROVED', 'Approved'
+    REJECTED = 'REJECTED', 'Rejected'
+
+
+class PartnerApplication(BaseUUIDModel):
+    """External company application to join the DriverXtra F&I Partner Network."""
+
+    applicant_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='fi_partner_applications',
+    )
+    company_name = models.CharField(max_length=255, db_index=True)
+    company_registration_number = models.CharField(max_length=50)
+    partner_type = models.CharField(
+        max_length=20,
+        choices=FinanceInsurancePartnerTypeChoices.choices,
+        default=FinanceInsurancePartnerTypeChoices.FINANCE,
+    )
+    contact_name = models.CharField(max_length=150)
+    contact_email = models.EmailField(db_index=True)
+    contact_phone = models.CharField(max_length=30, blank=True, default='')
+    website = models.URLField(blank=True, default='')
+    supported_countries = models.JSONField(default=list, blank=True)
+    supported_products = models.JSONField(default=list, blank=True)
+    regulator_license_number = models.CharField(max_length=100, blank=True, default='')
+    compliance_documents = models.JSONField(default=list, blank=True)
+    status = models.CharField(
+        max_length=20,
+        choices=PartnerApplicationStatusChoices.choices,
+        default=PartnerApplicationStatusChoices.PENDING_REVIEW,
+        db_index=True,
+    )
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='reviewed_fi_partner_applications',
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_notes = models.TextField(blank=True, default='')
+    created_partner = models.OneToOneField(
+        FinanceInsurancePartner,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='source_application',
+    )
+
+    class Meta:
+        verbose_name = 'F&I Partner Application'
+        verbose_name_plural = 'F&I Partner Applications'
+        ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['applicant_user'],
+                condition=models.Q(status='PENDING_REVIEW'),
+                name='unique_pending_fi_partner_app_per_user',
+            ),
+        ]
+
+    def __str__(self):
+        return f"PartnerApplication({self.company_name}, {self.status})"
+
+
+class PartnerInviteToken(BaseUUIDModel):
+    """Single-use hashed invitation token onboarding external users into an approved F&I Partner."""
+
+    class IntendedOrgRoleChoices(models.TextChoices):
+        OWNER = 'OWNER', 'Owner'
+        ADMIN = 'ADMIN', 'Admin'
+        MEMBER = 'MEMBER', 'Member'
+        ANALYST = 'ANALYST', 'Analyst'
+
+    partner = models.ForeignKey(
+        FinanceInsurancePartner,
+        on_delete=models.CASCADE,
+        related_name='invite_tokens',
+    )
+    invited_email = models.EmailField(db_index=True)
+    token_hash = models.CharField(
+        max_length=64,
+        unique=True,
+        db_index=True,
+        help_text="SHA-256 hash of single-use partner invite token.",
+    )
+    intended_org_role = models.CharField(
+        max_length=20,
+        choices=IntendedOrgRoleChoices.choices,
+        default=IntendedOrgRoleChoices.MEMBER,
+    )
+    expires_at = models.DateTimeField(db_index=True)
+    consumed_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    revoked_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    invited_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='issued_fi_partner_invites',
+    )
+    accepted_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='accepted_fi_partner_invites',
+    )
+
+    class Meta:
+        verbose_name = 'F&I Partner Invite Token'
+        verbose_name_plural = 'F&I Partner Invite Tokens'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['partner', 'invited_email']),
+            models.Index(fields=['expires_at', 'consumed_at', 'revoked_at']),
+        ]
+
+    def __str__(self):
+        return f"PartnerInviteToken({self.partner_id}, {self.invited_email})"
+
+
+class PartnerQuoteReviewStatusChoices(models.TextChoices):
+    PENDING_STAFF_REVIEW = 'PENDING_STAFF_REVIEW', 'Pending Staff Review'
+    APPROVED_FOR_BUYER = 'APPROVED_FOR_BUYER', 'Approved for Buyer'
+    REJECTED_BY_STAFF = 'REJECTED_BY_STAFF', 'Rejected by Staff'
+    WITHDRAWN = 'WITHDRAWN', 'Withdrawn'
+    SUPERSEDED = 'SUPERSEDED', 'Superseded'
+    EXPIRED = 'EXPIRED', 'Expired'
+
+
+class PartnerQuoteSubmission(BaseUUIDModel):
+    """Versioned quote submission from an assigned external F&I partner pending staff review."""
+
+    finance_enquiry = models.ForeignKey(
+        VehicleFinanceEnquiry,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='quote_submissions',
+    )
+    insurance_enquiry = models.ForeignKey(
+        VehicleInsuranceEnquiry,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='quote_submissions',
+    )
+    partner = models.ForeignKey(
+        FinanceInsurancePartner,
+        on_delete=models.CASCADE,
+        related_name='quote_submissions',
+    )
+    submitted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='submitted_fi_quotes',
+    )
+    version = models.PositiveIntegerField(default=1)
+    external_reference = models.CharField(max_length=120, blank=True, default='')
+    currency = models.CharField(max_length=10, default='GBP')
+
+    # Structured finance offer fields
+    offered_loan_amount = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    deposit_required = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    interest_rate_percent = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True)
+    apr_percent = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True)
+    loan_term_months = models.PositiveIntegerField(null=True, blank=True)
+    monthly_instalment = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    arrangement_fee = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    total_payable = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+
+    # Structured insurance offer fields
+    annual_premium = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    monthly_premium = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    excess_amount = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    policy_term_months = models.PositiveIntegerField(null=True, blank=True)
+    coverage_summary = models.JSONField(default=dict, blank=True)
+    insurer_name = models.CharField(max_length=150, blank=True, default='')
+
+    conditions = models.TextField(blank=True, default='')
+    partner_remarks = models.TextField(blank=True, default='')
+    valid_until = models.DateField(db_index=True)
+    raw_terms = models.JSONField(default=dict, blank=True)
+
+    review_status = models.CharField(
+        max_length=30,
+        choices=PartnerQuoteReviewStatusChoices.choices,
+        default=PartnerQuoteReviewStatusChoices.PENDING_STAFF_REVIEW,
+        db_index=True,
+    )
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='reviewed_fi_quotes',
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_notes = models.TextField(blank=True, default='')
+    published_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = 'Partner Quote Submission'
+        verbose_name_plural = 'Partner Quote Submissions'
+        ordering = ['-version', '-created_at']
+        indexes = [
+            models.Index(fields=['partner', 'review_status', '-created_at']),
+            models.Index(fields=['review_status', '-created_at']),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    (models.Q(finance_enquiry__isnull=False) & models.Q(insurance_enquiry__isnull=True))
+                    | (models.Q(finance_enquiry__isnull=True) & models.Q(insurance_enquiry__isnull=False))
+                ),
+                name='fi_quote_exactly_one_enquiry',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(version__gte=1),
+                name='fi_quote_version_positive',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(offered_loan_amount__isnull=True) | models.Q(offered_loan_amount__gt=0),
+                name='fi_quote_loan_amount_positive',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(annual_premium__isnull=True) | models.Q(annual_premium__gt=0),
+                name='fi_quote_annual_premium_positive',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(monthly_instalment__isnull=True) | models.Q(monthly_instalment__gt=0),
+                name='fi_quote_monthly_instalment_positive',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(apr_percent__isnull=True) | models.Q(apr_percent__gte=0),
+                name='fi_quote_apr_non_negative',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(deposit_required__isnull=True) | models.Q(deposit_required__gte=0),
+                name='fi_quote_deposit_non_negative',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(excess_amount__isnull=True) | models.Q(excess_amount__gte=0),
+                name='fi_quote_excess_non_negative',
+            ),
+            models.UniqueConstraint(
+                fields=['finance_enquiry', 'partner', 'version'],
+                condition=models.Q(finance_enquiry__isnull=False),
+                name='unique_fin_quote_partner_version',
+            ),
+            models.UniqueConstraint(
+                fields=['insurance_enquiry', 'partner', 'version'],
+                condition=models.Q(insurance_enquiry__isnull=False),
+                name='unique_ins_quote_partner_version',
+            ),
+            models.UniqueConstraint(
+                fields=['finance_enquiry'],
+                condition=models.Q(
+                    finance_enquiry__isnull=False,
+                    review_status=PartnerQuoteReviewStatusChoices.APPROVED_FOR_BUYER,
+                ),
+                name='unique_fin_approved_buyer_quote',
+            ),
+            models.UniqueConstraint(
+                fields=['insurance_enquiry'],
+                condition=models.Q(
+                    insurance_enquiry__isnull=False,
+                    review_status=PartnerQuoteReviewStatusChoices.APPROVED_FOR_BUYER,
+                ),
+                name='unique_ins_approved_buyer_quote',
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        enquiry = self.finance_enquiry or self.insurance_enquiry
+        if not enquiry or (self.finance_enquiry_id and self.insurance_enquiry_id):
+            raise ValidationError("Exactly one finance_enquiry or insurance_enquiry must be specified.")
+        if enquiry.assigned_partner_id != self.partner_id:
+            raise ValidationError("Quote partner must match the enquiry's currently assigned partner.")
+        if self.finance_enquiry_id and self.partner.partner_type not in (
+            FinanceInsurancePartnerTypeChoices.FINANCE,
+            FinanceInsurancePartnerTypeChoices.BOTH,
+        ):
+            raise ValidationError("Partner category does not support finance quotes.")
+        if self.insurance_enquiry_id and self.partner.partner_type not in (
+            FinanceInsurancePartnerTypeChoices.INSURANCE,
+            FinanceInsurancePartnerTypeChoices.BOTH,
+        ):
+            raise ValidationError("Partner category does not support insurance quotes.")
+
+    def __str__(self):
+        ref = self.finance_enquiry.enquiry_number if self.finance_enquiry else (self.insurance_enquiry.enquiry_number if self.insurance_enquiry else 'N/A')
+        return f"Quote v{self.version} on {ref} by {self.partner.name} [{self.review_status}]"

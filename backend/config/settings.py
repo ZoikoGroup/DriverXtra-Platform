@@ -18,9 +18,33 @@ from dotenv import load_dotenv
 # =========================================================
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+ENV_FILE = BASE_DIR / ".env"
 
-# Load environment variables from backend/.env
-load_dotenv(BASE_DIR / ".env")
+# Load environment variables deterministically from backend/.env regardless of CWD,
+# while preserving any explicitly supplied process/deployment environment variables.
+load_dotenv(dotenv_path=ENV_FILE, override=False, encoding="utf-8-sig")
+
+
+def _env_str(name: str, default: str = "") -> str:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    cleaned = raw.strip()
+    return cleaned if cleaned else default
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("true", "1", "yes")
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return int(raw.strip())
 
 
 # =========================================================
@@ -281,6 +305,8 @@ REST_FRAMEWORK = {
         "staff_password_reset": "3/minute",
         "login": "10/minute",
         "staff_login": "5/minute",
+        "mfa_enrol": "5/minute",
+        "mfa_verify": "5/minute",
     },
 }
 
@@ -293,6 +319,8 @@ if "test" in sys.argv or "pytest" in sys.modules:
         "staff_password_reset": "10000/minute",
         "login": "10000/minute",
         "staff_login": "10000/minute",
+        "mfa_enrol": "10000/minute",
+        "mfa_verify": "10000/minute",
     }
 
 
@@ -351,24 +379,27 @@ CORS_ALLOW_HEADERS = (
 # EMAIL & NOTIFICATION CONFIGURATION
 # =========================================================
 
-EMAIL_BACKEND = os.getenv(
+EMAIL_BACKEND = _env_str(
     "EMAIL_BACKEND", "django.core.mail.backends.console.EmailBackend"
 )
-DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", "no-reply@driverxtra.com")
-FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
+DEFAULT_FROM_EMAIL = _env_str("DEFAULT_FROM_EMAIL", "Info@driverxtra.com")
+SERVER_EMAIL = _env_str("SERVER_EMAIL", DEFAULT_FROM_EMAIL)
+FRONTEND_URL = _env_str("FRONTEND_URL", "http://localhost:3000")
 
 # SMTP settings (only used when EMAIL_BACKEND is the SMTP backend). Credentials come from the environment only.
-EMAIL_HOST = os.getenv("EMAIL_HOST", "localhost")
-EMAIL_PORT = int(os.getenv("EMAIL_PORT", "25"))
-EMAIL_USE_TLS = os.getenv("EMAIL_USE_TLS", "False").lower() in ("true", "1", "yes")
-EMAIL_USE_SSL = os.getenv("EMAIL_USE_SSL", "False").lower() in ("true", "1", "yes")
-EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "")
-EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
-EMAIL_TIMEOUT = int(os.getenv("EMAIL_TIMEOUT", "10"))
+EMAIL_HOST = _env_str("EMAIL_HOST", "localhost")
+EMAIL_PORT = _env_int("EMAIL_PORT", 25)
+EMAIL_USE_TLS = _env_bool("EMAIL_USE_TLS", False)
+EMAIL_USE_SSL = _env_bool("EMAIL_USE_SSL", False)
+if EMAIL_USE_TLS and EMAIL_USE_SSL:
+    raise ValueError("EMAIL_USE_TLS and EMAIL_USE_SSL cannot both be True.")
+EMAIL_HOST_USER = _env_str("EMAIL_HOST_USER", "")
+EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD") or ""
+EMAIL_TIMEOUT = _env_int("EMAIL_TIMEOUT", 20)
 
 # Notifications: in-app notifications are always created; emails are opt-in.
-NOTIFICATIONS_EMAIL_ENABLED = os.getenv("NOTIFICATIONS_EMAIL_ENABLED", "False").lower() in ("true", "1", "yes")
-NOTIFICATIONS_EMAIL_MAX_ATTEMPTS = int(os.getenv("NOTIFICATIONS_EMAIL_MAX_ATTEMPTS", "5"))
+NOTIFICATIONS_EMAIL_ENABLED = _env_bool("NOTIFICATIONS_EMAIL_ENABLED", False)
+NOTIFICATIONS_EMAIL_MAX_ATTEMPTS = _env_int("NOTIFICATIONS_EMAIL_MAX_ATTEMPTS", 5)
 
 # =========================================================
 # CUSTOMER SUPPORT & TICKETING CONFIGURATION

@@ -220,3 +220,126 @@ def test_mark_read_on_revoked_connection_is_rejected(booking, buyer, workshop_ow
         await owner_ws.disconnect()
 
     async_to_sync(run)()
+
+
+def _role_access_token(user, active_role: str | None = None, with_sv: bool = True):
+    refresh = RefreshToken.for_user(user)
+    if with_sv:
+        stamp_session_version(refresh, user)
+    if active_role is not None:
+        refresh["active_role"] = active_role
+        access = refresh.access_token
+        access["active_role"] = active_role
+        return str(access)
+    return str(refresh.access_token)
+
+
+@pytest.mark.django_db
+def test_middleware_validates_and_binds_active_role_claim(buyer):
+    from apps.identity.models import RoleChoices
+
+    buyer.add_role(RoleChoices.BUYER)
+    valid_token = _role_access_token(buyer, active_role=RoleChoices.BUYER)
+    user, sv = _authenticate_token(valid_token)
+    assert user.pk == buyer.pk and sv == buyer.session_version
+    assert getattr(user, "_token_active_role", None) == RoleChoices.BUYER
+
+    forged_token = _role_access_token(buyer, active_role=RoleChoices.ADMIN)
+    rejected_user, rejected_sv = _authenticate_token(forged_token)
+    assert isinstance(rejected_user, AnonymousUser) and rejected_sv is None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_websocket_blocks_unauthorized_staff_and_dual_role_downgraded_context(booking, buyer):
+    from apps.identity.models import RoleChoices, StaffProfile, StaffRole
+    from rest_framework.test import APIClient
+
+    @database_sync_to_async
+    def _create_staff_and_dual():
+        support_role, _ = StaffRole.objects.get_or_create(
+            code="SUPPORT_AGENT",
+            defaults={"name": "Support Agent"},
+        )
+        support_staff = User.objects.create_user(
+            email="ws_support@driverxtra.com",
+            password="StrongPassword123!",
+            is_staff=True,
+            is_email_verified=True,
+            status=AccountStatusChoices.ACTIVE,
+        )
+        support_staff.add_role(RoleChoices.STAFF)
+        StaffProfile.objects.create(user=support_staff, staff_role=support_role)
+
+        dual = User.objects.create_user(
+            email="ws_dual_admin@driverxtra.com",
+            password="StrongPassword123!",
+            is_staff=True,
+            is_email_verified=True,
+            status=AccountStatusChoices.ACTIVE,
+        )
+        dual.add_role(RoleChoices.ADMIN)
+        dual.add_role(RoleChoices.STAFF)
+        dual.add_role(RoleChoices.BUYER)
+        StaffProfile.objects.create(user=dual, staff_role=support_role)
+
+        admin_actor = User.objects.create_user(
+            email="ws_super_admin@driverxtra.com",
+            password="StrongPassword123!",
+            is_staff=True,
+            is_superuser=True,
+            is_email_verified=True,
+            status=AccountStatusChoices.ACTIVE,
+        )
+        admin_actor.add_role(RoleChoices.ADMIN)
+        return support_staff, dual, admin_actor
+
+    @database_sync_to_async
+    def _make_tok(user, active_role):
+        user.refresh_from_db()
+        return _role_access_token(user, active_role=active_role)
+
+    @database_sync_to_async
+    def _change_staff_role(admin_actor, target):
+        dispute_role, _ = StaffRole.objects.get_or_create(
+            code="DISPUTE_MANAGER",
+            defaults={"name": "Dispute Manager"},
+        )
+        client = APIClient()
+        client.force_authenticate(user=admin_actor)
+        resp = client.patch(
+            f"/api/v1/admin/staff/{target.id}/",
+            {"staff_role": dispute_role.code},
+            format="json",
+        )
+        assert resp.status_code == 200, resp.content
+
+    async def run():
+        conv = await _conversation(booking, buyer)
+        support_staff, dual, admin_actor = await _create_staff_and_dual()
+
+        # 1. SUPPORT_AGENT cannot connect to workshop booking conversations over WebSocket
+        _, connected, code = await _connect(conv.id, await _make_tok(support_staff, RoleChoices.STAFF))
+        assert not connected and code == 4403
+
+        # 2. Dual-role ADMIN+STAFF in STAFF or BUYER context is isolated and rejected with 4403
+        _, connected, code = await _connect(conv.id, await _make_tok(dual, RoleChoices.STAFF))
+        assert not connected and code == 4403
+        _, connected, code = await _connect(conv.id, await _make_tok(dual, RoleChoices.BUYER))
+        assert not connected and code == 4403
+
+        # 3. Same dual-role user operating explicitly in ADMIN context is permitted
+        admin_tok = await _make_tok(dual, RoleChoices.ADMIN)
+        admin_ws, connected, _ = await _connect(conv.id, admin_tok)
+        assert connected
+
+        # 4. Changing dual-role staff assignment bumps session_version and closes the open WS
+        await _change_staff_role(admin_actor, dual)
+        await admin_ws.send_json_to({"action": "ping"})
+        closed = await admin_ws.receive_output()
+        assert closed == {"type": "websocket.close", "code": CLOSE_CODE}
+
+        # Stale pre-change ADMIN token is also rejected on new handshake
+        _, connected, code = await _connect(conv.id, admin_tok)
+        assert not connected and code == CLOSE_CODE
+
+    async_to_sync(run)()

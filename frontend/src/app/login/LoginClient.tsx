@@ -6,7 +6,10 @@ import { useRouter } from "next/navigation";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
 import { PrototypeUser } from "@/lib/prototype-auth/types";
 import { api } from "@/lib/api/client";
+import { getDefaultTabForRole } from "@/lib/navigation";
 import AuthSplitLayout from "@/components/auth/AuthSplitLayout";
+import MfaRecoveryCodesPanel from "@/components/platform/MfaRecoveryCodesPanel";
+import { QRCodeSVG } from "qrcode.react";
 import {
   Lock,
   Mail,
@@ -42,6 +45,9 @@ export default function LoginClient() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [mfaCode, setMfaCode] = useState("");
+  const [useRecoveryCode, setUseRecoveryCode] = useState(false);
+  const [recoveryCode, setRecoveryCode] = useState("");
+  const [pendingRecoveryState, setPendingRecoveryState] = useState<{ codes: string[]; redirectTo: string } | null>(null);
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -87,34 +93,12 @@ export default function LoginClient() {
 
   const getRedirectForRole = useCallback((userObj?: PrototypeUser | null, role?: string): string => {
     const r = (role || userObj?.activeRole || user?.activeRole || "").toUpperCase();
-    const staffCode = (userObj?.staff_role?.code || user?.staff_role?.code || "").toUpperCase();
-
+    const effectiveUser = userObj || user;
     if (r === "ADMIN") {
       return "/platform?tab=admin_marketplace_review";
     }
-    if (r === "STAFF") {
-      switch (staffCode) {
-        case "DISPUTE_MANAGER":
-          return "/platform?tab=admin_disputes_refunds";
-        case "FINANCE_OFFICER":
-          return "/platform?tab=admin_approvals";
-        case "VERIFICATION_OFFICER":
-          return "/platform?tab=admin_marketplace_review";
-        case "SUPPORT_AGENT":
-          return "/platform?tab=support_overview";
-        default:
-          return "/platform?tab=marketplace_browse";
-      }
-    }
-    switch (r) {
-      case "SELLER":
-        return "/platform?tab=seller_inventory";
-      case "WORKSHOP":
-        return "/platform?tab=workshop_landing";
-      case "BUYER":
-      default:
-        return "/platform?tab=marketplace_browse";
-    }
+    const defaultTab = getDefaultTabForRole(r || "BUYER", effectiveUser);
+    return `/platform?tab=${defaultTab}`;
   }, [user]);
 
   useEffect(() => {
@@ -122,10 +106,10 @@ export default function LoginClient() {
   }, [clearAuthError]);
 
   useEffect(() => {
-    if (isInitialized && isAuthenticated) {
+    if (isInitialized && isAuthenticated && !pendingRecoveryState) {
       router.replace(getRedirectForRole(user));
     }
-  }, [isInitialized, isAuthenticated, router, user, getRedirectForRole]);
+  }, [isInitialized, isAuthenticated, pendingRecoveryState, router, user, getRedirectForRole]);
 
   const handleResend = async () => {
     if (!email) {
@@ -170,6 +154,24 @@ export default function LoginClient() {
 
   const handleMfaSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!mfaChallenge?.enrollmentRequired && useRecoveryCode) {
+      const cleaned = recoveryCode.trim();
+      if (cleaned.length < 8) {
+        setError("Please enter a valid single-use recovery code.");
+        return;
+      }
+      setIsVerifyingMfa(true);
+      setError(null);
+      const result = await verifyMfaLogin({ recovery_code: cleaned });
+      setIsVerifyingMfa(false);
+      if (result.success) {
+        router.replace(getRedirectForRole(result.user || user, result.activeRole));
+      } else {
+        setError(result.error || authError || "Invalid or already used recovery code.");
+      }
+      return;
+    }
+
     if (!mfaCode || mfaCode.trim().length !== 6) {
       setError("Please enter a valid 6-digit verification code.");
       return;
@@ -182,7 +184,12 @@ export default function LoginClient() {
     setIsVerifyingMfa(false);
 
     if (result.success) {
-      router.replace(getRedirectForRole(result.user || user, result.activeRole));
+      const redirectTo = getRedirectForRole(result.user || user, result.activeRole);
+      if (result.recoveryCodes && result.recoveryCodes.length > 0) {
+        setPendingRecoveryState({ codes: result.recoveryCodes, redirectTo });
+      } else {
+        router.replace(redirectTo);
+      }
     } else {
       setError(result.error || authError || "Invalid authentication code. Please try again.");
     }
@@ -258,8 +265,17 @@ export default function LoginClient() {
         </div>
       )}
 
-      {/* MFA Challenge State */}
-      {mfaChallenge ? (
+      {/* One-time Recovery Codes Acknowledgement after Mandatory Enrollment */}
+      {pendingRecoveryState ? (
+        <MfaRecoveryCodesPanel
+          codes={pendingRecoveryState.codes}
+          onContinue={() => {
+            const target = pendingRecoveryState.redirectTo;
+            setPendingRecoveryState(null);
+            router.replace(target);
+          }}
+        />
+      ) : mfaChallenge ? (
         <form onSubmit={handleMfaSubmit} className="space-y-5">
           <div className="p-4 bg-amber-50/70 border border-amber-200 rounded-2xl flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-amber-400/20 flex items-center justify-center shrink-0">
@@ -284,80 +300,135 @@ export default function LoginClient() {
                 <span>Step 1: Set up in Authenticator App</span>
               </div>
               <p className="text-[11px] text-slate-600 leading-relaxed">
-                Open Google Authenticator, Authy, or Microsoft Authenticator. Tap <strong>+</strong>, choose <strong>Enter a setup key</strong>, and paste the key below:
+                Scan the QR code below with Google Authenticator, Authy, or Microsoft Authenticator, or enter the setup key manually:
               </p>
               {loadingEnroll ? (
                 <div className="p-3 bg-white border border-slate-200 rounded-xl text-center text-xs text-slate-400 animate-pulse">
                   Generating secure TOTP secret key...
                 </div>
               ) : enrollData?.secret ? (
-                <div className="flex items-center justify-between bg-white border border-slate-300 px-3.5 py-2.5 rounded-xl">
-                  <div className="text-xs text-slate-900 font-mono font-bold tracking-widest select-all">
-                    {enrollData.secret}
+                <div className="space-y-3">
+                  {enrollData.qr_code_uri && (
+                    <div className="flex justify-center p-3 bg-white border border-slate-200 rounded-xl">
+                      <QRCodeSVG value={enrollData.qr_code_uri} size={156} level="M" />
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between bg-white border border-slate-300 px-3.5 py-2.5 rounded-xl">
+                    <div className="text-xs text-slate-900 font-mono font-bold tracking-widest select-all break-all">
+                      {enrollData.secret}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(enrollData.secret);
+                        setCopiedSecret(true);
+                        setTimeout(() => setCopiedSecret(false), 2000);
+                      }}
+                      className="px-2.5 py-1 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg text-amber-900 text-xs font-bold transition-all ml-2 shrink-0"
+                    >
+                      {copiedSecret ? "Copied!" : "Copy Key"}
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard.writeText(enrollData.secret);
-                      setCopiedSecret(true);
-                      setTimeout(() => setCopiedSecret(false), 2000);
-                    }}
-                    className="px-2.5 py-1 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg text-amber-900 text-xs font-bold transition-all ml-2"
-                  >
-                    {copiedSecret ? "Copied!" : "Copy Key"}
-                  </button>
                 </div>
               ) : null}
             </div>
           )}
 
-          <div>
-            <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 mb-1.5">
-              {mfaChallenge.enrollmentRequired
-                ? "Step 2: Enter 6-Digit Verification Code"
-                : "6-Digit Authenticator Code"}
-            </label>
-            <div className="relative">
-              <input
-                type="text"
-                name="mfa-code"
-                autoComplete="one-time-code"
-                inputMode="numeric"
-                pattern="[0-9]{6}"
-                maxLength={6}
-                value={mfaCode}
-                onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, ""))}
-                required
-                placeholder="Enter 6-digit code"
-                className="w-full h-12 px-3.5 pl-10 bg-white border border-slate-300 rounded-xl text-sm font-mono tracking-widest text-slate-900 placeholder:text-slate-400 focus:border-[#ffc20e] focus:ring-2 focus:ring-[#ffc20e]/30 focus:outline-none transition-all"
-              />
-              <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-4 pointer-events-none" />
+          {!mfaChallenge.enrollmentRequired && useRecoveryCode ? (
+            <div>
+              <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 mb-1.5">
+                Single-Use Recovery Code
+              </label>
+              <div className="relative">
+                <input
+                  type="text"
+                  name="recovery-code"
+                  autoComplete="off"
+                  value={recoveryCode}
+                  onChange={(e) => setRecoveryCode(e.target.value.toUpperCase())}
+                  required
+                  placeholder="XXXXX-XXXXX"
+                  className="w-full h-12 px-3.5 pl-10 bg-white border border-slate-300 rounded-xl text-sm font-mono tracking-widest text-slate-900 placeholder:text-slate-400 focus:border-[#ffc20e] focus:ring-2 focus:ring-[#ffc20e]/30 focus:outline-none transition-all"
+                />
+                <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-4 pointer-events-none" />
+              </div>
+              <p className="text-[11px] text-slate-500 mt-1.5 text-center">
+                Enter one of your unused backup recovery codes. Each code works only once.
+              </p>
             </div>
-            <p className="text-[11px] text-slate-500 mt-1.5 text-center">
-              Open Google Authenticator, Authy, or your 2FA app to view your code.
-            </p>
-          </div>
+          ) : (
+            <div>
+              <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 mb-1.5">
+                {mfaChallenge.enrollmentRequired
+                  ? "Step 2: Enter 6-Digit Verification Code"
+                  : "6-Digit Authenticator Code"}
+              </label>
+              <div className="relative">
+                <input
+                  type="text"
+                  name="mfa-code"
+                  autoComplete="one-time-code"
+                  inputMode="numeric"
+                  pattern="[0-9]{6}"
+                  maxLength={6}
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, ""))}
+                  required
+                  placeholder="Enter 6-digit code"
+                  className="w-full h-12 px-3.5 pl-10 bg-white border border-slate-300 rounded-xl text-sm font-mono tracking-widest text-slate-900 placeholder:text-slate-400 focus:border-[#ffc20e] focus:ring-2 focus:ring-[#ffc20e]/30 focus:outline-none transition-all"
+                />
+                <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-4 pointer-events-none" />
+              </div>
+              <p className="text-[11px] text-slate-500 mt-1.5 text-center">
+                Open Google Authenticator, Authy, or your 2FA app to view your code.
+              </p>
+            </div>
+          )}
 
           <button
             type="submit"
-            disabled={isVerifyingMfa || mfaCode.length !== 6}
+            disabled={
+              isVerifyingMfa ||
+              (!mfaChallenge.enrollmentRequired && useRecoveryCode
+                ? recoveryCode.trim().length < 8
+                : mfaCode.length !== 6)
+            }
             className="w-full h-12 bg-[#ffc20e] hover:bg-[#e8ac00] text-slate-950 font-black rounded-xl text-sm flex items-center justify-center gap-2 shadow-md hover:shadow-amber-400/20 transition-all disabled:opacity-60 disabled:cursor-not-allowed"
           >
             <span>
               {isVerifyingMfa
-                ? "Verifying TOTP Code..."
+                ? "Verifying..."
                 : mfaChallenge.enrollmentRequired
                 ? "Verify & Activate 2FA"
+                : useRecoveryCode
+                ? "Verify Recovery Code"
                 : "Verify & Complete Sign In"}
             </span>
             <ArrowRight className="w-4 h-4" />
           </button>
 
-          <div className="text-center pt-2">
+          <div className="flex flex-col items-center gap-2 pt-1">
+            {!mfaChallenge.enrollmentRequired && (
+              <button
+                type="button"
+                onClick={() => {
+                  setUseRecoveryCode(!useRecoveryCode);
+                  setError(null);
+                  setMfaCode("");
+                  setRecoveryCode("");
+                }}
+                className="text-xs text-amber-800 hover:text-amber-950 font-bold underline"
+              >
+                {useRecoveryCode ? "Use 6-digit authenticator code instead" : "Use a single-use recovery code instead"}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
                 clearMfaChallenge();
+                setUseRecoveryCode(false);
+                setRecoveryCode("");
+                setMfaCode("");
                 setError(null);
               }}
               className="text-xs text-slate-500 hover:text-slate-900 underline font-medium"

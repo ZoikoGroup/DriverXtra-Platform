@@ -151,6 +151,9 @@ async function refreshAccessToken(): Promise<string | null> {
       if (!res.ok) {
         if (res.status === 400 || res.status === 401) {
           tokenStorage.clearTokens();
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent("driverxtra:auth-revoked"));
+          }
         }
         return null;
       }
@@ -233,7 +236,21 @@ export async function apiRequest<T>(endpoint: string, options: RequestOptions = 
     } else {
       // Refresh failed or no refresh token - clear auth
       tokenStorage.clearTokens();
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("driverxtra:auth-revoked"));
+      }
     }
+  }
+
+  if (response.status === 401 && requiresAuth && !retryOn401) {
+    tokenStorage.clearTokens();
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("driverxtra:auth-revoked"));
+    }
+  }
+
+  if (response.status === 403 && requiresAuth && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("driverxtra:auth-refresh-required"));
   }
 
   // Parse response
@@ -773,6 +790,8 @@ export interface BackendUserProfile {
   roles: string[];
   active_role?: string;
   has_mfa_enabled?: boolean;
+  mfa_mandatory_enforced?: boolean;
+  mfa_recovery_codes_remaining?: number;
   staff_role?: { code: string; name: string; department?: string } | null;
   permissions?: string[];
   is_staff: boolean;
@@ -797,6 +816,7 @@ export interface LoginResponse {
     refresh: string;
   };
   user?: BackendUserProfile;
+  recovery_codes?: string[];
 }
 
 export interface LogoutResponse {
@@ -919,6 +939,7 @@ export interface StaffMemberItem {
   } | null;
   department: string;
   has_mfa_enabled: boolean;
+  totp_enrolled_at?: string | null;
   last_login: string | null;
   date_joined: string;
   created_at: string;
@@ -1038,19 +1059,60 @@ export const api = {
       return data;
     },
 
-    async enrolMfa(pre_auth_token?: string): Promise<{ status: string; secret: string; qr_code_uri: string; message: string }> {
-      return apiRequest<{ status: string; secret: string; qr_code_uri: string; message: string }>("/auth/mfa/enrol/", {
+    async enrolMfa(
+      param?: string | { pre_auth_token?: string; current_code?: string; password?: string }
+    ): Promise<{ status: string; secret: string; qr_code_uri: string; rotation_pending?: boolean; message: string }> {
+      const payload = typeof param === "string" ? { pre_auth_token: param } : param;
+      const hasPreAuth = Boolean(payload?.pre_auth_token);
+      return apiRequest<{ status: string; secret: string; qr_code_uri: string; rotation_pending?: boolean; message: string }>("/auth/mfa/enrol/", {
         method: "POST",
-        requiresAuth: !pre_auth_token,
-        body: pre_auth_token ? JSON.stringify({ pre_auth_token }) : undefined,
+        requiresAuth: !hasPreAuth,
+        body: payload ? JSON.stringify(payload) : undefined,
       });
     },
 
-    async verifyMfa(code: string, pre_auth_token?: string): Promise<LoginResponse> {
+    async verifyMfa(
+      codeOrPayload: string | { code?: string; recovery_code?: string; pre_auth_token?: string },
+      pre_auth_token?: string
+    ): Promise<LoginResponse> {
+      const payload =
+        typeof codeOrPayload === "string"
+          ? { code: codeOrPayload, pre_auth_token }
+          : codeOrPayload;
+      const hasPreAuth = Boolean(payload.pre_auth_token);
       const data = await apiRequest<LoginResponse>("/auth/mfa/verify/", {
         method: "POST",
-        requiresAuth: !pre_auth_token,
-        body: JSON.stringify({ code, pre_auth_token }),
+        requiresAuth: !hasPreAuth,
+        body: JSON.stringify(payload),
+      });
+      if (data?.tokens?.access && data?.tokens?.refresh) {
+        tokenStorage.setTokens(data.tokens.access, data.tokens.refresh);
+      }
+      return data;
+    },
+
+    async regenerateRecoveryCodes(payload: {
+      code?: string;
+      password?: string;
+    }): Promise<{
+      status: string;
+      message: string;
+      recovery_codes: string[];
+      remaining_count: number;
+      tokens?: { access: string; refresh: string };
+      user?: BackendUserProfile;
+    }> {
+      const data = await apiRequest<{
+        status: string;
+        message: string;
+        recovery_codes: string[];
+        remaining_count: number;
+        tokens?: { access: string; refresh: string };
+        user?: BackendUserProfile;
+      }>("/auth/mfa/recovery-codes/regenerate/", {
+        method: "POST",
+        requiresAuth: true,
+        body: JSON.stringify(payload),
       });
       if (data?.tokens?.access && data?.tokens?.refresh) {
         tokenStorage.setTokens(data.tokens.access, data.tokens.refresh);
@@ -1125,6 +1187,23 @@ export const api = {
         body: JSON.stringify(payload),
       });
     },
+
+    async acceptPartnerInvite(payload: {
+      token: string;
+      new_password?: string;
+      current_password?: string;
+      first_name?: string;
+      last_name?: string;
+    }): Promise<{ status: string; message: string; email: string; partner_id: string; partner_name: string }> {
+      return apiRequest<{ status: string; message: string; email: string; partner_id: string; partner_name: string }>(
+        "/auth/partner/accept-invite/",
+        {
+          method: "POST",
+          requiresAuth: false,
+          body: JSON.stringify(payload),
+        }
+      );
+    },
   },
 
   admin: {
@@ -1161,6 +1240,14 @@ export const api = {
         method: "PATCH",
         requiresAuth: true,
         body: JSON.stringify(payload),
+      });
+    },
+
+    async resetStaffMfa(id: string, reason?: string): Promise<{ status: string; message: string; staff_member: StaffMemberItem }> {
+      return apiRequest<{ status: string; message: string; staff_member: StaffMemberItem }>(`/admin/staff/${id}/mfa/reset/`, {
+        method: "POST",
+        requiresAuth: true,
+        body: JSON.stringify(reason ? { reason } : {}),
       });
     },
 
@@ -1445,6 +1532,46 @@ export const api = {
         requiresAuth: true,
         body: JSON.stringify(payload),
       });
+    },
+
+    addresses: {
+      async list(): Promise<DeliveryAddress[]> {
+        return apiRequest<DeliveryAddress[]>("/users/addresses/", {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+
+      async create(payload: CreateDeliveryAddressPayload): Promise<DeliveryAddress> {
+        return apiRequest<DeliveryAddress>("/users/addresses/", {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(payload),
+        });
+      },
+
+      async update(id: string, payload: UpdateDeliveryAddressPayload): Promise<DeliveryAddress> {
+        return apiRequest<DeliveryAddress>(`/users/addresses/${id}/`, {
+          method: "PATCH",
+          requiresAuth: true,
+          body: JSON.stringify(payload),
+        });
+      },
+
+      async remove(id: string): Promise<void> {
+        await apiRequest<void>(`/users/addresses/${id}/`, {
+          method: "DELETE",
+          requiresAuth: true,
+        });
+      },
+
+      async setDefault(id: string): Promise<DeliveryAddress> {
+        return apiRequest<DeliveryAddress>(`/users/addresses/${id}/set-default/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify({}),
+        });
+      },
     },
   },
 
@@ -2478,6 +2605,7 @@ export const api = {
       replayed?: boolean;
       order: PlatformOrder;
       payment_session?: PaymentSessionResponse;
+      saved_address_id?: string | null;
     }> {
       const customHeaders: Record<string, string> = {};
       if (payload.idempotency_key) {
@@ -2489,6 +2617,7 @@ export const api = {
         replayed?: boolean;
         order: PlatformOrder;
         payment_session?: PaymentSessionResponse;
+        saved_address_id?: string | null;
       }>("/marketplace/orders/checkout/", {
         method: "POST",
         requiresAuth: true,
@@ -2505,7 +2634,10 @@ export const api = {
       });
     },
 
-    async createPaymentSession(identifier: string): Promise<{
+    async createPaymentSession(
+      identifier: string,
+      data?: { return_url?: string; cancel_url?: string }
+    ): Promise<{
       status: string;
       order_number: string;
       payment_session: PaymentSessionResponse;
@@ -2517,6 +2649,7 @@ export const api = {
       }>(`/marketplace/orders/${identifier}/payment/create/`, {
         method: "POST",
         requiresAuth: true,
+        body: data ? JSON.stringify(data) : undefined,
       });
     },
 
@@ -4869,10 +5002,11 @@ export const api = {
         if (params?.status && params.status !== "ALL") query.set("status", params.status);
         if (params?.q) query.set("q", params.q);
         const qs = query.toString();
-        return apiRequest<WorkshopSettlementsResponse>(
+        const raw = await apiRequest<RawWorkshopSettlementsResponse>(
           `/workshops/manage/settlements/${qs ? `?${qs}` : ""}`,
           { method: "GET", requiresAuth: true }
         );
+        return normalizeWorkshopSettlementsResponse(raw);
       },
       async listInvoices(params?: {
         page?: number;
@@ -5460,6 +5594,12 @@ export const api = {
           requiresAuth: true,
         });
       },
+      async getEligibleFinancePartners(id: string): Promise<{ count: number; country: string; results: FinanceInsurancePartner[] }> {
+        return apiRequest<{ count: number; country: string; results: FinanceInsurancePartner[] }>(`/marketplace/admin/finance-enquiries/${id}/eligible-partners/`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
       async assignFinancePartner(id: string, data: AssignPartnerPayload): Promise<{ status: string; message: string; enquiry: VehicleFinanceEnquiry }> {
         return apiRequest<{ status: string; message: string; enquiry: VehicleFinanceEnquiry }>(`/marketplace/admin/finance-enquiries/${id}/assign/`, {
           method: "POST",
@@ -5500,6 +5640,12 @@ export const api = {
           requiresAuth: true,
         });
       },
+      async getEligibleInsurancePartners(id: string): Promise<{ count: number; country: string; insurance_type: string; results: FinanceInsurancePartner[] }> {
+        return apiRequest<{ count: number; country: string; insurance_type: string; results: FinanceInsurancePartner[] }>(`/marketplace/admin/insurance-enquiries/${id}/eligible-partners/`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
       async assignInsurancePartner(id: string, data: AssignPartnerPayload): Promise<{ status: string; message: string; enquiry: VehicleInsuranceEnquiry }> {
         return apiRequest<{ status: string; message: string; enquiry: VehicleInsuranceEnquiry }>(`/marketplace/admin/insurance-enquiries/${id}/assign/`, {
           method: "POST",
@@ -5519,6 +5665,256 @@ export const api = {
           method: "POST",
           requiresAuth: true,
           body: JSON.stringify(data),
+        });
+      },
+      async listPartnerApplications(params?: { status?: string; page?: number }): Promise<{ count: number; results: PartnerApplication[] }> {
+        const query = new URLSearchParams();
+        if (params?.status && params.status !== "ALL") query.set("status", params.status);
+        if (params?.page) query.set("page", String(params.page));
+        const qs = query.toString();
+        return apiRequest<{ count: number; results: PartnerApplication[] }>(`/marketplace/admin/partner-applications/${qs ? `?${qs}` : ""}`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async approvePartnerApplication(
+        id: string,
+        payload?: { review_notes?: string; sla_response_hours?: number; enable_portal?: boolean }
+      ): Promise<{ status: string; message: string; application: PartnerApplication }> {
+        return apiRequest<{ status: string; message: string; application: PartnerApplication }>(`/marketplace/admin/partner-applications/${id}/approve/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(payload || {}),
+        });
+      },
+      async rejectPartnerApplication(
+        id: string,
+        review_notes: string
+      ): Promise<{ status: string; message: string; application: PartnerApplication }> {
+        return apiRequest<{ status: string; message: string; application: PartnerApplication }>(`/marketplace/admin/partner-applications/${id}/reject/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify({ review_notes }),
+        });
+      },
+      async listPartnerInvites(partnerId: string): Promise<{ results: PartnerInviteRecord[] }> {
+        return apiRequest<{ results: PartnerInviteRecord[] }>(`/marketplace/admin/partners/${partnerId}/invites/`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async createPartnerInvite(
+        partnerId: string,
+        payload: { invited_email: string; intended_org_role: "OWNER" | "ADMIN" | "MEMBER" | "ANALYST"; enable_portal?: boolean }
+      ): Promise<{ status: string; email_sent?: boolean; email_error?: string; message: string; invitation: PartnerInviteRecord; invite_token?: string }> {
+        return apiRequest<{ status: string; email_sent?: boolean; email_error?: string; message: string; invitation: PartnerInviteRecord; invite_token?: string }>(
+          `/marketplace/admin/partners/${partnerId}/invites/`,
+          {
+            method: "POST",
+            requiresAuth: true,
+            body: JSON.stringify(payload),
+          }
+        );
+      },
+      async revokePartnerInvite(inviteId: string): Promise<{ status: string; message: string; invitation: PartnerInviteRecord }> {
+        return apiRequest<{ status: string; message: string; invitation: PartnerInviteRecord }>(`/marketplace/admin/partners/invites/${inviteId}/revoke/`, {
+          method: "POST",
+          requiresAuth: true,
+        });
+      },
+      async controlPartnerPortal(
+        partnerId: string,
+        payload: { action: "suspend" | "reactivate" | "enable_portal" | "disable_portal"; reason?: string; portal_enabled?: boolean }
+      ): Promise<{ status: string; partner: FinanceInsurancePartner }> {
+        return apiRequest<{ status: string; partner: FinanceInsurancePartner }>(`/marketplace/admin/partners/${partnerId}/portal-access/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(payload),
+        });
+      },
+      async listPartnerMembers(partnerId: string): Promise<{ results: PartnerTeamMember[] }> {
+        return apiRequest<{ results: PartnerTeamMember[] }>(`/marketplace/admin/partners/${partnerId}/members/`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async revokePartnerMember(partnerId: string, userId: string, reason?: string): Promise<{ status: string; message: string }> {
+        return apiRequest<{ status: string; message: string }>(`/marketplace/admin/partners/${partnerId}/members/${userId}/revoke/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify({ reason: reason || "" }),
+        });
+      },
+      async listQuotes(params?: { review_status?: string; enquiry_type?: string; page?: number }): Promise<{ count: number; results: PartnerQuoteSubmission[] }> {
+        const query = new URLSearchParams();
+        if (params?.review_status && params.review_status !== "ALL") query.set("review_status", params.review_status);
+        if (params?.enquiry_type && params.enquiry_type !== "ALL") query.set("enquiry_type", params.enquiry_type);
+        if (params?.page) query.set("page", String(params.page));
+        const qs = query.toString();
+        return apiRequest<{ count: number; results: PartnerQuoteSubmission[] }>(`/marketplace/admin/fi/quotes/${qs ? `?${qs}` : ""}`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async approveQuote(
+        quoteId: string,
+        payload?: { review_notes?: string; buyer_visible_remarks?: string }
+      ): Promise<{ status: string; message: string; quote: PartnerQuoteSubmission }> {
+        return apiRequest<{ status: string; message: string; quote: PartnerQuoteSubmission }>(`/marketplace/admin/fi/quotes/${quoteId}/approve/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(payload || {}),
+        });
+      },
+      async rejectQuote(
+        quoteId: string,
+        review_notes: string
+      ): Promise<{ status: string; message: string; quote: PartnerQuoteSubmission }> {
+        return apiRequest<{ status: string; message: string; quote: PartnerQuoteSubmission }>(`/marketplace/admin/fi/quotes/${quoteId}/reject/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify({ review_notes }),
+        });
+      },
+    },
+    applications: {
+      async listMine(): Promise<{ results: PartnerApplication[] }> {
+        return apiRequest<{ results: PartnerApplication[] }>("/marketplace/partner-applications/", {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async submit(payload: PartnerApplicationCreatePayload): Promise<{ status: string; message: string; application: PartnerApplication }> {
+        return apiRequest<{ status: string; message: string; application: PartnerApplication }>("/marketplace/partner-applications/", {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(payload),
+        });
+      },
+    },
+    partner: {
+      async getDashboard(): Promise<PartnerPortalDashboard> {
+        return apiRequest<PartnerPortalDashboard>("/marketplace/partner/dashboard/", {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async listEnquiries(params?: { enquiry_type?: string; status?: string; search?: string }): Promise<{ count: number; results: PartnerPortalEnquiry[] }> {
+        const query = new URLSearchParams();
+        if (params?.enquiry_type && params.enquiry_type !== "ALL") query.set("enquiry_type", params.enquiry_type);
+        if (params?.status && params.status !== "ALL") query.set("status", params.status);
+        if (params?.search) query.set("search", params.search);
+        const qs = query.toString();
+        return apiRequest<{ count: number; results: PartnerPortalEnquiry[] }>(`/marketplace/partner/enquiries/${qs ? `?${qs}` : ""}`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async getEnquiry(enquiryType: "FINANCE" | "INSURANCE", id: string): Promise<PartnerPortalEnquiry> {
+        return apiRequest<PartnerPortalEnquiry>(`/marketplace/partner/enquiries/${enquiryType.toLowerCase()}/${id}/`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async acceptEnquiry(enquiryType: "FINANCE" | "INSURANCE", id: string, notes?: string): Promise<{ status: string; enquiry: PartnerPortalEnquiry }> {
+        return apiRequest<{ status: string; enquiry: PartnerPortalEnquiry }>(`/marketplace/partner/enquiries/${enquiryType.toLowerCase()}/${id}/accept/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify({ notes: notes || "" }),
+        });
+      },
+      async declineEnquiry(enquiryType: "FINANCE" | "INSURANCE", id: string, reason: string): Promise<{ status: string; enquiry: PartnerPortalEnquiry }> {
+        return apiRequest<{ status: string; enquiry: PartnerPortalEnquiry }>(`/marketplace/partner/enquiries/${enquiryType.toLowerCase()}/${id}/decline/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify({ reason }),
+        });
+      },
+      async updateEnquiryStatus(
+        enquiryType: "FINANCE" | "INSURANCE",
+        id: string,
+        payload: { new_status?: string; notes?: string }
+      ): Promise<{ status: string; enquiry: PartnerPortalEnquiry }> {
+        return apiRequest<{ status: string; enquiry: PartnerPortalEnquiry }>(`/marketplace/partner/enquiries/${enquiryType.toLowerCase()}/${id}/status/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(payload),
+        });
+      },
+      async submitQuote(
+        enquiryType: "FINANCE" | "INSURANCE",
+        id: string,
+        payload: PartnerQuoteCreatePayload
+      ): Promise<{ status: string; message: string; quote: PartnerQuoteSubmission }> {
+        return apiRequest<{ status: string; message: string; quote: PartnerQuoteSubmission }>(
+          `/marketplace/partner/enquiries/${enquiryType.toLowerCase()}/${id}/quotes/`,
+          {
+            method: "POST",
+            requiresAuth: true,
+            body: JSON.stringify(payload),
+          }
+        );
+      },
+      async listQuotes(params?: { review_status?: string; page?: number }): Promise<{ count: number; results: PartnerQuoteSubmission[] }> {
+        const query = new URLSearchParams();
+        if (params?.review_status && params.review_status !== "ALL") query.set("review_status", params.review_status);
+        if (params?.page) query.set("page", String(params.page));
+        const qs = query.toString();
+        return apiRequest<{ count: number; results: PartnerQuoteSubmission[] }>(`/marketplace/partner/quotes/${qs ? `?${qs}` : ""}`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async getProfile(): Promise<FinanceInsurancePartner> {
+        return apiRequest<FinanceInsurancePartner>("/marketplace/partner/profile/", {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async updateProfile(payload: {
+        contact_name?: string;
+        contact_email?: string;
+        contact_phone?: string;
+        website?: string;
+        notes?: string;
+      }): Promise<FinanceInsurancePartner> {
+        return apiRequest<FinanceInsurancePartner>("/marketplace/partner/profile/", {
+          method: "PATCH",
+          requiresAuth: true,
+          body: JSON.stringify(payload),
+        });
+      },
+      async getTeam(): Promise<{ members: PartnerTeamMember[]; invites: PartnerInviteRecord[] }> {
+        return apiRequest<{ members: PartnerTeamMember[]; invites: PartnerInviteRecord[] }>("/marketplace/partner/team/", {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async inviteTeamMember(payload: { invited_email: string; intended_org_role: "ADMIN" | "MEMBER" | "ANALYST" }): Promise<{
+        status: string;
+        email_sent?: boolean;
+        email_error?: string;
+        message: string;
+        invitation: PartnerInviteRecord;
+        invite_token?: string;
+      }> {
+        return apiRequest<{ status: string; email_sent?: boolean; email_error?: string; message: string; invitation: PartnerInviteRecord; invite_token?: string }>("/marketplace/partner/team/", {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify(payload),
+        });
+      },
+      async revokeTeamMember(userId: string, reason?: string): Promise<{ status: string; message: string }> {
+        return apiRequest<{ status: string; message: string }>(`/marketplace/partner/team/${userId}/revoke/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify({ reason: reason || "" }),
+        });
+      },
+      async revokeTeamInvite(inviteId: string): Promise<{ status: string; invitation: PartnerInviteRecord }> {
+        return apiRequest<{ status: string; invitation: PartnerInviteRecord }>(`/marketplace/partner/team/invites/${inviteId}/revoke/`, {
+          method: "POST",
+          requiresAuth: true,
         });
       },
     },
@@ -6191,6 +6587,44 @@ export interface OrderCheckoutItemPayload {
   quantity: number;
 }
 
+export type AddressLabelType = "HOME" | "OFFICE" | "OTHER";
+
+export interface DeliveryAddress {
+  id: string;
+  label: AddressLabelType;
+  custom_label: string;
+  recipient_name: string;
+  phone_number: string;
+  address_line1: string;
+  address_line2: string;
+  city: string;
+  state: string;
+  postal_code: string;
+  country: string;
+  country_code: string;
+  is_default: boolean;
+  is_checkout_eligible: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateDeliveryAddressPayload {
+  label?: AddressLabelType;
+  custom_label?: string;
+  recipient_name: string;
+  phone_number: string;
+  address_line1: string;
+  address_line2?: string;
+  city: string;
+  state: string;
+  postal_code: string;
+  country: string;
+  country_code?: string;
+  is_default?: boolean;
+}
+
+export type UpdateDeliveryAddressPayload = Partial<CreateDeliveryAddressPayload>;
+
 export interface OrderCheckoutPayload {
   items: OrderCheckoutItemPayload[];
   place_of_supply?: string;
@@ -6199,6 +6633,10 @@ export interface OrderCheckoutPayload {
   preview_only?: boolean;
   expected_total_amount?: string | number;
   idempotency_key?: string;
+  shipping_address_id?: string | null;
+  save_address?: boolean;
+  address_label?: AddressLabelType;
+  custom_address_label?: string;
   shipping_name?: string;
   shipping_phone?: string;
   shipping_address_line1?: string;
@@ -6207,6 +6645,8 @@ export interface OrderCheckoutPayload {
   shipping_state?: string;
   shipping_postal_code?: string;
   shipping_country?: string;
+  return_url?: string;
+  cancel_url?: string;
 }
 
 export interface PlatformOrderItem {
@@ -6440,6 +6880,9 @@ export interface PaymentSessionResponse {
   expires_at?: string;
   expires_in_seconds?: number;
   is_expired?: boolean;
+  checkout_url?: string;
+  url?: string;
+  session_id?: string;
 }
 
 export interface PaymentVerifyPayload {
@@ -6448,6 +6891,8 @@ export interface PaymentVerifyPayload {
   razorpay_signature?: string;
   payment_intent_id?: string;
   stripe_payment_intent_id?: string;
+  session_id?: string;
+  checkout_session_id?: string;
   client_secret?: string;
   amount?: string | number;
   currency?: string;
@@ -7728,6 +8173,8 @@ export interface WorkshopDepositVerifyPayload {
   razorpay_signature?: string;
   payment_intent_id?: string;
   stripe_payment_intent_id?: string;
+  session_id?: string;
+  checkout_session_id?: string;
   client_secret?: string;
   preferred_provider?: string;
   amount?: string | number;
@@ -7757,21 +8204,30 @@ export interface WorkshopDepositDetailResponse {
 }
 
 export interface WorkOrderPaymentItem {
-  id: string;
+  id?: string;
   payment_number: string;
-  payment_type: "DEPOSIT" | "BALANCE" | "CHANGE_ORDER" | "REFUND";
+  payment_type?: "DEPOSIT" | "BALANCE" | "PARTIAL" | "FINAL" | "CHANGE_ORDER" | "REFUND";
   payment_type_display?: string;
-  payment_provider: "RAZORPAY" | "STRIPE" | "OFFLINE" | "WALLET";
-  provider_order_id: string;
+  payment_provider?: "RAZORPAY" | "STRIPE" | "OFFLINE" | "WALLET";
+  provider?: string;
+  provider_order_id?: string;
   provider_payment_id: string;
   amount: string;
   currency: string;
-  status: "INITIATED" | "PENDING" | "VERIFIED" | "FAILED" | "REFUNDED";
+  status:
+    | "INITIATED"
+    | "PENDING"
+    | "PROCESSING"
+    | "VERIFIED"
+    | "SUCCESS"
+    | "FAILED"
+    | "REFUNDED"
+    | "CANCELLED";
   status_display?: string;
   paid_at?: string | null;
   refund_status?: string | null;
   refunded_amount?: string;
-  created_at: string;
+  created_at?: string;
 }
 
 export interface WorkOrderSettlementDetail {
@@ -7807,12 +8263,16 @@ export interface WorkOrderSettlementSessionResponse {
   work_order_number: string;
   payment_number: string;
   amount: string;
+  outstanding_balance?: string;
   currency: string;
-  provider: string;
-  provider_order_id: string;
+  provider?: string;
+  provider_order_id?: string;
+  checkout_url?: string | null;
   payment_session: {
     provider: string;
     provider_order_id: string;
+    session_id?: string;
+    payment_intent_id?: string;
     amount: string;
     amount_minor?: number;
     currency: string;
@@ -7835,6 +8295,8 @@ export interface WorkOrderSettlementVerifyPayload {
   razorpay_signature?: string;
   payment_intent_id?: string;
   stripe_payment_intent_id?: string;
+  session_id?: string;
+  checkout_session_id?: string;
   client_secret?: string;
   amount?: string | number;
   currency?: string;
@@ -7843,12 +8305,25 @@ export interface WorkOrderSettlementVerifyPayload {
 
 export interface WorkOrderSettlementVerifyResponse {
   status: string;
+  verified?: boolean;
   work_order_id: string;
   work_order_number: string;
-  settlement_status: "UNSETTLED" | "PARTIALLY_SETTLED" | "SETTLED" | "REFUNDED";
+  payment_number?: string;
+  payment_status?: WorkOrderPaymentItem["status"];
+  amount_paid?: string;
+  currency?: string;
+  settlement_status:
+    | "UNSETTLED"
+    | "UNPAID"
+    | "PARTIALLY_SETTLED"
+    | "PARTIALLY_PAID"
+    | "SETTLED"
+    | "FULLY_PAID"
+    | "REFUNDED";
   outstanding_balance: string;
   is_fully_settled: boolean;
   invoice_number?: string | null;
+  invoice?: WorkOrderInvoice | null;
   payment: WorkOrderPaymentItem;
 }
 
@@ -7929,6 +8404,7 @@ export interface WorkshopSettlementSummaryMetrics {
 }
 
 export interface WorkshopWorkOrderSettlementItem {
+  id?: string;
   work_order_id: string;
   work_order_number: string;
   booking_id: string;
@@ -7955,6 +8431,106 @@ export interface WorkshopWorkOrderSettlementItem {
   created_at: string;
   has_invoice: boolean;
   invoice_number: string | null;
+}
+
+export interface RawWorkshopSettlementItem extends Partial<WorkshopWorkOrderSettlementItem> {
+  id?: string;
+  customer?: {
+    id?: string | null;
+    name?: string;
+    email?: string;
+    phone?: string;
+  };
+  vehicle?: {
+    id?: string | null;
+    make?: string;
+    model?: string;
+    year?: number | string | null;
+    registration_plate?: string;
+    vin?: string;
+  };
+  final_payment?: string;
+  invoice?: {
+    id?: string;
+    invoice_number?: string | null;
+    status?: string;
+  } | null;
+}
+
+export interface RawWorkshopSettlementsResponse {
+  summary: Partial<WorkshopSettlementSummaryMetrics> & {
+    total_work_orders?: number;
+  };
+  results?: RawWorkshopSettlementItem[];
+  count?: number;
+  page?: number;
+  page_size?: number;
+  total_pages?: number;
+}
+
+export function normalizeWorkshopSettlementItem(
+  raw: RawWorkshopSettlementItem
+): WorkshopWorkOrderSettlementItem {
+  const workOrderId = raw.work_order_id || raw.id || "";
+  const vehicleYear = raw.vehicle?.year ? `${raw.vehicle.year} ` : "";
+  const vehicleName = `${vehicleYear}${raw.vehicle?.make || ""} ${raw.vehicle?.model || ""}`.trim();
+
+  return {
+    id: raw.id || workOrderId,
+    work_order_id: workOrderId,
+    work_order_number: raw.work_order_number || "",
+    booking_id: raw.booking_id || "",
+    booking_number: raw.booking_number || "",
+    booking_date: raw.booking_date ?? null,
+    customer_id: raw.customer_id || raw.customer?.id || "",
+    customer_name: raw.customer_name || raw.customer?.name || "Valued Customer",
+    customer_email: raw.customer_email || raw.customer?.email || "",
+    customer_phone: raw.customer_phone || raw.customer?.phone || "",
+    vehicle_id: raw.vehicle_id || raw.vehicle?.id || "",
+    vehicle_display: raw.vehicle_display || vehicleName || "Vehicle",
+    vehicle_registration_plate:
+      raw.vehicle_registration_plate || raw.vehicle?.registration_plate || "",
+    vehicle_vin: raw.vehicle_vin || raw.vehicle?.vin || "",
+    total_amount: raw.total_amount || "0.00",
+    quotation_amount: raw.quotation_amount || "0.00",
+    approved_change_orders_amount: raw.approved_change_orders_amount || "0.00",
+    deposit_paid: raw.deposit_paid || "0.00",
+    final_balance_paid: raw.final_balance_paid || raw.final_payment || "0.00",
+    total_paid: raw.total_paid || "0.00",
+    outstanding: raw.outstanding || "0.00",
+    currency: raw.currency || "GBP",
+    settlement_status: raw.settlement_status || "UNPAID",
+    work_order_status: raw.work_order_status || "",
+    created_at: raw.created_at || "",
+    has_invoice: raw.has_invoice ?? Boolean(raw.invoice),
+    invoice_number: raw.invoice_number ?? raw.invoice?.invoice_number ?? null,
+  };
+}
+
+export function normalizeWorkshopSettlementsResponse(
+  raw: RawWorkshopSettlementsResponse
+): WorkshopSettlementsResponse {
+  const rawSummary = raw.summary || {};
+  return {
+    summary: {
+      total_work_order_value: rawSummary.total_work_order_value || "0.00",
+      advance_deposits_received: rawSummary.advance_deposits_received || "0.00",
+      final_payments_received: rawSummary.final_payments_received || "0.00",
+      total_amount_collected: rawSummary.total_amount_collected || "0.00",
+      outstanding_customer_balance: rawSummary.outstanding_customer_balance || "0.00",
+      currency: rawSummary.currency || "GBP",
+      total_work_orders_count:
+        rawSummary.total_work_orders_count ?? rawSummary.total_work_orders ?? 0,
+      fully_paid_count: rawSummary.fully_paid_count ?? 0,
+      partially_paid_count: rawSummary.partially_paid_count ?? 0,
+      unpaid_count: rawSummary.unpaid_count ?? 0,
+    },
+    results: (raw.results || []).map(normalizeWorkshopSettlementItem),
+    count: raw.count ?? 0,
+    page: raw.page ?? 1,
+    page_size: raw.page_size ?? 20,
+    total_pages: raw.total_pages ?? 1,
+  };
 }
 
 export interface WorkshopSettlementsResponse {
@@ -9386,11 +9962,29 @@ export type EnquiryStatus =
   | "CANCELLED";
 
 export type EmploymentStatus =
-  | "EMPLOYED"
+  | "FULL_TIME"
+  | "PART_TIME"
   | "SELF_EMPLOYED"
-  | "BUSINESS_OWNER"
   | "RETIRED"
   | "OTHER";
+
+export const EMPLOYMENT_STATUS_OPTIONS: ReadonlyArray<{
+  value: EmploymentStatus;
+  label: string;
+}> = [
+  { value: "FULL_TIME", label: "Employed (Full-Time)" },
+  { value: "PART_TIME", label: "Employed (Part-Time)" },
+  { value: "SELF_EMPLOYED", label: "Self-Employed / Business Owner" },
+  { value: "RETIRED", label: "Retired" },
+  { value: "OTHER", label: "Other" },
+];
+
+export function getEmploymentStatusLabel(status?: string | null): string {
+  if (!status) return "Not specified";
+  const found = EMPLOYMENT_STATUS_OPTIONS.find((opt) => opt.value === status);
+  if (found) return found.label;
+  return status.toLowerCase().replace(/_/g, " ");
+}
 
 export type InsuranceType =
   | "COMPREHENSIVE"
@@ -9409,9 +10003,12 @@ export interface VehicleListingCompact {
   title: string;
   year?: number;
   make?: { id: string; name: string } | null;
+  make_name?: string;
   model?: string;
+  price?: string;
   asking_price?: string;
   currency?: string;
+  country?: string;
   primary_image_url?: string;
   vin?: string;
   registration_number?: string;
@@ -9430,10 +10027,227 @@ export interface FinanceInsurancePartner {
   supported_countries?: string[];
   supported_products?: string[];
   is_active: boolean;
+  approval_status?: PartnerApprovalStatus;
+  portal_enabled?: boolean;
+  is_portal_accessible?: boolean;
+  company_registration_number?: string;
+  regulator_license_number?: string;
+  sla_response_hours?: number;
+  organisation?: string | null;
+  organisation_name?: string;
+  approved_at?: string | null;
+  rejection_reason?: string;
   api_endpoint?: string;
   notes?: string;
   created_at: string;
   updated_at: string;
+}
+
+export type PartnerApprovalStatus = "PENDING_REVIEW" | "APPROVED" | "SUSPENDED" | "REJECTED";
+
+export type PartnerQuoteReviewStatus =
+  | "PENDING_STAFF_REVIEW"
+  | "APPROVED_FOR_BUYER"
+  | "REJECTED_BY_STAFF"
+  | "WITHDRAWN"
+  | "SUPERSEDED"
+  | "EXPIRED";
+
+export interface PartnerQuoteSubmission {
+  id: string;
+  enquiry_type: "FINANCE" | "INSURANCE";
+  enquiry_id: string;
+  enquiry_number: string;
+  finance_enquiry?: string | null;
+  insurance_enquiry?: string | null;
+  partner: string;
+  partner_name: string;
+  submitted_by_email?: string;
+  version: number;
+  external_reference?: string;
+  currency: string;
+  offered_loan_amount?: string | null;
+  deposit_required?: string | null;
+  interest_rate_percent?: string | null;
+  apr_percent?: string | null;
+  loan_term_months?: number | null;
+  monthly_instalment?: string | null;
+  arrangement_fee?: string | null;
+  total_payable?: string | null;
+  annual_premium?: string | null;
+  monthly_premium?: string | null;
+  excess_amount?: string | null;
+  policy_term_months?: number | null;
+  coverage_summary?: Record<string, unknown>;
+  insurer_name?: string;
+  conditions?: string;
+  partner_remarks?: string;
+  valid_until: string;
+  raw_terms?: Record<string, unknown>;
+  review_status: PartnerQuoteReviewStatus;
+  reviewed_by_email?: string;
+  reviewed_at?: string | null;
+  review_notes?: string;
+  published_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ApprovedBuyerQuote {
+  id: string;
+  version: number;
+  partner_name: string;
+  external_reference?: string;
+  currency: string;
+  offered_loan_amount?: string | null;
+  deposit_required?: string | null;
+  interest_rate_percent?: string | null;
+  apr_percent?: string | null;
+  loan_term_months?: number | null;
+  monthly_instalment?: string | null;
+  arrangement_fee?: string | null;
+  total_payable?: string | null;
+  annual_premium?: string | null;
+  monthly_premium?: string | null;
+  excess_amount?: string | null;
+  policy_term_months?: number | null;
+  insurer_name?: string;
+  coverage_summary?: Record<string, unknown>;
+  conditions?: string;
+  valid_until: string;
+  published_at?: string | null;
+}
+
+export interface PartnerApplication {
+  id: string;
+  applicant_user: string;
+  applicant_email: string;
+  company_name: string;
+  company_registration_number: string;
+  partner_type: FinanceInsurancePartnerType;
+  contact_name: string;
+  contact_email: string;
+  contact_phone: string;
+  website: string;
+  supported_countries: string[];
+  supported_products: string[];
+  regulator_license_number: string;
+  compliance_documents: Record<string, unknown>[];
+  status: "PENDING_REVIEW" | "APPROVED" | "REJECTED";
+  reviewed_by_email?: string;
+  reviewed_at?: string | null;
+  review_notes?: string;
+  created_partner_id?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PartnerApplicationCreatePayload {
+  company_name: string;
+  company_registration_number: string;
+  partner_type: FinanceInsurancePartnerType;
+  contact_name: string;
+  contact_email: string;
+  contact_phone?: string;
+  website?: string;
+  supported_countries?: string[];
+  supported_products?: string[];
+  regulator_license_number?: string;
+  compliance_documents?: Record<string, unknown>[];
+}
+
+export interface PartnerInviteRecord {
+  id: string;
+  partner: string;
+  partner_name: string;
+  invited_email: string;
+  intended_org_role: "OWNER" | "ADMIN" | "MEMBER" | "ANALYST";
+  status: "PENDING" | "ACCEPTED" | "EXPIRED" | "REVOKED";
+  expires_at: string;
+  consumed_at?: string | null;
+  revoked_at?: string | null;
+  invited_by_email?: string;
+  created_at: string;
+}
+
+export interface PartnerTeamMember {
+  id: string;
+  user_id: string;
+  email: string;
+  full_name: string;
+  role: string;
+  is_active: boolean;
+  joined_at: string;
+}
+
+export interface PartnerPortalDashboard {
+  partner_id: string;
+  partner_name: string;
+  org_role: string;
+  sla_response_hours: number;
+  total_assigned_enquiries: number;
+  pending_responses: number;
+  in_progress_enquiries: number;
+  overdue_sla_count: number;
+  pending_quote_submissions: number;
+  approved_quotes: number;
+  rejected_declined_referrals: number;
+}
+
+export interface PartnerPortalEnquiry {
+  id: string;
+  enquiry_type: "FINANCE" | "INSURANCE";
+  enquiry_number: string;
+  status: EnquiryStatus;
+  listing: VehicleListingCompact | null;
+  currency: string;
+  referred_at?: string | null;
+  response_deadline_at?: string | null;
+  is_sla_overdue: boolean;
+  partner_responded_at?: string | null;
+  share_contact_with_partner: boolean;
+  buyer_display_name: string;
+  buyer_email: string;
+  buyer_phone: string;
+  latest_quote_status?: PartnerQuoteReviewStatus | null;
+  quote_count: number;
+  underwriting: Record<string, unknown>;
+  activities?: Array<{
+    id: string;
+    activity_type: string;
+    activity_type_display: string;
+    from_status: string;
+    to_status: string;
+    partner_name: string;
+    visibility_scope: string;
+    notes: string;
+    created_at: string;
+  }>;
+  quotes?: PartnerQuoteSubmission[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PartnerQuoteCreatePayload {
+  external_reference?: string;
+  currency?: "GBP" | "INR";
+  valid_until: string;
+  conditions?: string;
+  partner_remarks?: string;
+  offered_loan_amount?: string | number;
+  deposit_required?: string | number;
+  interest_rate_percent?: string | number;
+  apr_percent?: string | number;
+  loan_term_months?: number;
+  monthly_instalment?: string | number;
+  arrangement_fee?: string | number;
+  total_payable?: string | number;
+  annual_premium?: string | number;
+  monthly_premium?: string | number;
+  excess_amount?: string | number;
+  policy_term_months?: number;
+  insurer_name?: string;
+  coverage_summary?: Record<string, unknown>;
 }
 
 export interface EnquiryActivityMetadata {
@@ -9460,33 +10274,41 @@ export interface PartnerQuoteDetails {
 
 export interface EnquiryReferralActivity {
   id: string;
-  actor_email?: string;
-  actor_role?: string;
-  from_status?: EnquiryStatus | null;
-  to_status: EnquiryStatus;
-  action_type: string;
-  partner_name?: string;
-  notes?: string;
+  activity_type?: string;
+  activity_type_display?: string;
+  action_type?: string | null;
+  actor_email?: string | null;
+  actor_name?: string | null;
+  actor_role?: string | null;
+  from_status?: EnquiryStatus | string | null;
+  to_status?: EnquiryStatus | string | null;
+  partner_name?: string | null;
+  notes?: string | null;
+  is_internal?: boolean;
   metadata?: EnquiryActivityMetadata | Record<string, unknown>;
-  created_at: string;
+  created_at?: string | null;
 }
 
 export interface VehicleFinanceEnquiry {
   id: string;
   enquiry_number: string;
+  buyer?: string;
   buyer_id?: string;
   buyer_email?: string;
+  buyer_name?: string;
   listing: VehicleListingCompact;
   requested_loan_amount: string;
   loan_tenure_months: number;
   down_payment_amount: string;
   currency: string;
   employment_status?: EmploymentStatus;
+  employment_status_display?: string;
   annual_income_range?: string;
   buyer_notes?: string;
   buyer_phone?: string;
   status: EnquiryStatus;
   status_display?: string;
+  partner_name?: string;
   assigned_partner?: FinanceInsurancePartner | null;
   assigned_partner_name?: string;
   assigned_by_email?: string;
@@ -9494,6 +10316,9 @@ export interface VehicleFinanceEnquiry {
   referred_at?: string | null;
   partner_responded_at?: string | null;
   partner_quote_details?: PartnerQuoteDetails | Record<string, unknown> | null;
+  approved_quote?: ApprovedBuyerQuote | null;
+  quote_submissions?: PartnerQuoteSubmission[];
+  share_contact_with_partner?: boolean;
   buyer_visible_remarks?: string;
   cancellation_reason?: string;
   cancelled_at?: string | null;
@@ -9506,8 +10331,10 @@ export interface VehicleFinanceEnquiry {
 export interface VehicleInsuranceEnquiry {
   id: string;
   enquiry_number: string;
+  buyer?: string;
   buyer_id?: string;
   buyer_email?: string;
+  buyer_name?: string;
   listing: VehicleListingCompact;
   insurance_type: InsuranceType;
   insurance_type_display?: string;
@@ -9517,11 +10344,12 @@ export interface VehicleInsuranceEnquiry {
   coverage_start_date?: string | null;
   driver_license_years: number;
   no_claims_bonus_years: number;
-  currency: string;
+  currency?: string;
   buyer_notes?: string;
   buyer_phone?: string;
   status: EnquiryStatus;
   status_display?: string;
+  partner_name?: string;
   assigned_partner?: FinanceInsurancePartner | null;
   assigned_partner_name?: string;
   assigned_by_email?: string;
@@ -9529,6 +10357,9 @@ export interface VehicleInsuranceEnquiry {
   referred_at?: string | null;
   partner_responded_at?: string | null;
   partner_quote_details?: PartnerQuoteDetails | Record<string, unknown> | null;
+  approved_quote?: ApprovedBuyerQuote | null;
+  quote_submissions?: PartnerQuoteSubmission[];
+  share_contact_with_partner?: boolean;
   buyer_visible_remarks?: string;
   cancellation_reason?: string;
   cancelled_at?: string | null;
@@ -9564,10 +10395,12 @@ export interface CreateFinanceEnquiryPayload {
   requested_loan_amount: string | number;
   loan_tenure_months: number;
   down_payment_amount: string | number;
+  currency?: string;
   employment_status?: EmploymentStatus;
   annual_income_range?: string;
   buyer_notes?: string;
   buyer_phone?: string;
+  share_contact_with_partner?: boolean;
 }
 
 export interface CreateInsuranceEnquiryPayload {
@@ -9580,6 +10413,7 @@ export interface CreateInsuranceEnquiryPayload {
   no_claims_bonus_years?: number;
   buyer_notes?: string;
   buyer_phone?: string;
+  share_contact_with_partner?: boolean;
 }
 
 export interface CreatePartnerPayload {
@@ -9611,8 +10445,11 @@ export interface UpdateEnquiryStatusPayload {
 export interface FinanceInsuranceMetrics {
   total_finance_enquiries: number;
   total_insurance_enquiries: number;
-  active_partners_count: number;
-  finance_status_counts: Record<string, number>;
-  insurance_status_counts: Record<string, number>;
-  recent_activity_count: number;
+  active_partners_count?: number;
+  total_active_partners?: number;
+  pending_partner_applications?: number;
+  pending_quote_reviews?: number;
+  finance_status_counts?: Record<string, number>;
+  insurance_status_counts?: Record<string, number>;
+  recent_activity_count?: number;
 }

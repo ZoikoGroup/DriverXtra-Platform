@@ -6,8 +6,6 @@ import {
   AdvertisingCampaign,
   CampaignType,
   CampaignPricingQuote,
-  MarketplaceVehicleListing,
-  MarketplacePartListing,
   resolveMediaUrl,
 } from "@/lib/api/client";
 import {
@@ -17,17 +15,12 @@ import {
   ChevronRight,
   ChevronLeft,
   Calendar,
-  DollarSign,
-  Layers,
-  Sparkles,
   Info,
   AlertCircle,
   Loader2,
   Car,
   Wrench,
   Search,
-  CheckCircle2,
-  Clock,
   ArrowRight,
 } from "lucide-react";
 
@@ -64,7 +57,7 @@ export default function CreateCampaignModal({
   const [description, setDescription] = useState("");
   const [campaignType, setCampaignType] = useState<CampaignType>(initialType);
   const [targetCountry, setTargetCountry] = useState<"GB" | "IN">("GB");
-  const [currency, setCurrency] = useState<"GBP" | "INR">("GBP");
+  const currency: "GBP" | "INR" = targetCountry === "GB" ? "GBP" : "INR";
   const [packageCode, setPackageCode] = useState<"7_DAYS" | "14_DAYS" | "30_DAYS" | "CUSTOM">("7_DAYS");
   const [customDurationDays, setCustomDurationDays] = useState<number>(7);
   const [startDate, setStartDate] = useState<string>(() => {
@@ -86,15 +79,6 @@ export default function CreateCampaignModal({
   // Submission
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
-  // Sync currency with country
-  useEffect(() => {
-    if (targetCountry === "GB") {
-      setCurrency("GBP");
-    } else {
-      setCurrency("INR");
-    }
-  }, [targetCountry]);
 
   // Fetch approved listings when entering Step 2 or changing campaignType
   useEffect(() => {

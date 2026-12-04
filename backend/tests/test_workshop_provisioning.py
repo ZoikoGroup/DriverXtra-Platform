@@ -1,6 +1,8 @@
 import pytest
+from datetime import timedelta
 from unittest.mock import patch
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APIClient
 
@@ -447,7 +449,7 @@ class TestWorkshopOrganisationProvisioning:
         booking_payload = {
             "workshop_id": str(profile.id),
             "vehicle_id": str(buyer_vehicle.id),
-            "preferred_date": "2026-12-01",
+            "preferred_date": (timezone.now().date() + timedelta(days=7)).isoformat(),
         }
 
         # Attempt to book unconfigured workshop -> must raise validation error

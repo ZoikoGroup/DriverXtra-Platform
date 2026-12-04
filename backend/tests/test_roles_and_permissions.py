@@ -452,7 +452,10 @@ class TestActiveRoleAndSessionConsistency:
         buyer_user.add_role(RoleChoices.SELLER)
         access = _login(api_client, buyer_user.email)['access']
         buyer_user.remove_role(RoleChoices.SELLER)
-        assert _bearer_client(access).get('/api/v1/users/me/').json()['active_role'] == RoleChoices.BUYER
+        # Stale token carrying revoked active_role claim must be rejected (401); fresh login defaults to BUYER.
+        assert _bearer_client(access).get('/api/v1/users/me/').status_code == status.HTTP_401_UNAUTHORIZED
+        fresh_access = _login(api_client, buyer_user.email)['access']
+        assert _bearer_client(fresh_access).get('/api/v1/users/me/').json()['active_role'] == RoleChoices.BUYER
 
     def test_switch_role_blacklists_only_the_supplied_old_refresh_token(self, api_client, buyer_user):
         buyer_user.add_role(RoleChoices.SELLER)
@@ -566,7 +569,15 @@ class TestReviewModeratePermissionSeed:
             'SUPPORT_AGENT': {'support.ticket.manage'},  # D1: main 0007 removed dispute.manage, 0009 added this
             'VERIFICATION_OFFICER': {'seller.verify', 'listing.review', 'review.moderate'},
             'DISPUTE_MANAGER': {'dispute.manage', 'order.refund'},
-            'FINANCE_OFFICER': {'finance.payout', 'order.refund'},
+            'FINANCE_OFFICER': {
+                'finance.payout',
+                'order.refund',
+                'fi.finance_enquiry.manage',
+                'fi.insurance_enquiry.manage',
+                'fi.partner.manage',
+                'fi.referral.dispatch',
+                'fi.quote.record',
+            },
         }
         for code, perms in expected.items():
             role = StaffRole.objects.get(code=code)

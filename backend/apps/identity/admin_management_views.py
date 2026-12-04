@@ -17,7 +17,7 @@ from apps.workshops.models import WorkshopProfile, WorkshopBooking, WorkshopServ
 from apps.marketplace.models import VehicleListing, SparePartListing, Order, VehicleOrder, Dispute
 from apps.organisations.models import Organisation, OrganisationMembership
 from common.pagination import ScalableAdminPagination
-from common.permissions import IsPlatformStaff, IsMarketplaceAdmin, HasPermission
+from common.permissions import IsPlatformStaff, IsMarketplaceAdmin, HasPermission, HasAnyPermission
 from platform_core.audit.writer import record_audit_entry, record_denied_audit_entry
 from common.middleware import get_current_correlation_id
 
@@ -69,7 +69,7 @@ class AdminOverviewMetricsView(views.APIView):
     DriverXtra platform administrator overview dashboard.
     GET /api/v1/admin/overview/metrics/
     """
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [IsMarketplaceAdmin]
 
     def get(self, request):
         now = timezone.now()
@@ -489,7 +489,7 @@ class AdminWorkshopListView(views.APIView):
     Scalable server-side paginated list of all workshop service accounts.
     GET /api/v1/admin/workshops/?page=1&page_size=20&q=garage&is_verified=true
     """
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [IsPlatformStaff, HasAnyPermission('seller.verify', 'workshop.oversight')]
     pagination_class = ScalableAdminPagination
 
     def get(self, request):
@@ -583,7 +583,7 @@ class AdminWorkshopDetailView(views.APIView):
     and booking activity for platform administrators.
     GET /api/v1/admin/workshops/<uuid:pk>/
     """
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [IsPlatformStaff, HasAnyPermission('seller.verify', 'workshop.oversight')]
 
     def get(self, request, pk):
         try:
@@ -749,7 +749,7 @@ class AdminBuyerListView(views.APIView):
     Scalable server-side paginated list of all registered buyer accounts.
     GET /api/v1/admin/buyers/?page=1&page_size=20&q=john&status=ACTIVE
     """
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [IsPlatformStaff, HasPermission('buyer.view')]
     pagination_class = ScalableAdminPagination
 
     def get(self, request):
@@ -822,7 +822,7 @@ class AdminBuyerDetailView(views.APIView):
     and dispute history for platform administrators.
     GET /api/v1/admin/buyers/<uuid:pk>/
     """
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [IsPlatformStaff, HasPermission('buyer.view')]
 
     def get(self, request, pk):
         try:
@@ -964,7 +964,7 @@ class AdminOrderMonitoringListView(views.APIView):
     and spare parts inventory with unified server-side pagination, search, and filtering.
     GET /api/v1/admin/orders/?page=1&page_size=20&status=PAID&order_type=ALL&q=ORD-2026
     """
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [IsPlatformStaff, HasPermission('order.view')]
     pagination_class = ScalableAdminPagination
 
     def get(self, request):

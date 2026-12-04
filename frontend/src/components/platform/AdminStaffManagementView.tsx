@@ -91,6 +91,11 @@ export default function AdminStaffManagementView() {
   const [revokingInvite, setRevokingInvite] = useState<StaffInvitationItem | null>(null);
   const [isRevoking, setIsRevoking] = useState(false);
 
+  // MFA Reset Modal State
+  const [resettingStaffMfa, setResettingStaffMfa] = useState<StaffMemberItem | null>(null);
+  const [mfaResetReason, setMfaResetReason] = useState("");
+  const [isResettingMfa, setIsResettingMfa] = useState(false);
+
   // Resend Loading State
   const [resendingInviteId, setResendingInviteId] = useState<string | null>(null);
 
@@ -265,6 +270,25 @@ export default function AdminStaffManagementView() {
       setErrorMsg(err instanceof ApiError ? err.message : "Failed to revoke invitation.");
     } finally {
       setIsRevoking(false);
+    }
+  };
+
+  // Reset Staff MFA
+  const handleConfirmResetMfa = async () => {
+    if (!resettingStaffMfa) return;
+    setIsResettingMfa(true);
+    setErrorMsg(null);
+
+    try {
+      await api.admin.resetStaffMfa(resettingStaffMfa.id, mfaResetReason.trim() || undefined);
+      setSuccessMsg(`MFA credentials reset and active sessions revoked for ${resettingStaffMfa.email}.`);
+      setResettingStaffMfa(null);
+      setMfaResetReason("");
+      loadAllData();
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof ApiError ? err.message : "Failed to reset MFA credentials.");
+    } finally {
+      setIsResettingMfa(false);
     }
   };
 
@@ -667,13 +691,29 @@ export default function AdminStaffManagementView() {
 
                         {/* Actions */}
                         <td className="py-3 px-4 text-right">
-                          <button
-                            onClick={() => openEditModal(staff)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 text-[11px] font-bold text-slate-700 hover:bg-slate-100 hover:text-slate-900 transition shadow-xs"
-                          >
-                            <Edit3 className="w-3 h-3 text-amber-600" />
-                            <span>Edit Access</span>
-                          </button>
+                          <div className="inline-flex items-center gap-1.5">
+                            {staff.has_mfa_enabled && String(currentUser?.id) !== String(staff.id) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setResettingStaffMfa(staff);
+                                  setMfaResetReason("");
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50/70 text-[11px] font-bold text-rose-700 hover:bg-rose-100 transition shadow-xs"
+                              >
+                                <KeyRound className="w-3 h-3" />
+                                <span>Reset MFA</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(staff)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 text-[11px] font-bold text-slate-700 hover:bg-slate-100 hover:text-slate-900 transition shadow-xs"
+                            >
+                              <Edit3 className="w-3 h-3 text-amber-600" />
+                              <span>Edit Access</span>
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))
@@ -1126,10 +1166,10 @@ export default function AdminStaffManagementView() {
                   onChange={(e) => setEditRole(e.target.value)}
                   className="w-full h-10 px-3 rounded-xl border border-slate-300 text-xs text-slate-900 focus:border-amber-500 focus:outline-none bg-slate-50"
                 >
-                  <option value="VERIFICATION_OFFICER">Verification Officer (seller.verify, listing.review)</option>
+                  <option value="VERIFICATION_OFFICER">Verification Officer (seller.verify, listing.review, review.moderate)</option>
                   <option value="DISPUTE_MANAGER">Dispute Manager (dispute.manage, order.refund)</option>
-                  <option value="FINANCE_OFFICER">Finance Officer (finance.payout, order.refund)</option>
-                  <option value="SUPPORT_AGENT">Support Agent (Read-only queues)</option>
+                  <option value="FINANCE_OFFICER">Finance Officer (finance.payout, order.refund, fi.*)</option>
+                  <option value="SUPPORT_AGENT">Support Agent (support.ticket.manage)</option>
                 </select>
               </div>
 
@@ -1215,6 +1255,71 @@ export default function AdminStaffManagementView() {
                 className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition disabled:opacity-60"
               >
                 {isRevoking ? "Revoking..." : "Confirm Revoke"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Reset Staff MFA Confirmation Modal */}
+      {resettingStaffMfa && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
+                <KeyRound className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Reset Staff MFA Credentials?</h3>
+                <p className="text-xs text-slate-500">
+                  Clears TOTP secret and backup recovery codes, revokes active sessions, and forces re-enrollment.
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3 bg-slate-50 rounded-xl text-xs space-y-1">
+              <div>Account: <strong className="font-mono text-slate-800">{resettingStaffMfa.email}</strong></div>
+              <div>Role: <strong>{resettingStaffMfa.staff_role?.name || "Platform Admin"}</strong></div>
+            </div>
+
+            {!currentUser?.has_mfa_enabled && (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs font-semibold">
+                You must enroll MFA on your own administrator profile before resetting another user&apos;s MFA.
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Audit Reason (Optional)
+              </label>
+              <input
+                type="text"
+                value={mfaResetReason}
+                onChange={(e) => setMfaResetReason(e.target.value)}
+                placeholder="e.g. Lost hardware device verified via helpdesk"
+                maxLength={255}
+                className="w-full h-10 px-3 rounded-xl border border-slate-300 text-xs text-slate-900 focus:border-amber-500 focus:outline-none bg-slate-50"
+              />
+            </div>
+
+            <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setResettingStaffMfa(null);
+                  setMfaResetReason("");
+                }}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmResetMfa}
+                disabled={isResettingMfa || !currentUser?.has_mfa_enabled}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition disabled:opacity-60"
+              >
+                {isResettingMfa ? "Resetting MFA..." : "Confirm MFA Reset"}
               </button>
             </div>
           </div>

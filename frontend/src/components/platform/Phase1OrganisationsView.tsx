@@ -22,8 +22,6 @@ import {
   Globe,
   Tag,
   Calendar,
-  FileText,
-  X,
 } from "lucide-react";
 
 export default function Phase1OrganisationsView() {

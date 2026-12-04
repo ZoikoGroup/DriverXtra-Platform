@@ -149,6 +149,14 @@ export function mapBackendUserToPrototypeUser(backendUser: BackendUserProfile): 
       "payout:view",
       "payout:request"
     ];
+  } else if (activeBackendRole === "FI_PARTNER") {
+    role = "FI_PARTNER";
+    roleLabel = "Finance & Insurance Partner";
+    tenantType = "FI_PARTNER";
+    permissions = [
+      "fi_partner:portal",
+      "fi_partner:quotes.submit",
+    ];
   } else if (activeBackendRole === "WORKSHOP") {
     role = "WORKSHOP_MANAGER";
     roleLabel = "Workshop Bay Manager";
@@ -189,6 +197,8 @@ export function mapBackendUserToPrototypeUser(backendUser: BackendUserProfile): 
     rawRoles: backendUser.roles,
     activeRole: activeBackendRole,
     has_mfa_enabled: backendUser.has_mfa_enabled,
+    mfa_mandatory_enforced: backendUser.mfa_mandatory_enforced,
+    mfa_recovery_codes_remaining: backendUser.mfa_recovery_codes_remaining,
     staff_role: backendUser.staff_role,
     is_staff: backendUser.is_staff,
     is_superuser: backendUser.is_superuser,
@@ -196,30 +206,6 @@ export function mapBackendUserToPrototypeUser(backendUser: BackendUserProfile): 
     date_joined: backendUser.date_joined,
     created_at: backendUser.created_at,
   };
-}
-
-function parseJwtPayload(token: string): Record<string, unknown> | null {
-  try {
-    const parts = token.split(".");
-    if (parts.length < 2) return null;
-    const base64Url = parts[1];
-    const base64 = base64Url.replace(/-/g, "+").replace(/_/g, "/");
-    let json: string;
-    if (typeof window !== "undefined" && typeof window.atob === "function") {
-      json = decodeURIComponent(
-        window
-          .atob(base64)
-          .split("")
-          .map((c) => "%" + ("00" + c.charCodeAt(0).toString(16)).slice(-2))
-          .join("")
-      );
-    } else {
-      json = Buffer.from(base64, "base64").toString("utf-8");
-    }
-    return JSON.parse(json);
-  } catch {
-    return null;
-  }
 }
 
 // Prefer the backend's own message; strip the "non_field_errors:" prefix added for serializer-level errors.
@@ -267,13 +253,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       setIsLoading(true);
       const profile = await api.users.getMe();
-      const token = tokenStorage.getAccessToken();
-      if (token) {
-        const tokenClaims = parseJwtPayload(token);
-        if (tokenClaims && typeof tokenClaims.active_role === "string") {
-          profile.active_role = tokenClaims.active_role;
-        }
-      }
       const mappedUser = mapBackendUserToPrototypeUser(profile);
       setUser(mappedUser);
       setAuthError(null);
@@ -311,13 +290,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setIsLoading(true);
           const profile = await api.users.getMe();
           if (mounted) {
-            const token = tokenStorage.getAccessToken();
-            if (token) {
-              const tokenClaims = parseJwtPayload(token);
-              if (tokenClaims && typeof tokenClaims.active_role === "string") {
-                profile.active_role = tokenClaims.active_role;
-              }
-            }
             setUser(mapBackendUserToPrototypeUser(profile));
             setAuthError(null);
           }
@@ -351,10 +323,46 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     initSession();
 
+    let lastRefreshAt = 0;
+    const handleAuthRevoked = () => {
+      if (!mounted) return;
+      tokenStorage.clearTokens();
+      setUser(null);
+      setMfaChallenge(null);
+      setAuthError("Your session has expired or your access role was updated. Please log in again.");
+    };
+    const handleRefreshRequired = () => {
+      if (!mounted) return;
+      const now = Date.now();
+      if (now - lastRefreshAt < 5000) return;
+      lastRefreshAt = now;
+      void refreshProfile();
+    };
+    const handleVisibilityChange = () => {
+      if (!mounted || document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (now - lastRefreshAt < 30000) return;
+      if (tokenStorage.getAccessToken() || tokenStorage.getRefreshToken()) {
+        lastRefreshAt = now;
+        void refreshProfile();
+      }
+    };
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("driverxtra:auth-revoked", handleAuthRevoked);
+      window.addEventListener("driverxtra:auth-refresh-required", handleRefreshRequired);
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+
     return () => {
       mounted = false;
+      if (typeof window !== "undefined") {
+        window.removeEventListener("driverxtra:auth-revoked", handleAuthRevoked);
+        window.removeEventListener("driverxtra:auth-refresh-required", handleRefreshRequired);
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
     };
-  }, []);
+  }, [refreshProfile]);
 
   const login = async (
     email: string,
@@ -418,19 +426,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const verifyMfaLogin = async (code: string): Promise<{ success: boolean; activeRole?: string; user?: PrototypeUser; error?: string }> => {
+  const verifyMfaLogin = async (
+    codeOrPayload: string | { code?: string; recovery_code?: string }
+  ): Promise<{ success: boolean; activeRole?: string; user?: PrototypeUser; recoveryCodes?: string[]; error?: string }> => {
     if (!mfaChallenge) {
       return { success: false, error: "Your sign-in session has expired. Please log in again." };
     }
     setIsLoading(true);
     setAuthError(null);
     try {
-      const response = await api.auth.verifyMfa(code, mfaChallenge.preAuthToken);
+      const payload =
+        typeof codeOrPayload === "string"
+          ? { code: codeOrPayload, pre_auth_token: mfaChallenge.preAuthToken }
+          : { ...codeOrPayload, pre_auth_token: mfaChallenge.preAuthToken };
+      const response = await api.auth.verifyMfa(payload);
       const profile = response.user || await api.users.getMe();
       const mappedUser = mapBackendUserToPrototypeUser(profile);
       setUser(mappedUser);
       setMfaChallenge(null);
-      return { success: true, activeRole: mappedUser.activeRole || response.active_role, user: mappedUser };
+      return {
+        success: true,
+        activeRole: mappedUser.activeRole || response.active_role,
+        user: mappedUser,
+        recoveryCodes: response.recovery_codes,
+      };
     } catch (err: unknown) {
       const msg = getAuthErrorMessage(err, "Invalid MFA code. Please try again.");
       setAuthError(msg);
@@ -479,11 +498,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setIsLoading(true);
     setAuthError(null);
     try {
-      const switchRes = await api.auth.switchRole(backendRole);
+      await api.auth.switchRole(backendRole);
       const profile = await api.users.getMe();
-      if (switchRes?.active_role) {
-        profile.active_role = switchRes.active_role;
-      }
       setUser(mapBackendUserToPrototypeUser(profile));
       return true;
     } catch (err: unknown) {

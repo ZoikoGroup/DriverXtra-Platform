@@ -359,9 +359,30 @@ class TestRazorpayActualTestModeIntegration:
         assert v_res.status_code == status.HTTP_400_BAD_REQUEST
         assert "Cash on Delivery" in v_res.json()["error"]
 
-        # Staff marks COD collected
+        # Staff lacking finance.payout (VERIFICATION_OFFICER) cannot update COD collection
+        unpermitted_client = APIClient()
+        unpermitted_client.force_authenticate(user=staff_user)
+        denied_res = unpermitted_client.post(
+            f"/api/v1/marketplace/orders/{order.id}/cod-collection/",
+            {"cod_collection_status": "COLLECTED", "notes": "Unauthorized attempt."},
+            format="json",
+        )
+        assert denied_res.status_code == status.HTTP_403_FORBIDDEN
+
+        # Authorized Finance Officer (holding finance.payout) marks COD collected
+        from apps.identity.models import StaffProfile, StaffRole
+        finance_role = StaffRole.objects.get(code="FINANCE_OFFICER")
+        finance_user = User.objects.create_user(
+            email="cod_finance_officer@driverxtra.com",
+            password="SecurePassword123!",
+            is_staff=True,
+            is_email_verified=True,
+        )
+        finance_user.add_role(RoleChoices.STAFF)
+        StaffProfile.objects.create(user=finance_user, staff_role=finance_role, department="Finance")
+
         staff_client = APIClient()
-        staff_client.force_authenticate(user=staff_user)
+        staff_client.force_authenticate(user=finance_user)
         cod_update_res = staff_client.post(
             f"/api/v1/marketplace/orders/{order.id}/cod-collection/",
             {"cod_collection_status": "COLLECTED", "notes": "Cash collected by delivery agent."},

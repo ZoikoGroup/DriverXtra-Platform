@@ -148,9 +148,38 @@ from apps.marketplace.vehicle_offers_service import (
 
 
 
+def _is_marketplace_effective_admin(user) -> bool:
+    return bool(user and user.is_authenticated and getattr(user, 'is_effective_admin', False))
+
+
+def _can_review_marketplace_listings(user) -> bool:
+    if _is_marketplace_effective_admin(user):
+        return True
+    return bool(
+        user
+        and user.is_authenticated
+        and getattr(user, 'is_platform_staff', False)
+        and hasattr(user, 'has_permission')
+        and user.has_permission('listing.review')
+    )
+
+
+def _can_view_order_monitoring(user) -> bool:
+    if _is_marketplace_effective_admin(user):
+        return True
+    return bool(
+        user
+        and user.is_authenticated
+        and getattr(user, 'is_platform_staff', False)
+        and hasattr(user, 'has_permission')
+        and user.has_permission('order.view')
+    )
+
+
 class IsSellerOrStaff(permissions.BasePermission):
-    """Permits access to authenticated users with SELLER, WORKSHOP, STAFF, or ADMIN roles.
-    For safe methods (GET, HEAD, OPTIONS), platform staff and admins may inspect seller inventory.
+    """Permits access to authenticated users with SELLER, WORKSHOP, or authorized moderation/admin roles.
+    For safe methods (GET, HEAD, OPTIONS), only platform admins and staff with 'listing.review'
+    may inspect cross-seller inventory and bulk upload queues.
     For write operations (POST, PUT, PATCH, DELETE), users must legitimately possess the
     operational SELLER or WORKSHOP role.
     """
@@ -161,13 +190,13 @@ class IsSellerOrStaff(permissions.BasePermission):
         if not (user and user.is_authenticated):
             return False
         if request.method in permissions.SAFE_METHODS:
+            is_admin = getattr(user, 'is_effective_admin', False)
+            can_review = hasattr(user, 'has_permission') and user.has_permission('listing.review')
             return (
-                user.is_staff
-                or user.is_superuser
+                is_admin
+                or can_review
                 or user.has_role('SELLER')
                 or user.has_role('WORKSHOP')
-                or user.has_role('ADMIN')
-                or user.has_role('STAFF')
             )
         # Creating or mutating seller listings requires operational SELLER or WORKSHOP role
         return user.has_role('SELLER') or user.has_role('WORKSHOP')
@@ -720,7 +749,7 @@ class SellerVehicleListCreateView(generics.ListCreateAPIView):
         queryset = VehicleListing.objects.filter(is_active=True).select_related(
             'make', 'model', 'variant', 'seller', 'organisation'
         )
-        if not (user.is_staff or user.has_role('ADMIN')):
+        if not _can_review_marketplace_listings(user):
             # Restrict to listings owned by user or their active organisation
             queryset = queryset.filter(
                 Q(seller=user) | Q(organisation__memberships__user=user, organisation__memberships__is_active=True)
@@ -738,7 +767,7 @@ class SellerVehicleListCreateView(generics.ListCreateAPIView):
             raise PermissionDenied("You must hold the SELLER or WORKSHOP operational role to submit vehicle listings.")
         org = serializer.validated_data.get('organisation')
         if org:
-            if not (user.is_staff or user.has_role('ADMIN')):
+            if not _is_marketplace_effective_admin(user):
                 member_role = org.get_member_role(user)
                 if member_role not in ('OWNER', 'ADMIN'):
                     raise PermissionDenied("Only organisation OWNER or ADMIN may create listings for this organisation.")
@@ -771,7 +800,7 @@ class SellerVehicleDetailUpdateView(generics.RetrieveUpdateAPIView):
         queryset = VehicleListing.objects.filter(is_active=True).select_related(
             'make', 'model', 'variant', 'seller', 'organisation'
         )
-        if not (user.is_staff or user.has_role('ADMIN')):
+        if not _can_review_marketplace_listings(user):
             queryset = queryset.filter(
                 Q(seller=user) | Q(organisation__memberships__user=user, organisation__memberships__is_active=True)
             ).distinct()
@@ -781,7 +810,7 @@ class SellerVehicleDetailUpdateView(generics.RetrieveUpdateAPIView):
         super().check_object_permissions(request, obj)
         if request.method in ('PATCH', 'PUT'):
             user = request.user
-            if not (user.is_staff or user.has_role('ADMIN')):
+            if not _is_marketplace_effective_admin(user):
                 if obj.organisation:
                     member_role = obj.organisation.get_member_role(user)
                     if member_role not in ('OWNER', 'ADMIN'):
@@ -844,7 +873,7 @@ class SellerVehicleResubmitView(views.APIView):
         if not listing:
             return Response({"error": "Vehicle listing not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        is_admin = user.is_staff or user.has_role('ADMIN')
+        is_admin = _is_marketplace_effective_admin(user)
         is_seller = listing.seller == user
         is_org_admin = False
         if listing.organisation:
@@ -897,7 +926,7 @@ class SellerPartListCreateView(generics.ListCreateAPIView):
         queryset = SparePartListing.objects.filter(is_active=True).select_related(
             'category', 'seller', 'organisation'
         ).prefetch_related('compatible_variants')
-        if not (user.is_staff or user.has_role('ADMIN')):
+        if not _can_review_marketplace_listings(user):
             queryset = queryset.filter(
                 Q(seller=user) | Q(organisation__memberships__user=user, organisation__memberships__is_active=True)
             ).distinct()
@@ -914,7 +943,7 @@ class SellerPartListCreateView(generics.ListCreateAPIView):
             raise PermissionDenied("You must hold the SELLER or WORKSHOP operational role to submit vehicle listings.")
         org = serializer.validated_data.get('organisation')
         if org:
-            if not (user.is_staff or user.has_role('ADMIN')):
+            if not _is_marketplace_effective_admin(user):
                 member_role = org.get_member_role(user)
                 if member_role not in ('OWNER', 'ADMIN'):
                     raise PermissionDenied("Only organisation OWNER or ADMIN may create listings for this organisation.")
@@ -988,7 +1017,7 @@ class SellerPartDetailUpdateView(generics.RetrieveUpdateAPIView):
         queryset = SparePartListing.objects.filter(is_active=True).select_related(
             'category', 'seller', 'organisation'
         ).prefetch_related('compatible_variants')
-        if not (user.is_staff or user.has_role('ADMIN')):
+        if not _can_review_marketplace_listings(user):
             queryset = queryset.filter(
                 Q(seller=user) | Q(organisation__memberships__user=user, organisation__memberships__is_active=True)
             ).distinct()
@@ -998,7 +1027,7 @@ class SellerPartDetailUpdateView(generics.RetrieveUpdateAPIView):
         super().check_object_permissions(request, obj)
         if request.method in ('PATCH', 'PUT'):
             user = request.user
-            if not (user.is_staff or user.has_role('ADMIN')):
+            if not _is_marketplace_effective_admin(user):
                 if obj.organisation:
                     member_role = obj.organisation.get_member_role(user)
                     if member_role not in ('OWNER', 'ADMIN'):
@@ -1089,7 +1118,7 @@ class SellerPartResubmitView(views.APIView):
         if not listing:
             return Response({"error": "Part listing not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        is_admin = user.is_staff or user.has_role('ADMIN')
+        is_admin = _is_marketplace_effective_admin(user)
         is_seller = listing.seller == user
         is_org_admin = False
         if listing.organisation:
@@ -1171,7 +1200,7 @@ class PartStockAdjustmentView(views.APIView):
         if not listing:
             return Response({"error": "Part listing not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        is_admin = user.is_staff or user.has_role('ADMIN')
+        is_admin = _is_marketplace_effective_admin(user)
         is_seller = listing.seller == user
         is_org_admin = False
         if listing.organisation:
@@ -1225,7 +1254,7 @@ class PartStockHistoryView(views.APIView):
         if not listing:
             return Response({"error": "Part listing not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        is_admin = user.is_staff or user.has_role('ADMIN')
+        is_admin = _can_review_marketplace_listings(user)
         is_seller = listing.seller == user
         is_org_admin = False
         if listing.organisation:
@@ -1254,7 +1283,7 @@ class PartPriceHistoryView(views.APIView):
         if not listing:
             return Response({"error": "Part listing not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        is_admin = user.is_staff or user.has_role('ADMIN')
+        is_admin = _can_review_marketplace_listings(user)
         is_seller = listing.seller == user
         is_org_admin = False
         if listing.organisation:
@@ -1285,7 +1314,7 @@ class LowStockPartListView(generics.ListAPIView):
             stock_quantity__lte=F('low_stock_threshold'),
         ).select_related('category', 'seller', 'organisation').prefetch_related('compatible_variants')
 
-        if not (user.is_staff or user.has_role('ADMIN')):
+        if not _can_review_marketplace_listings(user):
             queryset = queryset.filter(
                 Q(seller=user) | Q(organisation__memberships__user=user, organisation__memberships__is_active=True)
             ).distinct()
@@ -1739,7 +1768,7 @@ class MarketplaceImageUploadView(views.APIView):
 
         if listing_id:
             user = request.user
-            is_admin = user.is_staff or user.is_superuser or user.has_role('ADMIN') or user.has_role('MARKETPLACE_ADMIN')
+            is_admin = _is_marketplace_effective_admin(user)
 
             if listing_type == 'vehicle':
                 listing = VehicleListing.objects.filter(id=listing_id, is_active=True).first()
@@ -1938,7 +1967,13 @@ class OrderCheckoutView(views.APIView):
                 payment_session = None
                 if existing_order.payment_method == PaymentMethodChoices.ONLINE and existing_order.payment_status != PaymentStatusChoices.PAID:
                     try:
-                        payment_session = PaymentService.create_payment_session(existing_order)
+                        return_url = data.get('return_url') or request.data.get('return_url')
+                        cancel_url = data.get('cancel_url') or request.data.get('cancel_url')
+                        payment_session = PaymentService.create_payment_session(
+                            existing_order,
+                            return_url=return_url,
+                            cancel_url=cancel_url,
+                        )
                     except Exception as exc:
                         logger.warning("Could not create payment session during idempotency replay: %s", str(exc))
                         payment_session = {"error": str(exc), "is_available": False}
@@ -1981,15 +2016,42 @@ class OrderCheckoutView(views.APIView):
             calculate_item_tax_breakdown,
         )
 
-        # Shipping & Contact fields
-        shipping_name = data.get('shipping_name', '').strip()
-        shipping_phone = data.get('shipping_phone', '').strip()
-        shipping_address_line1 = data.get('shipping_address_line1', '').strip()
-        shipping_address_line2 = data.get('shipping_address_line2', '').strip()
-        shipping_city = data.get('shipping_city', '').strip()
-        shipping_state = data.get('shipping_state', '').strip() or place_of_supply
-        shipping_postal_code = data.get('shipping_postal_code', '').strip()
-        shipping_country_input = data.get('shipping_country', '').strip() or request.data.get('shipping_country', '').strip()
+        # Shipping & Contact fields (resolve from buyer-owned DeliveryAddress when shipping_address_id is provided)
+        from apps.identity.models import DeliveryAddress
+        shipping_address_id = data.get('shipping_address_id')
+        selected_address = None
+        if shipping_address_id:
+            selected_address = DeliveryAddress.objects.filter(
+                id=shipping_address_id,
+                user=buyer,
+            ).first()
+            if not selected_address:
+                return Response(
+                    {
+                        "status": "error",
+                        "code": "DELIVERY_ADDRESS_NOT_FOUND",
+                        "error": "Selected delivery address was not found.",
+                    },
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            shipping_name = selected_address.recipient_name.strip()
+            shipping_phone = selected_address.phone_number.strip()
+            shipping_address_line1 = selected_address.address_line1.strip()
+            shipping_address_line2 = selected_address.address_line2.strip()
+            shipping_city = selected_address.city.strip()
+            shipping_state = selected_address.state.strip() or place_of_supply
+            place_of_supply = selected_address.state.strip() or place_of_supply
+            shipping_postal_code = selected_address.postal_code.strip()
+            shipping_country_input = (selected_address.country or selected_address.country_code).strip()
+        else:
+            shipping_name = data.get('shipping_name', '').strip()
+            shipping_phone = data.get('shipping_phone', '').strip()
+            shipping_address_line1 = data.get('shipping_address_line1', '').strip()
+            shipping_address_line2 = data.get('shipping_address_line2', '').strip()
+            shipping_city = data.get('shipping_city', '').strip()
+            shipping_state = data.get('shipping_state', '').strip() or place_of_supply
+            shipping_postal_code = data.get('shipping_postal_code', '').strip()
+            shipping_country_input = data.get('shipping_country', '').strip() or request.data.get('shipping_country', '').strip()
         payment_method = data.get('payment_method', PaymentMethodChoices.ONLINE)
 
         # Destination Country & Required Currency Resolution
@@ -2011,7 +2073,15 @@ class OrderCheckoutView(views.APIView):
         try:
             country_code, canonical_country = normalize_destination_country(shipping_country_raw)
         except PriceCalculationError as e:
-            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                {
+                    "status": "error",
+                    "code": "UNSUPPORTED_CHECKOUT_COUNTRY",
+                    "error": str(e),
+                    "field_errors": {"shipping_country": str(e)},
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         shipping_country = canonical_country
         required_currency = get_required_currency_for_country(country_code)
@@ -2022,9 +2092,14 @@ class OrderCheckoutView(views.APIView):
                     {"error": f"{explicit_currency} currency cannot be used for delivery to the United Kingdom. UK orders must use GBP."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            else:
+            elif country_code == 'IN':
                 return Response(
                     {"error": f"{explicit_currency} currency cannot be used for delivery to India. India orders must use INR."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            else:
+                return Response(
+                    {"error": f"{explicit_currency} currency cannot be used for delivery to {canonical_country}. {canonical_country} orders must use {required_currency}."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
@@ -2552,9 +2627,37 @@ class OrderCheckoutView(views.APIView):
                         actor=buyer,
                     )
 
+                # Save manual shipping address to buyer's address book ONLY when explicitly requested
+                # and only after order validation & creation succeed (never during preview_only).
+                saved_address = None
+                if not preview_only and selected_address is None and bool(data.get('save_address', False)):
+                    from apps.identity.address_service import save_or_reuse_checkout_address
+                    saved_address = save_or_reuse_checkout_address(
+                        user=buyer,
+                        address_data={
+                            'label': data.get('address_label') or 'HOME',
+                            'custom_label': data.get('custom_address_label') or '',
+                            'recipient_name': shipping_name,
+                            'phone_number': shipping_phone,
+                            'address_line1': shipping_address_line1,
+                            'address_line2': shipping_address_line2,
+                            'city': shipping_city,
+                            'state': shipping_state or effective_place_of_supply,
+                            'postal_code': shipping_postal_code,
+                            'country': shipping_country,
+                            'country_code': country_code,
+                        },
+                    )
+
                 payment_session = None
                 try:
-                    payment_session = PaymentService.create_payment_session(order)
+                    return_url = data.get('return_url') or request.data.get('return_url')
+                    cancel_url = data.get('cancel_url') or request.data.get('cancel_url')
+                    payment_session = PaymentService.create_payment_session(
+                        order,
+                        return_url=return_url,
+                        cancel_url=cancel_url,
+                    )
                 except Exception as exc:
                     logger.warning("Could not initialize payment session for order %s: %s", order.order_number, str(exc))
                     payment_session = {
@@ -2576,6 +2679,7 @@ class OrderCheckoutView(views.APIView):
                         ),
                         "order": OrderSerializer(order).data,
                         "payment_session": payment_session,
+                        "saved_address_id": str(saved_address.id) if saved_address else None,
                     },
                     status=status.HTTP_201_CREATED,
                 )
@@ -3272,9 +3376,8 @@ class OrderPaymentSessionCreateView(views.APIView):
         if not order:
             return Response({"error": f"Order '{identifier}' not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        # Access check: Buyer or Staff
-        is_staff = request.user.is_staff or request.user.is_superuser or request.user.has_role('STAFF') or request.user.has_role('ADMIN')
-        if order.buyer_id != request.user.id and not is_staff:
+        # Access check: Buyer or Effective Admin
+        if order.buyer_id != request.user.id and not _is_marketplace_effective_admin(request.user):
             return Response({"error": "You do not have permission to pay for this order."}, status=status.HTTP_403_FORBIDDEN)
 
         if order.payment_status == PaymentStatusChoices.PAID:
@@ -3289,7 +3392,13 @@ class OrderPaymentSessionCreateView(views.APIView):
             return Response({"error": "Cannot initialize payment for a cancelled order."}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
-            session_data = PaymentService.create_payment_session(order)
+            return_url = request.data.get('return_url')
+            cancel_url = request.data.get('cancel_url')
+            session_data = PaymentService.create_payment_session(
+                order,
+                return_url=return_url,
+                cancel_url=cancel_url,
+            )
             return Response({
                 "status": "success",
                 "order_number": order.order_number,
@@ -3316,8 +3425,7 @@ class OrderPaymentVerifyView(views.APIView):
         if not order:
             return Response({"error": f"Order '{identifier}' not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        is_staff = request.user.is_staff or request.user.is_superuser or request.user.has_role('STAFF') or request.user.has_role('ADMIN')
-        if order.buyer_id != request.user.id and not is_staff:
+        if order.buyer_id != request.user.id and not _is_marketplace_effective_admin(request.user):
             return Response({"error": "You do not have permission to verify payment for this order."}, status=status.HTTP_403_FORBIDDEN)
 
         serializer = PaymentVerifyPayloadSerializer(data=request.data)
@@ -3373,9 +3481,8 @@ class OrderPaymentSimulateTestView(views.APIView):
         if not order:
             return Response({"error": f"Order '{identifier}' not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        # Access check: Buyer or Staff
-        is_staff = request.user.is_staff or request.user.is_superuser or request.user.has_role('STAFF') or request.user.has_role('ADMIN')
-        if order.buyer_id != request.user.id and not is_staff:
+        # Access check: Buyer or Effective Admin
+        if order.buyer_id != request.user.id and not _is_marketplace_effective_admin(request.user):
             return Response({"error": "You do not have permission to pay for this order."}, status=status.HTTP_403_FORBIDDEN)
 
         if order.payment_method == PaymentMethodChoices.COD:
@@ -3454,8 +3561,7 @@ class OrderPaymentFailedView(views.APIView):
         if not order:
             return Response({"error": f"Order '{identifier}' not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        is_staff = request.user.is_staff or request.user.is_superuser or request.user.has_role('STAFF') or request.user.has_role('ADMIN')
-        if order.buyer_id != request.user.id and not is_staff:
+        if order.buyer_id != request.user.id and not _is_marketplace_effective_admin(request.user):
             return Response({"error": "You do not have permission to report payment failure for this order."}, status=status.HTTP_403_FORBIDDEN)
 
         reason = str(request.data.get('reason') or request.data.get('error_description') or 'Payment failed or declined').strip()
@@ -3495,8 +3601,7 @@ class OrderPaymentCancelView(views.APIView):
         if not order:
             return Response({"error": f"Order '{identifier}' not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        is_staff = request.user.is_staff or request.user.is_superuser or request.user.has_role('STAFF') or request.user.has_role('ADMIN')
-        if order.buyer_id != request.user.id and not is_staff:
+        if order.buyer_id != request.user.id and not _is_marketplace_effective_admin(request.user):
             return Response({"error": "You do not have permission to cancel payment for this order."}, status=status.HTTP_403_FORBIDDEN)
 
         reason = str(request.data.get('reason', 'Payment cancelled by buyer')).strip()
@@ -3598,7 +3703,7 @@ class OrderPaymentDetailView(views.APIView):
             return Response({"error": f"Order '{identifier}' not found."}, status=status.HTTP_404_NOT_FOUND)
 
         user = request.user
-        is_staff = user.is_staff or user.is_superuser or user.has_role('STAFF') or user.has_role('ADMIN')
+        is_staff = _can_view_order_monitoring(user)
         is_buyer = (order.buyer_id == user.id)
         is_seller = OrderItem.objects.filter(order=order, listing__seller=user).exists()
 
@@ -3899,8 +4004,8 @@ class BuyerOrderShipmentListView(views.APIView):
         if not order:
             return Response({"error": f"Order '{identifier}' not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        # Buyer ownership check (or staff)
-        if order.buyer_id != request.user.id and not (request.user.is_staff or request.user.is_superuser):
+        # Buyer ownership check (or authorized order monitoring staff/admin)
+        if order.buyer_id != request.user.id and not _can_view_order_monitoring(request.user):
             return Response({"error": "You do not have permission to view shipments for this order."}, status=status.HTTP_403_FORBIDDEN)
 
         shipments = order.shipments.all().prefetch_related('items__order_item', 'tracking_events')
@@ -3926,7 +4031,7 @@ class ShipmentTrackingLookupView(views.APIView):
             return Response({"error": f"No shipment found with tracking reference '{tracking_number}'."}, status=status.HTTP_404_NOT_FOUND)
 
         user = request.user
-        is_staff = user.is_staff or user.is_superuser
+        is_staff = _can_view_order_monitoring(user)
         is_buyer = shipment.order.buyer_id == user.id
         is_seller = _is_seller_authorized_for_shipment(user, shipment)
 
@@ -6632,7 +6737,10 @@ class BulkUploadListCreateView(generics.ListCreateAPIView):
         user = self.request.user
         queryset = BulkUploadJob.objects.select_related('seller', 'organisation')
 
-        if not (user.is_staff or user.has_role('ADMIN')):
+        can_oversight = getattr(user, 'is_effective_admin', False) or (
+            hasattr(user, 'has_permission') and user.has_permission('listing.review')
+        )
+        if not can_oversight:
             queryset = queryset.filter(
                 Q(seller=user) | Q(organisation__memberships__user=user, organisation__memberships__is_active=True)
             ).distinct()
@@ -6649,7 +6757,7 @@ class BulkUploadListCreateView(generics.ListCreateAPIView):
 
     def create(self, request, *args, **kwargs):
         user = request.user
-        if not (user.has_role('SELLER') or user.has_role('WORKSHOP') or user.is_staff or user.has_role('ADMIN')):
+        if not (user.has_role('SELLER') or user.has_role('WORKSHOP')):
             raise PermissionDenied("You must hold the SELLER or WORKSHOP operational role to submit bulk uploads.")
 
         serializer = BulkUploadSubmitSerializer(data=request.data)
@@ -6657,12 +6765,12 @@ class BulkUploadListCreateView(generics.ListCreateAPIView):
         data = serializer.validated_data
 
         organisation = data.get('organisation')
-        if not organisation and not (user.is_staff or user.has_role('ADMIN')):
+        if not organisation:
             membership = user.organisation_memberships.filter(is_active=True).select_related('organisation').first()
             if membership:
                 organisation = membership.organisation
 
-        if organisation and not (user.is_staff or user.has_role('ADMIN')):
+        if organisation and not getattr(user, 'is_effective_admin', False):
             member_role = organisation.get_member_role(user)
             if member_role not in ('OWNER', 'ADMIN'):
                 raise PermissionDenied("Only organisation OWNER or ADMIN may create bulk uploads for this organisation.")
@@ -6724,7 +6832,10 @@ class BulkUploadDetailView(generics.RetrieveAPIView):
     def get_queryset(self):
         user = self.request.user
         queryset = BulkUploadJob.objects.select_related('seller', 'organisation')
-        if not (user.is_staff or user.has_role('ADMIN')):
+        can_oversight = getattr(user, 'is_effective_admin', False) or (
+            hasattr(user, 'has_permission') and user.has_permission('listing.review')
+        )
+        if not can_oversight:
             queryset = queryset.filter(
                 Q(seller=user) | Q(organisation__memberships__user=user, organisation__memberships__is_active=True)
             ).distinct()
@@ -6745,7 +6856,10 @@ class BulkUploadErrorListView(generics.ListAPIView):
         user = self.request.user
 
         job_qs = BulkUploadJob.objects.filter(id=job_id)
-        if not (user.is_staff or user.has_role('ADMIN')):
+        can_oversight = getattr(user, 'is_effective_admin', False) or (
+            hasattr(user, 'has_permission') and user.has_permission('listing.review')
+        )
+        if not can_oversight:
             job_qs = job_qs.filter(
                 Q(seller=user) | Q(organisation__memberships__user=user, organisation__memberships__is_active=True)
             ).distinct()
@@ -6777,7 +6891,10 @@ class BulkUploadErrorExportView(views.APIView):
     def get(self, request, id):
         user = request.user
         job_qs = BulkUploadJob.objects.filter(id=id)
-        if not (user.is_staff or user.has_role('ADMIN')):
+        can_oversight = getattr(user, 'is_effective_admin', False) or (
+            hasattr(user, 'has_permission') and user.has_permission('listing.review')
+        )
+        if not can_oversight:
             job_qs = job_qs.filter(
                 Q(seller=user) | Q(organisation__memberships__user=user, organisation__memberships__is_active=True)
             ).distinct()
@@ -6814,7 +6931,10 @@ class BulkUploadImageErrorListView(generics.ListAPIView):
         user = self.request.user
 
         job_qs = BulkUploadJob.objects.filter(id=job_id)
-        if not (user.is_staff or user.has_role('ADMIN')):
+        can_oversight = getattr(user, 'is_effective_admin', False) or (
+            hasattr(user, 'has_permission') and user.has_permission('listing.review')
+        )
+        if not can_oversight:
             job_qs = job_qs.filter(
                 Q(seller=user) | Q(organisation__memberships__user=user, organisation__memberships__is_active=True)
             ).distinct()
@@ -6842,7 +6962,10 @@ class BulkUploadImageErrorExportView(views.APIView):
     def get(self, request, id):
         user = request.user
         job_qs = BulkUploadJob.objects.filter(id=id)
-        if not (user.is_staff or user.has_role('ADMIN')):
+        can_oversight = getattr(user, 'is_effective_admin', False) or (
+            hasattr(user, 'has_permission') and user.has_permission('listing.review')
+        )
+        if not can_oversight:
             job_qs = job_qs.filter(
                 Q(seller=user) | Q(organisation__memberships__user=user, organisation__memberships__is_active=True)
             ).distinct()
@@ -6868,7 +6991,10 @@ class BulkUploadRetryView(views.APIView):
     def post(self, request, id):
         user = request.user
         job_qs = BulkUploadJob.objects.filter(id=id)
-        if not (user.is_staff or user.has_role('ADMIN')):
+        can_oversight = getattr(user, 'is_effective_admin', False) or (
+            hasattr(user, 'has_permission') and user.has_permission('listing.review')
+        )
+        if not can_oversight:
             job_qs = job_qs.filter(
                 Q(seller=user) | Q(organisation__memberships__user=user, organisation__memberships__is_active=True)
             ).distinct()
@@ -6877,7 +7003,7 @@ class BulkUploadRetryView(views.APIView):
         if not job:
             raise Http404("Bulk upload job not found.")
 
-        if job.organisation and not (user.is_staff or user.has_role('ADMIN')):
+        if job.organisation and not getattr(user, 'is_effective_admin', False):
             member_role = job.organisation.get_member_role(user)
             if member_role not in ('OWNER', 'ADMIN'):
                 raise PermissionDenied("Only organisation OWNER or ADMIN may retry bulk upload jobs.")
@@ -6986,10 +7112,20 @@ from apps.marketplace.payments.stripe_provider import StripePaymentProvider
 from apps.marketplace.payments.razorpay_provider import RazorpayPaymentProvider
 
 
-def _get_seller_campaign_or_403(user, campaign_id):
-    """Retrieves an AdvertisingCampaign ensuring the user is the owner or org member or staff."""
+def _can_access_platform_campaigns(user, allow_reviewer: bool = False) -> bool:
+    if _is_marketplace_effective_admin(user):
+        return True
+    if not (user and user.is_authenticated and getattr(user, 'is_platform_staff', False) and hasattr(user, 'has_permission')):
+        return False
+    if user.has_permission('advertising.manage'):
+        return True
+    return bool(allow_reviewer and user.has_permission('advertising.review'))
+
+
+def _get_seller_campaign_or_403(user, campaign_id, allow_reviewer: bool = False):
+    """Retrieves an AdvertisingCampaign ensuring the user is the owner, org admin, or authorized advertising staff."""
     campaign = get_object_or_404(AdvertisingCampaign, id=campaign_id)
-    if user.is_staff or user.is_superuser:
+    if _can_access_platform_campaigns(user, allow_reviewer=allow_reviewer):
         return campaign
     if campaign.seller_id == user.id:
         return campaign
@@ -7016,8 +7152,8 @@ class AdvertisingCampaignListCreateView(views.APIView):
         user = request.user
         qs = AdvertisingCampaign.objects.select_related('seller', 'organisation', 'approved_by').prefetch_related('sponsored_listings', 'payments')
 
-        # Staff can inspect all or filter by seller
-        if (user.is_staff or user.is_superuser) and request.query_params.get('all') == 'true':
+        # Authorized advertising staff/admin can inspect all
+        if _can_access_platform_campaigns(user, allow_reviewer=True) and request.query_params.get('all') == 'true':
             pass
         else:
             # User's own campaigns OR campaigns for organizations they belong to
@@ -7096,7 +7232,7 @@ class AdvertisingCampaignDetailUpdateView(views.APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request, id):
-        campaign = _get_seller_campaign_or_403(request.user, id)
+        campaign = _get_seller_campaign_or_403(request.user, id, allow_reviewer=True)
         return Response(AdvertisingCampaignSerializer(campaign).data, status=status.HTTP_200_OK)
 
     def patch(self, request, id):
@@ -7382,7 +7518,7 @@ class AdvertisingCampaignAnalyticsView(views.APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request, id):
-        campaign = _get_seller_campaign_or_403(request.user, id)
+        campaign = _get_seller_campaign_or_403(request.user, id, allow_reviewer=True)
 
         daily_metrics = CampaignDailyMetric.objects.filter(campaign=campaign).order_by('date')
         daily_data = []
@@ -7587,7 +7723,7 @@ class AdminAdvertisingCampaignListView(views.APIView):
     Admin endpoint to view and filter all advertising campaigns across the platform.
     GET /api/v1/marketplace/advertising/admin/campaigns/
     """
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [IsPlatformStaff, HasAnyPermission('advertising.review', 'advertising.manage')]
 
     def get(self, request):
         qs = AdvertisingCampaign.objects.select_related('seller', 'organisation', 'approved_by').prefetch_related('sponsored_listings', 'payments')
@@ -7621,7 +7757,7 @@ class AdminAdvertisingCampaignDetailView(views.APIView):
     Admin endpoint to inspect a specific advertising campaign in full detail.
     GET /api/v1/marketplace/advertising/admin/campaigns/<uuid:id>/
     """
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [IsPlatformStaff, HasAnyPermission('advertising.review', 'advertising.manage')]
 
     def get(self, request, id):
         campaign = get_object_or_404(
@@ -7636,7 +7772,7 @@ class AdminAdvertisingCampaignReviewView(views.APIView):
     Admin endpoint to approve or reject an advertising campaign.
     POST /api/v1/marketplace/advertising/admin/campaigns/<uuid:id>/review/
     """
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [IsPlatformStaff, HasPermission('advertising.review')]
 
     def post(self, request, id):
         campaign = get_object_or_404(AdvertisingCampaign, id=id)
@@ -7677,7 +7813,7 @@ class AdminAdvertisingCampaignPauseView(views.APIView):
     Admin force-pauses an active advertising campaign for policy or compliance reasons.
     POST /api/v1/marketplace/advertising/admin/campaigns/<uuid:id>/pause/
     """
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [IsPlatformStaff, HasAnyPermission('advertising.review', 'advertising.manage')]
 
     def post(self, request, id):
         campaign = get_object_or_404(AdvertisingCampaign, id=id)
@@ -7693,7 +7829,7 @@ class AdminAdvertisingCampaignTerminateView(views.APIView):
     Admin force-terminates an advertising campaign and triggers appropriate refund.
     POST /api/v1/marketplace/advertising/admin/campaigns/<uuid:id>/terminate/
     """
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [IsPlatformStaff, HasAnyPermission('advertising.review', 'advertising.manage')]
 
     def post(self, request, id):
         campaign = get_object_or_404(AdvertisingCampaign, id=id)
@@ -7721,7 +7857,7 @@ class AdminAdvertisingOverviewView(views.APIView):
     Admin dashboard metrics for sponsored listings and advertising revenue.
     GET /api/v1/marketplace/advertising/admin/overview/
     """
-    permission_classes = [IsPlatformStaff]
+    permission_classes = [IsPlatformStaff, HasAnyPermission('advertising.review', 'advertising.manage')]
 
     def get(self, request):
         total_campaigns = AdvertisingCampaign.objects.count()

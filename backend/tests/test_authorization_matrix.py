@@ -301,7 +301,15 @@ def test_matrix_allowed_sets_match_seeded_permissions():
     # Explicit seeded facts relied on by the matrix.
     fin = set(StaffRole.objects.get(code='FINANCE_OFFICER').role_permissions.values_list('permission__code', flat=True))
     dm = set(StaffRole.objects.get(code='DISPUTE_MANAGER').role_permissions.values_list('permission__code', flat=True))
-    assert fin == {'finance.payout', 'order.refund'}
+    assert fin == {
+        'finance.payout',
+        'order.refund',
+        'fi.finance_enquiry.manage',
+        'fi.insurance_enquiry.manage',
+        'fi.partner.manage',
+        'fi.referral.dispatch',
+        'fi.quote.record',
+    }
     assert dm == {'dispute.manage', 'order.refund'}
     support = set(StaffRole.objects.get(code='SUPPORT_AGENT').role_permissions.values_list('permission__code', flat=True))
     assert support == {'support.ticket.manage'}  # D1

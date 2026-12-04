@@ -206,13 +206,25 @@ class WorkshopDepositPaymentService:
         if not quotation.requires_deposit:
             raise DjangoValidationError("This quotation does not require a deposit payment.")
 
-        # Validate matching active order session if razorpay_order_id provided
+        # Validate matching active order/session reference if provided
         client_order_id = (
             payload.get('razorpay_order_id')
-            or payload.get('payment_intent_id')
-            or payload.get('stripe_payment_intent_id')
+            or payload.get('provider_order_id')
+            or payload.get('session_id')
+            or payload.get('checkout_session_id')
+            or (
+                payload.get('payment_intent_id')
+                if str(payload.get('payment_intent_id', '')).startswith('cs_')
+                else ''
+            )
             or ''
         ).strip()
+        if not client_order_id and not str(quotation.deposit_order_id or '').startswith('cs_'):
+            client_order_id = (
+                payload.get('payment_intent_id')
+                or payload.get('stripe_payment_intent_id')
+                or ''
+            ).strip()
 
         if quotation.deposit_order_id and client_order_id and quotation.deposit_order_id != client_order_id:
             raise DjangoValidationError(

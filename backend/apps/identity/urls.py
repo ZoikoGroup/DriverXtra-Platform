@@ -4,6 +4,9 @@ from .views import (
     LoginView,
     LogoutView,
     UserProfileView,
+    DeliveryAddressListCreateView,
+    DeliveryAddressDetailView,
+    DeliveryAddressSetDefaultView,
     VerifyEmailView,
     ResendVerificationView,
     PasswordResetRequestView,
@@ -11,11 +14,13 @@ from .views import (
     SwitchRoleView,
     MFAEnrolView,
     MFAVerifyView,
+    MFARecoveryCodesRegenerateView,
     StaffInviteView,
     StaffSetPasswordView,
     StaffTokenRefreshView,
     StaffMemberListView,
     StaffMemberDetailView,
+    StaffMfaResetView,
     StaffRoleListView,
     StaffMetricsView,
     StaffInvitationListView,
@@ -41,6 +46,7 @@ from .admin_management_views import (
     AdminBuyerStatusView,
     AdminOrderMonitoringListView,
 )
+from apps.marketplace.partner_portal_views import PartnerAcceptInviteView
 
 urlpatterns = [
     # Auth endpoints
@@ -55,7 +61,9 @@ urlpatterns = [
     path('auth/switch-role/', SwitchRoleView.as_view(), name='auth-switch-role'),
     path('auth/mfa/enrol/', MFAEnrolView.as_view(), name='auth-mfa-enrol'),
     path('auth/mfa/verify/', MFAVerifyView.as_view(), name='auth-mfa-verify'),
+    path('auth/mfa/recovery-codes/regenerate/', MFARecoveryCodesRegenerateView.as_view(), name='auth-mfa-recovery-regenerate'),
     path('auth/staff/set-password/', StaffSetPasswordView.as_view(), name='auth-staff-set-password'),
+    path('auth/partner/accept-invite/', PartnerAcceptInviteView.as_view(), name='auth-partner-accept-invite'),
 
     # Admin endpoints & Staff Administration
     path('admin/staff/', StaffMemberListView.as_view(), name='admin-staff-list'),
@@ -65,6 +73,7 @@ urlpatterns = [
     path('admin/staff/invitations/<str:pk>/resend/', StaffInvitationResendView.as_view(), name='admin-staff-invitation-resend'),
     path('admin/staff/invitations/<str:pk>/revoke/', StaffInvitationRevokeView.as_view(), name='admin-staff-invitation-revoke'),
     path('admin/staff/invite/', StaffInviteView.as_view(), name='admin-staff-invite'),
+    path('admin/staff/<str:pk>/mfa/reset/', StaffMfaResetView.as_view(), name='admin-staff-mfa-reset'),
     path('admin/staff/<str:pk>/', StaffMemberDetailView.as_view(), name='admin-staff-detail'),
 
     # Maker-Checker Dual Authorization Approvals
@@ -90,4 +99,7 @@ urlpatterns = [
 
     # User profile endpoints
     path('users/me/', UserProfileView.as_view(), name='user-profile-me'),
+    path('users/addresses/', DeliveryAddressListCreateView.as_view(), name='user-addresses-list-create'),
+    path('users/addresses/<uuid:id>/', DeliveryAddressDetailView.as_view(), name='user-addresses-detail'),
+    path('users/addresses/<uuid:id>/set-default/', DeliveryAddressSetDefaultView.as_view(), name='user-addresses-set-default'),
 ]

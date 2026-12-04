@@ -693,10 +693,14 @@ def test_stripe_deposit_session_and_verification_gbp(gb_booking, owner_user, buy
     assert session["currency"] == "GBP"
     assert session["amount_minor"] == 2400  # £24.00 = 2400 pence
 
-    pi_id = session["provider_order_id"]
+    cs_id = session["provider_order_id"]
+    pi_id = session["payment_intent_id"]
+    assert cs_id.startswith("cs_")
+    assert pi_id.startswith("pi_")
 
-    # 2. Verify payment
+    # 2. Verify payment via Checkout Session / PaymentIntent
     v_res = buyer_client.post(f"/api/v1/workshops/quotations/{quote.id}/deposit/verify/", {
+        "session_id": cs_id,
         "payment_intent_id": pi_id,
         "amount": "24.00",
         "currency": "GBP",
@@ -706,6 +710,7 @@ def test_stripe_deposit_session_and_verification_gbp(gb_booking, owner_user, buy
     quote.refresh_from_db()
     assert quote.deposit_status == DepositStatusChoices.PAID
     assert quote.status == QuotationStatusChoices.ACCEPTED
+    assert quote.deposit_order_id == cs_id
     assert quote.deposit_transaction_id == pi_id
 
     gb_booking.refresh_from_db()

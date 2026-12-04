@@ -196,7 +196,14 @@ class VehicleServicePassportPdfView(views.APIView):
         )
 
         is_owner = vehicle.user_id == request.user.id
-        is_staff = request.user.is_staff or request.user.is_superuser
+        is_staff = bool(
+            getattr(request.user, 'is_effective_admin', False)
+            or (
+                getattr(request.user, 'is_platform_staff', False)
+                and hasattr(request.user, 'has_permission')
+                and request.user.has_permission('workshop.oversight')
+            )
+        )
         is_servicing_workshop = False
 
         if not is_owner and not is_staff:
