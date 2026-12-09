@@ -372,7 +372,13 @@ class RazorpayPaymentProvider(BasePaymentProvider):
 
         # 6. Authoritative API verification with Razorpay when configured and not in isolated unit tests
         is_mock_payment_id = razorpay_payment_id.startswith(('pay_mock_', 'pay_test_', 'pay_sim_'))
-        if self.is_configured and not getattr(settings, 'IS_TESTING', False) and not is_mock_payment_id:
+        # Mock payment prefixes may only skip live API verification in safe test environments.
+        allow_mock_shortcut = is_mock_payment_id and (self.test_mode or getattr(settings, 'IS_TESTING', False))
+
+        if not self.is_configured and not self.test_mode and not getattr(settings, 'IS_TESTING', False):
+            return False, "Production Razorpay verification requires valid Razorpay API credentials.", {}
+
+        if self.is_configured and not getattr(settings, 'IS_TESTING', False) and not allow_mock_shortcut:
             fetch_url = f"{self.api_url}/payments/{razorpay_payment_id}"
             auth_str = f"{self.key_id}:{self.key_secret}"
             auth_header = base64.b64encode(auth_str.encode('utf-8')).decode('ascii')
@@ -409,9 +415,13 @@ class RazorpayPaymentProvider(BasePaymentProvider):
                         }
             except urllib.error.HTTPError as http_err:
                 err_text = http_err.read().decode('utf-8', errors='replace')
-                logger.warning("Razorpay Payments API check HTTP %s: %s (relying on verified HMAC signature)", http_err.code, err_text)
+                logger.error("Razorpay Payments API verification failed HTTP %s: %s", http_err.code, err_text)
+                return False, f"Razorpay Payments API verification failed (HTTP {http_err.code}).", {
+                    "http_code": http_err.code,
+                }
             except Exception as exc:
-                logger.warning("Could not connect to Razorpay Payments API: %s (relying on verified HMAC signature)", str(exc))
+                logger.error("Failed to connect to Razorpay Payments API for verification: %s", str(exc))
+                return False, f"Failed to verify payment with Razorpay API: {str(exc)}", {}
 
         return True, razorpay_payment_id, extra_details
 
@@ -427,11 +437,21 @@ class RazorpayPaymentProvider(BasePaymentProvider):
         normalized_headers = {k.lower(): v for k, v in headers.items()}
         signature = normalized_headers.get('x-razorpay-signature', '').strip()
 
+        clean_wh_secret = (self.webhook_secret or '').strip()
+        is_placeholder_wh = (
+            not clean_wh_secret
+            or clean_wh_secret.lower() in ('rzp_test_webhook_secret', 'test_webhook_secret', 'placeholder')
+            or 'placeholder' in clean_wh_secret.lower()
+            or 'replace' in clean_wh_secret.lower()
+        )
+        if is_placeholder_wh and not self.test_mode and not getattr(settings, 'IS_TESTING', False):
+            return False, None, None, {"error": "Razorpay webhook secret is not configured securely."}
+
         if not signature:
             return False, None, None, {"error": "Missing X-Razorpay-Signature header."}
 
         generated = hmac.new(
-            self.webhook_secret.encode('utf-8'),
+            clean_wh_secret.encode('utf-8'),
             request_body,
             hashlib.sha256,
         ).hexdigest()

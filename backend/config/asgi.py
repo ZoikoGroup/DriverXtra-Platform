@@ -13,6 +13,7 @@ from channels.routing import ProtocolTypeRouter, URLRouter
 from channels.security.websocket import AllowedHostsOriginValidator
 from apps.workshops.middleware import JWTAuthMiddlewareStack
 import apps.workshops.routing
+import apps.notifications.routing
 
 application = ProtocolTypeRouter({
     "http": django_asgi_app,
@@ -20,6 +21,7 @@ application = ProtocolTypeRouter({
         JWTAuthMiddlewareStack(
             URLRouter(
                 apps.workshops.routing.websocket_urlpatterns
+                + apps.notifications.routing.websocket_urlpatterns
             )
         )
     ),

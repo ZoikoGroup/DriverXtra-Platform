@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useId } from "react";
+import React, { useState, useEffect, useCallback, useId, useRef } from "react";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
 import {
   api,
@@ -27,8 +27,13 @@ import {
   ChevronRight,
 } from "lucide-react";
 
-export default function CustomerSupportTicketsView() {
+export default function CustomerSupportTicketsView({
+  initialTicketId,
+}: {
+  initialTicketId?: string;
+} = {}) {
   const { user } = useAuth();
+  const lastHandledTicketIdRef = useRef<string | null>(null);
 
   const [tickets, setTickets] = useState<SupportTicketSummary[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
@@ -99,7 +104,7 @@ export default function CustomerSupportTicketsView() {
   }, [loadTickets]);
 
   // 2. Load Ticket Detail
-  const openTicketDetail = async (identifier: string) => {
+  const openTicketDetail = useCallback(async (identifier: string) => {
     setSelectedTicketId(identifier);
     setIsDetailLoading(true);
     setActionError(null);
@@ -111,7 +116,15 @@ export default function CustomerSupportTicketsView() {
     } finally {
       setIsDetailLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!initialTicketId || lastHandledTicketIdRef.current === initialTicketId) return;
+    lastHandledTicketIdRef.current = initialTicketId;
+    queueMicrotask(() => {
+      void openTicketDetail(initialTicketId);
+    });
+  }, [initialTicketId, openTicketDetail]);
 
   const closeTicketDetail = () => {
     setSelectedTicketId(null);

@@ -115,7 +115,11 @@ class OrganisationMemberListCreateView(generics.GenericAPIView):
             )
 
         corr_id = getattr(request, 'correlation_id', '')
-        membership = organisation.add_member(user=target_user, role=role_to_assign)
+        membership = organisation.add_member(
+            user=target_user,
+            role=role_to_assign,
+            actor_id=request.user.id,
+        )
         record_audit_entry(
             event_type="org.member.added",
             action="org:member.add",

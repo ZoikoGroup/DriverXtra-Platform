@@ -11,6 +11,7 @@ from datetime import timedelta
 from decimal import Decimal
 
 from dotenv import load_dotenv
+from common.security import is_placeholder_secret, validate_secret_key_for_runtime
 
 
 # =========================================================
@@ -53,15 +54,32 @@ def _env_int(name: str, default: int) -> int:
 
 SECRET_KEY = os.getenv("SECRET_KEY", "").strip()
 
-if not SECRET_KEY:
-    raise ValueError(
-        "SECRET_KEY must be configured in the .env file or environment."
-    )
-
 # Secure default: DEBUG is off unless explicitly enabled (e.g. DEBUG=True in a local .env).
 # With DEBUG off, Django's static() helper in config/urls.py does not serve MEDIA_ROOT.
 DEBUG = os.getenv("DEBUG", "False").lower() in ("true", "1", "yes")
 IS_TESTING = "pytest" in sys.modules or "test" in sys.argv or os.getenv("IS_TESTING", "False").lower() in ("true", "1", "yes")
+
+validate_secret_key_for_runtime(SECRET_KEY, debug=DEBUG, is_testing=IS_TESTING)
+
+# Production HTTPS, cookie, and browser transport security hardening.
+_IS_PRODUCTION_RUNTIME = not DEBUG and not IS_TESTING
+SECURE_PROXY_SSL_HEADER = (
+    ("HTTP_X_FORWARDED_PROTO", "https")
+    if _env_bool("SECURE_PROXY_SSL_HEADER_ENABLED", _IS_PRODUCTION_RUNTIME)
+    else None
+)
+SECURE_SSL_REDIRECT = _env_bool("SECURE_SSL_REDIRECT", _IS_PRODUCTION_RUNTIME)
+SESSION_COOKIE_SECURE = _env_bool("SESSION_COOKIE_SECURE", _IS_PRODUCTION_RUNTIME)
+CSRF_COOKIE_SECURE = _env_bool("CSRF_COOKIE_SECURE", _IS_PRODUCTION_RUNTIME)
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = _env_str("SESSION_COOKIE_SAMESITE", "Lax")
+CSRF_COOKIE_SAMESITE = _env_str("CSRF_COOKIE_SAMESITE", "Lax")
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = "DENY"
+SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
+SECURE_HSTS_SECONDS = _env_int("SECURE_HSTS_SECONDS", 31536000 if _IS_PRODUCTION_RUNTIME else 0)
+SECURE_HSTS_INCLUDE_SUBDOMAINS = _env_bool("SECURE_HSTS_INCLUDE_SUBDOMAINS", _IS_PRODUCTION_RUNTIME)
+SECURE_HSTS_PRELOAD = _env_bool("SECURE_HSTS_PRELOAD", False)
 
 ALLOWED_HOSTS = [
     host.strip()
@@ -374,6 +392,16 @@ CORS_ALLOW_HEADERS = (
     "x-idempotency-key",
 )
 
+CSRF_TRUSTED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("CSRF_TRUSTED_ORIGINS", "").split(",")
+    if origin.strip()
+] or (
+    [o for o in CORS_ALLOWED_ORIGINS if o.startswith(("https://", "http://"))]
+    if _IS_PRODUCTION_RUNTIME
+    else []
+)
+
 
 # =========================================================
 # EMAIL & NOTIFICATION CONFIGURATION
@@ -400,6 +428,7 @@ EMAIL_TIMEOUT = _env_int("EMAIL_TIMEOUT", 20)
 # Notifications: in-app notifications are always created; emails are opt-in.
 NOTIFICATIONS_EMAIL_ENABLED = _env_bool("NOTIFICATIONS_EMAIL_ENABLED", False)
 NOTIFICATIONS_EMAIL_MAX_ATTEMPTS = _env_int("NOTIFICATIONS_EMAIL_MAX_ATTEMPTS", 5)
+NOTIFICATIONS_REALTIME_ENABLED = _env_bool("NOTIFICATIONS_REALTIME_ENABLED", not IS_TESTING)
 
 # =========================================================
 # CUSTOMER SUPPORT & TICKETING CONFIGURATION
@@ -444,21 +473,31 @@ PRICE_OUTLIER_THRESHOLD = Decimal(os.getenv("PRICE_OUTLIER_THRESHOLD", "0.5"))
 # PAYMENT GATEWAY & CASH ON DELIVERY (COD) CONFIGURATION
 # =========================================================
 
-# Payment test mode is explicitly opt-in (defaults to False in production).
-# Only permitted in development (DEBUG=True) or automated testing (IS_TESTING=True).
-PAYMENT_TEST_MODE = os.getenv("PAYMENT_TEST_MODE", "True" if (DEBUG or IS_TESTING) else "False").lower() in ("true", "1", "yes")
+# Payment test mode is explicitly opt-in and strictly forbidden outside DEBUG or IS_TESTING.
+PAYMENT_TEST_MODE = (DEBUG or IS_TESTING) and (
+    os.getenv("PAYMENT_TEST_MODE", "True" if (DEBUG or IS_TESTING) else "False").lower() in ("true", "1", "yes")
+)
+
+
+def _gateway_setting(env_name: str, dev_default: str) -> str:
+    raw = os.getenv(env_name, dev_default if (DEBUG or IS_TESTING) else "").strip()
+    if _IS_PRODUCTION_RUNTIME and is_placeholder_secret(raw):
+        return ""
+    return raw
+
 
 # Razorpay (India / INR)
-RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "rzp_test_placeholder_key")
-RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "rzp_test_placeholder_secret")
-RAZORPAY_WEBHOOK_SECRET = os.getenv("RAZORPAY_WEBHOOK_SECRET", "rzp_test_webhook_secret")
+RAZORPAY_KEY_ID = _gateway_setting("RAZORPAY_KEY_ID", "rzp_test_placeholder_key")
+RAZORPAY_KEY_SECRET = _gateway_setting("RAZORPAY_KEY_SECRET", "rzp_test_placeholder_secret")
+RAZORPAY_WEBHOOK_SECRET = _gateway_setting("RAZORPAY_WEBHOOK_SECRET", "rzp_test_webhook_secret")
 RAZORPAY_API_URL = os.getenv("RAZORPAY_API_URL", "https://api.razorpay.com/v1")
 PAYMENT_EXPIRY_MINUTES = int(os.getenv("PAYMENT_EXPIRY_MINUTES", "30"))
 
 # Stripe (UK / GBP & International Cards)
-STRIPE_PUBLISHABLE_KEY = os.getenv("STRIPE_PUBLISHABLE_KEY", "pk_test_placeholder_key")
-STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "sk_test_placeholder_secret")
-STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "whsec_test_placeholder_secret")
+STRIPE_PUBLISHABLE_KEY = _gateway_setting("STRIPE_PUBLISHABLE_KEY", "pk_test_placeholder_key")
+STRIPE_SECRET_KEY = _gateway_setting("STRIPE_SECRET_KEY", "sk_test_placeholder_secret")
+STRIPE_WEBHOOK_SECRET = _gateway_setting("STRIPE_WEBHOOK_SECRET", "whsec_test_placeholder_secret")
+STRIPE_WEBHOOK_TOLERANCE_SECONDS = _env_int("STRIPE_WEBHOOK_TOLERANCE_SECONDS", 300)
 
 # Advertising Payment Gates (Disabled until formal tax and accounting signoff)
 LIVE_ADVERTISING_PAYMENTS_ENABLED = os.getenv("LIVE_ADVERTISING_PAYMENTS_ENABLED", "False").lower() in ("true", "1", "yes")
@@ -568,6 +607,36 @@ CELERY_BEAT_SCHEDULE = {
     'aggregate-campaign-daily-metrics': {
         'task': 'apps.marketplace.tasks.aggregate_campaign_daily_metrics_task',
         'schedule': 1800.0,  # every 30 minutes
+    },
+}
+
+# =========================================================
+# LOGGING & SENSITIVE DATA REDACTION
+# =========================================================
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "filters": {
+        "redact_sensitive": {
+            "()": "common.security.SensitiveDataRedactionFilter",
+        },
+    },
+    "formatters": {
+        "standard": {
+            "format": "[%(asctime)s] %(levelname)s %(name)s: %(message)s",
+        },
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "filters": ["redact_sensitive"],
+            "formatter": "standard",
+        },
+    },
+    "root": {
+        "handlers": ["console"],
+        "level": _env_str("LOG_LEVEL", "INFO"),
     },
 }
 

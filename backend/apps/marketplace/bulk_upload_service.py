@@ -48,8 +48,13 @@ from apps.marketplace.services import (
     record_audit_entry,
 )
 from apps.notifications.services import create_notification
+from platform_core.audit.models import AuditLog
 
 logger = logging.getLogger(__name__)
+
+
+def _bulk_upload_job_link(job_id) -> str:
+    return f"/platform?tab=seller_inventory&subtab=bulk_upload&job_id={job_id}"
 
 # Maximum file size allowed for bulk uploads: 15 MB
 MAX_BULK_UPLOAD_FILE_SIZE_BYTES = 15 * 1024 * 1024
@@ -961,18 +966,52 @@ class BulkUploadProcessor:
 
     def _record_audit_and_notification(self, final_status: str):
         """Writes audit entry and dispatches notification to seller."""
+        if final_status == BulkUploadStatusChoices.COMPLETED:
+            event_type = "marketplace.bulk_upload.completed"
+            title = f"Bulk Upload Completed ({self.job.successful_rows}/{self.job.total_rows} items)"
+            msg = (
+                f"Your {self.job.get_upload_type_display()} import completed successfully. "
+                f"Imported: {self.job.successful_rows}, Skipped duplicates: {self.job.duplicate_rows}."
+            )
+        elif final_status == BulkUploadStatusChoices.PARTIALLY_FAILED:
+            event_type = "marketplace.bulk_upload.partial"
+            title = (
+                f"Bulk Upload Partially Completed "
+                f"({self.job.successful_rows} imported, {self.job.failed_rows} failed)"
+            )
+            msg = (
+                f"Your {self.job.get_upload_type_display()} import partially completed. "
+                f"Successfully imported: {self.job.successful_rows}, "
+                f"Failed: {self.job.failed_rows}, "
+                f"Skipped duplicates: {self.job.duplicate_rows}."
+            )
+        else:
+            event_type = "marketplace.bulk_upload.failed"
+            title = f"Bulk Upload Failed ({self.job.get_upload_type_display()})"
+            error_note = (self.job.error_summary or "").strip()
+            msg = (
+                f"Your {self.job.get_upload_type_display()} import failed"
+                + (f": {error_note}" if error_note else (
+                    f" ({self.job.failed_rows} row errors, 0 items imported)."
+                ))
+            )
+
         audit_entry = record_audit_entry(
-            event_type="marketplace.bulk_upload.completed",
+            event_type=event_type,
             action="bulk_upload:process",
             resource_type="BulkUploadJob",
             resource_id=str(self.job.id),
             actor_id=getattr(self.job.seller, 'id', None),
             operating_org_id=self.job.organisation_id,
-            status="SUCCESS" if final_status == BulkUploadStatusChoices.COMPLETED else "PARTIAL",
+            status=AuditLog.STATUS_ALLOWED,
             metadata={
                 "job_id": str(self.job.id),
                 "upload_type": self.job.upload_type,
                 "status": final_status,
+                "outcome": (
+                    "SUCCESS" if final_status == BulkUploadStatusChoices.COMPLETED
+                    else ("PARTIAL" if final_status == BulkUploadStatusChoices.PARTIALLY_FAILED else "FAILED")
+                ),
                 "total_rows": self.job.total_rows,
                 "successful_rows": self.job.successful_rows,
                 "failed_rows": self.job.failed_rows,
@@ -980,26 +1019,17 @@ class BulkUploadProcessor:
             },
         )
 
-        if self.job.seller:
-            title = (
-                f"Bulk Upload Completed ({self.job.successful_rows}/{self.job.total_rows} items)"
-                if final_status == BulkUploadStatusChoices.COMPLETED
-                else f"Bulk Upload Completed with Errors ({self.job.failed_rows} failures)"
-            )
-            msg = (
-                f"Your {self.job.get_upload_type_display()} import has finished. "
-                f"Successfully imported: {self.job.successful_rows}, "
-                f"Failed: {self.job.failed_rows}, "
-                f"Skipped duplicates: {self.job.duplicate_rows}."
-            )
+        if self.job.seller and getattr(self.job.seller, "is_active", False):
             try:
                 create_notification(
                     recipient=self.job.seller,
                     audit_entry=audit_entry,
                     title=title,
                     message=msg,
+                    link=_bulk_upload_job_link(self.job.id),
                     resource_type="BulkUploadJob",
                     resource_id=str(self.job.id),
+                    event_type=event_type,
                 )
             except Exception as notif_err:
                 logger.warning("Could not dispatch notification for job %s: %s", self.job.id, notif_err)
@@ -1570,6 +1600,35 @@ class ZipArchiveImageProcessor:
             error_code=error_code,
             error_message=error_message,
         )
+        audit_entry = record_audit_entry(
+            event_type="marketplace.bulk_upload.images_failed",
+            action="bulk_upload:images_process",
+            resource_type="BulkUploadJob",
+            resource_id=str(self.job.id),
+            actor_id=getattr(self.job.seller, 'id', None),
+            operating_org_id=self.job.organisation_id,
+            status=AuditLog.STATUS_ALLOWED,
+            metadata={
+                "job_id": str(self.job.id),
+                "image_status": BulkUploadImageStatusChoices.FAILED,
+                "error_code": error_code,
+                "error_message": error_message,
+            },
+        )
+        if self.job.seller and getattr(self.job.seller, "is_active", False):
+            try:
+                create_notification(
+                    recipient=self.job.seller,
+                    audit_entry=audit_entry,
+                    title="Bulk Image Archive Failed",
+                    message=f"Image archive processing failed for job: {error_message}",
+                    link=_bulk_upload_job_link(self.job.id),
+                    resource_type="BulkUploadJob",
+                    resource_id=str(self.job.id),
+                    event_type="marketplace.bulk_upload.images_failed",
+                )
+            except Exception as notif_err:
+                logger.warning("Could not dispatch archive failure notification for job %s: %s", self.job.id, notif_err)
 
     def _conclude_image_processing(self, total: int, processed: int, matched: int, unmatched: int, failed: int):
         if failed > 0 and matched > 0:
@@ -1592,17 +1651,31 @@ class ZipArchiveImageProcessor:
             failed_images=failed,
         )
         self.job.refresh_from_db()
-        record_audit_entry(
-            event_type="marketplace.bulk_upload.images_processed",
+        if st == BulkUploadImageStatusChoices.COMPLETED:
+            img_event = "marketplace.bulk_upload.images_processed"
+            img_title = f"Bulk Images Processed ({matched}/{total} matched)"
+        elif st == BulkUploadImageStatusChoices.PARTIALLY_FAILED:
+            img_event = "marketplace.bulk_upload.images_partial"
+            img_title = f"Bulk Images Partially Processed ({matched}/{total} matched)"
+        else:
+            img_event = "marketplace.bulk_upload.images_failed"
+            img_title = "Bulk Image Processing Failed"
+
+        audit_entry = record_audit_entry(
+            event_type=img_event,
             action="bulk_upload:images_process",
             resource_type="BulkUploadJob",
             resource_id=str(self.job.id),
             actor_id=getattr(self.job.seller, 'id', None),
             operating_org_id=self.job.organisation_id,
-            status="SUCCESS" if st == BulkUploadImageStatusChoices.COMPLETED else "PARTIAL",
+            status=AuditLog.STATUS_ALLOWED,
             metadata={
                 "job_id": str(self.job.id),
                 "image_status": st,
+                "outcome": (
+                    "SUCCESS" if st == BulkUploadImageStatusChoices.COMPLETED
+                    else ("PARTIAL" if st == BulkUploadImageStatusChoices.PARTIALLY_FAILED else "FAILED")
+                ),
                 "total_images": total,
                 "processed_images": processed,
                 "matched_images": matched,
@@ -1610,6 +1683,27 @@ class ZipArchiveImageProcessor:
                 "failed_images": failed,
             },
         )
+        if (
+            st != BulkUploadImageStatusChoices.COMPLETED
+            and self.job.seller
+            and getattr(self.job.seller, "is_active", False)
+        ):
+            try:
+                create_notification(
+                    recipient=self.job.seller,
+                    audit_entry=audit_entry,
+                    title=img_title,
+                    message=(
+                        f"Image processing finished with status {st}. "
+                        f"Matched: {matched}, Unmatched: {unmatched}, Failed: {failed}."
+                    ),
+                    link=_bulk_upload_job_link(self.job.id),
+                    resource_type="BulkUploadJob",
+                    resource_id=str(self.job.id),
+                    event_type=img_event,
+                )
+            except Exception as notif_err:
+                logger.warning("Could not dispatch image processing notification for job %s: %s", self.job.id, notif_err)
 
 
 def generate_image_error_csv(job: BulkUploadJob) -> str:

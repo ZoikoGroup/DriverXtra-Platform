@@ -1010,21 +1010,43 @@ class TestPaymentSecurityHardeningAndWebhookSettlement:
         order.refresh_from_db()
         assert order.payment_status == PaymentStatusChoices.PENDING
 
-        # 2. Authentic HMAC-SHA256 signature calculated with server secret
+        # 2. Authentic HMAC-SHA256 signature + confirmed Razorpay Payments API response
+        import io
+        from unittest.mock import patch
+
         secret = getattr(settings, 'RAZORPAY_KEY_SECRET', 'rzp_test_placeholder_secret')
         pay_id = "pay_real_sig_123"
         msg = f"{order.payment_reference}|{pay_id}".encode('utf-8')
         valid_sig = hmac.new(secret.encode('utf-8'), msg, hashlib.sha256).hexdigest()
 
-        good_res = buyer_auth_client.post(
-            f"/api/v1/marketplace/orders/{order_id}/payment/verify/",
-            {
-                "razorpay_order_id": order.payment_reference,
-                "razorpay_payment_id": pay_id,
-                "razorpay_signature": valid_sig,
-            },
-            format="json",
-        )
+        class _FakeRzpResp:
+            def __init__(self, payload_bytes):
+                self._buf = io.BytesIO(payload_bytes)
+            def read(self):
+                return self._buf.read()
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        rzp_api_payload = json.dumps({
+            "id": pay_id,
+            "order_id": order.payment_reference,
+            "amount": int(order.total_amount * 100),
+            "currency": "INR",
+            "status": "captured",
+        }).encode("utf-8")
+
+        with patch("urllib.request.urlopen", return_value=_FakeRzpResp(rzp_api_payload)):
+            good_res = buyer_auth_client.post(
+                f"/api/v1/marketplace/orders/{order_id}/payment/verify/",
+                {
+                    "razorpay_order_id": order.payment_reference,
+                    "razorpay_payment_id": pay_id,
+                    "razorpay_signature": valid_sig,
+                },
+                format="json",
+            )
         assert good_res.status_code == status.HTTP_200_OK
         order.refresh_from_db()
         assert order.payment_status == PaymentStatusChoices.PAID
@@ -1037,6 +1059,7 @@ class TestPaymentSecurityHardeningAndWebhookSettlement:
         monkeypatch.setattr(settings, 'DEBUG', False)
         monkeypatch.setattr(settings, 'IS_TESTING', False)
         monkeypatch.setattr(settings, 'PAYMENT_TEST_MODE', True)
+        monkeypatch.setattr(settings, 'STRIPE_WEBHOOK_SECRET', 'whsec_prod_configured_secret_123456')
 
         provider = StripePaymentProvider()
         assert provider.test_mode is False, "Stripe provider must enforce test_mode=False in production"

@@ -48,7 +48,13 @@ export default function AdminOverviewView({ onNavigateTab }: AdminOverviewViewPr
   }, []);
 
   useEffect(() => {
-    loadMetrics();
+    let ignore = false;
+    Promise.resolve().then(() => {
+      if (!ignore) void loadMetrics();
+    });
+    return () => {
+      ignore = true;
+    };
   }, [loadMetrics]);
 
   if (loading && !data) {

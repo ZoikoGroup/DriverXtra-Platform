@@ -276,7 +276,7 @@ class TestPlatformVerifiedServiceRecords:
             VehicleServiceHistoryService.create_verified_record_for_work_order(work_order=work_order)
         assert "Cannot generate verified service history for an uncompleted Work Order" in str(exc.value)
 
-    def test_cancelled_work_order_does_not_create_service_record(self, workshop_profile, buyer_user, garage_vehicle, tech_user):
+    def test_cancelled_work_order_does_not_create_service_record(self, workshop_profile, buyer_user, garage_vehicle, owner_user):
         """Verifies cancelling a Work Order transitions cleanly without creating service history."""
         booking = WorkshopBooking.objects.create(
             workshop=workshop_profile,
@@ -307,7 +307,7 @@ class TestPlatformVerifiedServiceRecords:
         WorkOrderService.update_status(
             work_order=work_order,
             new_status=WorkOrderStatusChoices.CANCELLED,
-            actor=tech_user,
+            actor=owner_user,
             cancellation_reason="Customer cancelled appointment.",
         )
         assert not VehicleServiceRecord.objects.filter(work_order=work_order).exists()

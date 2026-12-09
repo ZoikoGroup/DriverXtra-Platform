@@ -38,6 +38,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
+import { resolveBuyerBookingDeepLink } from "@/lib/notification-navigation";
 import { WorkshopChatModal } from "./WorkshopChatModal";
 
 export type WorkshopDepositUIState =
@@ -132,9 +133,32 @@ function getDefaultBookingDate(): string {
   return d.toISOString().split("T")[0];
 }
 
-export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateToGarage?: () => void }) {
+export interface BuyerWorkshopsViewProps {
+  onNavigateToGarage?: () => void;
+  initialTab?: "browse" | "my_bookings";
+  initialBookingId?: string;
+  initialWorkOrderId?: string;
+  initialQuotationId?: string;
+  initialChangeOrderId?: string;
+  initialOpenChat?: boolean;
+}
+
+export default function BuyerWorkshopsView({
+  onNavigateToGarage,
+  initialTab,
+  initialBookingId,
+  initialWorkOrderId,
+  initialQuotationId,
+  initialChangeOrderId,
+  initialOpenChat,
+}: BuyerWorkshopsViewProps = {}) {
   const { user } = useAuth();
-  const [activeTab, setActiveTab] = useState<"browse" | "my_bookings">("browse");
+  const [activeTab, setActiveTab] = useState<"browse" | "my_bookings">(
+    initialTab || (initialBookingId || initialWorkOrderId || initialQuotationId || initialChangeOrderId ? "my_bookings" : "browse"),
+  );
+  const [focusedBookingId, setFocusedBookingId] = useState<string | null>(initialBookingId || null);
+  const [deepLinkNotice, setDeepLinkNotice] = useState<string | null>(null);
+  const lastOpenedChangeOrderIdRef = useRef<string | null>(null);
 
   // Workshop Browsing State
   const [workshops, setWorkshops] = useState<WorkshopProfilePublic[]>([]);
@@ -160,8 +184,13 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
 
   // My Bookings State
   const [myBookings, setMyBookings] = useState<WorkshopBooking[]>([]);
-  const [loadingBookings, setLoadingBookings] = useState(false);
+  const [loadingBookings, setLoadingBookings] = useState<boolean>(
+    Boolean(initialTab === "my_bookings" || initialBookingId || initialWorkOrderId || initialQuotationId || initialChangeOrderId)
+  );
+  const [hasLoadedBookings, setHasLoadedBookings] = useState(false);
+  const [bookingsError, setBookingsError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<string>("");
+  const bookingsRequestIdRef = useRef(0);
 
   // Quotation Response State
   const [respondingQuoteId, setRespondingQuoteId] = useState<string | null>(null);
@@ -278,9 +307,12 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
   };
 
   const fetchMyBookings = useCallback(async () => {
+    const reqId = ++bookingsRequestIdRef.current;
     setLoadingBookings(true);
+    setBookingsError(null);
     try {
       const res = await api.workshops.listMyBookings({ status: statusFilter || undefined });
+      if (reqId !== bookingsRequestIdRef.current) return;
       const bookings = res.results || [];
       setMyBookings(bookings);
       const coMap: Record<string, ChangeOrder[]> = {};
@@ -305,12 +337,19 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
           }
         })
       );
+      if (reqId !== bookingsRequestIdRef.current) return;
       setBookingChangeOrders(coMap);
       setWorkOrderSettlements(stMap);
+      setHasLoadedBookings(true);
     } catch (err) {
+      if (reqId !== bookingsRequestIdRef.current) return;
       console.error("Failed to load my bookings:", err);
+      setBookingsError(err instanceof Error ? err.message : "Failed to load your bookings. Please try again.");
+      setHasLoadedBookings(true);
     } finally {
-      setLoadingBookings(false);
+      if (reqId === bookingsRequestIdRef.current) {
+        setLoadingBookings(false);
+      }
     }
   }, [statusFilter]);
 
@@ -990,10 +1029,16 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
   useEffect(() => {
     if (activeTab === "my_bookings") {
       let ignore = false;
-      api.workshops
-        .listMyBookings({ status: statusFilter || undefined })
-        .then(async (res) => {
-          if (!ignore) {
+      const reqId = ++bookingsRequestIdRef.current;
+
+      queueMicrotask(() => {
+        if (ignore || reqId !== bookingsRequestIdRef.current) return;
+        setLoadingBookings(true);
+        setBookingsError(null);
+        api.workshops
+          .listMyBookings({ status: statusFilter || undefined })
+          .then(async (res) => {
+            if (ignore || reqId !== bookingsRequestIdRef.current) return;
             const bookings = res.results || [];
             setMyBookings(bookings);
             const coMap: Record<string, ChangeOrder[]> = {};
@@ -1009,21 +1054,88 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
                 }
               })
             );
-            if (!ignore) {
-              setBookingChangeOrders(coMap);
-              setLoadingBookings(false);
-            }
-          }
-        })
-        .catch((err) => {
-          console.error("Failed to load my bookings:", err);
-          if (!ignore) setLoadingBookings(false);
-        });
+            if (ignore || reqId !== bookingsRequestIdRef.current) return;
+            setBookingChangeOrders(coMap);
+            setHasLoadedBookings(true);
+            setLoadingBookings(false);
+          })
+          .catch((err) => {
+            if (ignore || reqId !== bookingsRequestIdRef.current) return;
+            console.error("Failed to load my bookings:", err);
+            setBookingsError(err instanceof Error ? err.message : "Failed to load your bookings. Please try again.");
+            setHasLoadedBookings(true);
+            setLoadingBookings(false);
+          });
+      });
       return () => {
         ignore = true;
       };
     }
   }, [activeTab, statusFilter]);
+
+  // Synchronize deep-link props into active tab & booking/chat focus
+  useEffect(() => {
+    const wantsBookingsTab = Boolean(
+      initialTab === "my_bookings" || initialBookingId || initialWorkOrderId || initialQuotationId || initialChangeOrderId,
+    );
+    if (!wantsBookingsTab) return;
+
+    queueMicrotask(() => {
+      setActiveTab("my_bookings");
+      if (statusFilter) {
+        setHasLoadedBookings(false);
+        setLoadingBookings(true);
+        setDeepLinkNotice(null);
+        setStatusFilter("");
+        return;
+      }
+
+      const resolution = resolveBuyerBookingDeepLink(myBookings, {
+        initialTab,
+        initialBookingId,
+        initialWorkOrderId,
+        initialQuotationId,
+        initialChangeOrderId,
+        initialOpenChat,
+        loadingBookings,
+        hasLoadedBookings,
+        bookingsError,
+      });
+
+      setDeepLinkNotice(resolution.deepLinkNotice);
+      if (resolution.status === "matched" && resolution.focusedBookingId) {
+        setFocusedBookingId(resolution.focusedBookingId);
+        if (resolution.openChatBooking) {
+          setTargetBookingForChat(resolution.openChatBooking);
+          setChatModalOpen(true);
+        }
+        if (
+          initialChangeOrderId &&
+          lastOpenedChangeOrderIdRef.current !== initialChangeOrderId
+        ) {
+          const bookingCos = bookingChangeOrders[resolution.focusedBookingId] || [];
+          const matchedCo = bookingCos.find((co) => co.id === initialChangeOrderId);
+          if (matchedCo) {
+            lastOpenedChangeOrderIdRef.current = initialChangeOrderId;
+            setActiveChangeOrderModal(matchedCo);
+          }
+        }
+      }
+    });
+  }, [
+    initialTab,
+    initialBookingId,
+    initialWorkOrderId,
+    initialQuotationId,
+    initialChangeOrderId,
+    initialOpenChat,
+    myBookings,
+    bookingChangeOrders,
+    loadingBookings,
+    hasLoadedBookings,
+    bookingsError,
+    statusFilter,
+  ]);
 
   const openBookingModal = (ws: WorkshopProfilePublic) => {
     setTargetWorkshop(ws);
@@ -1144,8 +1256,8 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
         res.refund_status === "SUCCEEDED"
           ? `Booking cancelled. Refund of ${res.currency || "GBP"} ${res.refunded_amount} issued successfully.`
           : res.refund_status === "PROCESSING_UNKNOWN" || res.refund_status === "PROCESSING"
-          ? `Booking cancelled. Refund is PROCESSING / awaiting gateway confirmation.`
-          : `Booking cancelled successfully.`
+            ? `Booking cancelled. Refund is PROCESSING / awaiting gateway confirmation.`
+            : `Booking cancelled successfully.`
       );
       fetchMyBookings();
     } catch (err: unknown) {
@@ -1228,21 +1340,19 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
         <div className="flex items-center gap-2 bg-slate-900 p-1.5 rounded-2xl border border-slate-800 self-start md:self-auto">
           <button
             onClick={() => setActiveTab("browse")}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all ${
-              activeTab === "browse"
-                ? "bg-amber-400 text-slate-950 shadow-sm"
-                : "text-slate-400 hover:text-white"
-            }`}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all ${activeTab === "browse"
+              ? "bg-amber-400 text-slate-950 shadow-sm"
+              : "text-slate-400 hover:text-white"
+              }`}
           >
             Find Workshops
           </button>
           <button
             onClick={() => setActiveTab("my_bookings")}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
-              activeTab === "my_bookings"
-                ? "bg-amber-400 text-slate-950 shadow-sm"
-                : "text-slate-400 hover:text-white"
-            }`}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${activeTab === "my_bookings"
+              ? "bg-amber-400 text-slate-950 shadow-sm"
+              : "text-slate-400 hover:text-white"
+              }`}
           >
             <span>My Bookings</span>
             {myBookings.length > 0 && (
@@ -1253,6 +1363,18 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
           </button>
         </div>
       </div>
+
+      {deepLinkNotice && (
+        <div className="p-4 bg-amber-50 border border-amber-200 text-amber-900 rounded-2xl text-xs font-semibold flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>{deepLinkNotice}</span>
+          </div>
+          <button type="button" onClick={() => setDeepLinkNotice(null)} className="text-amber-700 hover:text-amber-950 font-bold">
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {actionSuccessMessage && (
         <div className="p-4 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-2xl text-xs font-bold flex items-center gap-2">
@@ -1405,11 +1527,10 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
               <button
                 key={st}
                 onClick={() => setStatusFilter(st)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-all border ${
-                  statusFilter === st
-                    ? "bg-slate-950 text-white border-slate-950"
-                    : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
-                }`}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-all border ${statusFilter === st
+                  ? "bg-slate-950 text-white border-slate-950"
+                  : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
+                  }`}
               >
                 {st === "" ? "All Bookings" : st.replace("_", " ")}
               </button>
@@ -1420,6 +1541,20 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
             <div className="p-12 text-center text-xs text-slate-500 bg-white rounded-2xl border border-slate-200">
               <RefreshCw className="w-6 h-6 animate-spin mx-auto text-amber-500 mb-2" />
               <span>Loading your booking history...</span>
+            </div>
+          ) : bookingsError ? (
+            <div className="p-6 bg-rose-50 border border-rose-200 text-rose-900 rounded-2xl text-xs flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span className="font-semibold">{bookingsError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void fetchMyBookings()}
+                className="px-3 py-1.5 rounded-xl bg-rose-600 text-white font-bold hover:bg-rose-700 transition"
+              >
+                Retry
+              </button>
             </div>
           ) : myBookings.length === 0 ? (
             <div className="p-12 text-center bg-white rounded-2xl border border-slate-200 space-y-3">
@@ -1440,7 +1575,11 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
               {myBookings.map((bk) => (
                 <div
                   key={bk.id}
-                  className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-4"
+                  data-booking-id={bk.id}
+                  className={`bg-white rounded-2xl border shadow-sm p-6 space-y-4 transition-all ${focusedBookingId === bk.id
+                    ? "border-amber-500 ring-2 ring-amber-400/40"
+                    : "border-slate-200"
+                    }`}
                 >
                   {/* Top Line */}
                   <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-3 border-b border-slate-100">
@@ -1591,11 +1730,10 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
                               >
                                 <div className="flex items-center gap-2">
                                   <span
-                                    className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
-                                      co.status === "APPROVED"
-                                        ? "bg-emerald-100 text-emerald-800"
-                                        : "bg-rose-100 text-rose-800"
-                                    }`}
+                                    className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${co.status === "APPROVED"
+                                      ? "bg-emerald-100 text-emerald-800"
+                                      : "bg-rose-100 text-rose-800"
+                                      }`}
                                   >
                                     {co.status === "APPROVED" ? "Authorized" : "Declined"}
                                   </span>
@@ -1615,7 +1753,7 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
                     </div>
                   )}
 
-                                    {/* Quotation Review Card (If Quotation Available) */}
+                  {/* Quotation Review Card (If Quotation Available) */}
                   {bk.active_quotation && (
                     <div className="p-5 rounded-2xl bg-gradient-to-br from-slate-900 to-purple-950 text-white space-y-4 shadow-sm border border-slate-800">
                       <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 pb-3 border-b border-white/10">
@@ -1757,23 +1895,22 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
                               <div className="flex justify-between text-[11px] text-slate-400 pt-0.5">
                                 <span>Deposit Status:</span>
                                 <span
-                                  className={`font-black uppercase tracking-wider ${
-                                    bk.active_quotation.deposit_status === "PAID"
-                                      ? "text-emerald-400"
-                                      : bk.active_quotation.deposit_status === "FAILED"
+                                  className={`font-black uppercase tracking-wider ${bk.active_quotation.deposit_status === "PAID"
+                                    ? "text-emerald-400"
+                                    : bk.active_quotation.deposit_status === "FAILED"
                                       ? "text-rose-400"
                                       : bk.active_quotation.deposit_status === "PROCESSING"
-                                      ? "text-sky-400"
-                                      : "text-amber-400"
-                                  }`}
+                                        ? "text-sky-400"
+                                        : "text-amber-400"
+                                    }`}
                                 >
                                   {bk.active_quotation.deposit_status === "PAID"
                                     ? "PAID AND VERIFIED"
                                     : bk.active_quotation.deposit_status === "PROCESSING"
-                                    ? "PROCESSING"
-                                    : bk.active_quotation.deposit_status === "FAILED"
-                                    ? "PAYMENT FAILED"
-                                    : "PAYMENT REQUIRED"}
+                                      ? "PROCESSING"
+                                      : bk.active_quotation.deposit_status === "FAILED"
+                                        ? "PAYMENT FAILED"
+                                        : "PAYMENT REQUIRED"}
                                 </span>
                               </div>
                               {bk.active_quotation.deposit_transaction_id && (
@@ -1884,19 +2021,18 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
                                 Service: {woStatus.replace(/_/g, " ")}
                               </span>
                               <span
-                                className={`text-[10px] font-black uppercase tracking-wider px-2.5 py-0.5 rounded-full border ${
-                                  isFullySettled
-                                    ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
-                                    : stStatus === "PARTIALLY_SETTLED"
+                                className={`text-[10px] font-black uppercase tracking-wider px-2.5 py-0.5 rounded-full border ${isFullySettled
+                                  ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                                  : stStatus === "PARTIALLY_SETTLED"
                                     ? "bg-sky-500/20 text-sky-300 border-sky-500/40"
                                     : "bg-amber-500/20 text-amber-300 border-amber-500/40"
-                                }`}
+                                  }`}
                               >
                                 {isFullySettled
                                   ? "Paid in Full / Settled"
                                   : stStatus === "PARTIALLY_SETTLED"
-                                  ? "Partially Settled"
-                                  : "Balance Payment Due"}
+                                    ? "Partially Settled"
+                                    : "Balance Payment Due"}
                               </span>
                             </div>
                             <h4 className="text-base font-black mt-1">Dual-Phase Financial Settlement & Execution</h4>
@@ -2046,13 +2182,12 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
                         {bk.refunds && bk.refunds.length > 0 && bk.refunds.map((rfnd) => (
                           <span
                             key={rfnd.id || rfnd.refund_number}
-                            className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md font-medium text-xs ${
-                              rfnd.status === "SUCCEEDED"
-                                ? "bg-emerald-50 text-emerald-800 border border-emerald-200"
-                                : rfnd.status === "PROCESSING_UNKNOWN" || rfnd.status === "PROCESSING"
+                            className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md font-medium text-xs ${rfnd.status === "SUCCEEDED"
+                              ? "bg-emerald-50 text-emerald-800 border border-emerald-200"
+                              : rfnd.status === "PROCESSING_UNKNOWN" || rfnd.status === "PROCESSING"
                                 ? "bg-amber-50 text-amber-800 border border-amber-200"
                                 : "bg-slate-100 text-slate-800 border border-slate-200"
-                            }`}
+                              }`}
                           >
                             {rfnd.status === "SUCCEEDED" ? (
                               <CheckCircle2 className="w-3 h-3 text-emerald-600" />
@@ -2168,11 +2303,10 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
                           <div
                             key={srv.id}
                             onClick={() => handleToggleService(srv.id)}
-                            className={`p-3 rounded-xl border text-xs cursor-pointer transition-all flex items-center justify-between ${
-                              checked
-                                ? "bg-purple-50 border-purple-400 text-purple-950 font-bold"
-                                : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
-                            }`}
+                            className={`p-3 rounded-xl border text-xs cursor-pointer transition-all flex items-center justify-between ${checked
+                              ? "bg-purple-50 border-purple-400 text-purple-950 font-bold"
+                              : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
+                              }`}
                           >
                             <span className="truncate pr-2">{srv.name}</span>
                             <span className="text-slate-900 shrink-0 font-bold">
@@ -2463,11 +2597,10 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
                           aria-label={`Rate ${star} stars`}
                         >
                           <Star
-                            className={`w-8 h-8 ${
-                              isActive
-                                ? "text-amber-400 fill-amber-400 drop-shadow-sm"
-                                : "text-slate-300 hover:text-slate-400"
-                            }`}
+                            className={`w-8 h-8 ${isActive
+                              ? "text-amber-400 fill-amber-400 drop-shadow-sm"
+                              : "text-slate-300 hover:text-slate-400"
+                              }`}
                           />
                         </button>
                       );
@@ -2500,11 +2633,10 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
                             className="p-0.5"
                           >
                             <Star
-                              className={`w-4 h-4 ${
-                                reviewCommRating >= s
-                                  ? "text-amber-400 fill-amber-400"
-                                  : "text-slate-300"
-                              }`}
+                              className={`w-4 h-4 ${reviewCommRating >= s
+                                ? "text-amber-400 fill-amber-400"
+                                : "text-slate-300"
+                                }`}
                             />
                           </button>
                         ))}
@@ -2523,11 +2655,10 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
                             className="p-0.5"
                           >
                             <Star
-                              className={`w-4 h-4 ${
-                                reviewWorkRating >= s
-                                  ? "text-amber-400 fill-amber-400"
-                                  : "text-slate-300"
-                              }`}
+                              className={`w-4 h-4 ${reviewWorkRating >= s
+                                ? "text-amber-400 fill-amber-400"
+                                : "text-slate-300"
+                                }`}
                             />
                           </button>
                         ))}
@@ -2546,11 +2677,10 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
                             className="p-0.5"
                           >
                             <Star
-                              className={`w-4 h-4 ${
-                                reviewPriceRating >= s
-                                  ? "text-amber-400 fill-amber-400"
-                                  : "text-slate-300"
-                              }`}
+                              className={`w-4 h-4 ${reviewPriceRating >= s
+                                ? "text-amber-400 fill-amber-400"
+                                : "text-slate-300"
+                                }`}
                             />
                           </button>
                         ))}
@@ -2659,11 +2789,10 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
                     {[1, 2, 3, 4, 5].map((star) => (
                       <Star
                         key={star}
-                        className={`w-4 h-4 ${
-                          (workshopReputation.average_rating || 0) >= star
-                            ? "fill-amber-400 text-amber-400"
-                            : "text-slate-300"
-                        }`}
+                        className={`w-4 h-4 ${(workshopReputation.average_rating || 0) >= star
+                          ? "fill-amber-400 text-amber-400"
+                          : "text-slate-300"
+                          }`}
                       />
                     ))}
                   </div>
@@ -2764,11 +2893,10 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
                           {[1, 2, 3, 4, 5].map((star) => (
                             <Star
                               key={star}
-                              className={`w-3.5 h-3.5 ${
-                                review.rating >= star
-                                  ? "fill-amber-400 text-amber-400"
-                                  : "text-slate-300"
-                              }`}
+                              className={`w-3.5 h-3.5 ${review.rating >= star
+                                ? "fill-amber-400 text-amber-400"
+                                : "text-slate-300"
+                                }`}
                             />
                           ))}
                         </div>
@@ -3366,11 +3494,10 @@ export default function BuyerWorkshopsView({ onNavigateToGarage }: { onNavigateT
                     </span>
                     {currentInvoice && (
                       <span
-                        className={`text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded ${
-                          currentInvoice.status === "PAID"
-                            ? "bg-emerald-500 text-white"
-                            : "bg-amber-100 text-amber-800"
-                        }`}
+                        className={`text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded ${currentInvoice.status === "PAID"
+                          ? "bg-emerald-500 text-white"
+                          : "bg-amber-100 text-amber-800"
+                          }`}
                       >
                         {currentInvoice.status}
                       </span>

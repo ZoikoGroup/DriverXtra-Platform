@@ -6,6 +6,7 @@ import { PrototypeUser } from "@/lib/prototype-auth/types";
 import { api, ApiError } from "@/lib/api/client";
 import AddressBookSection from "./AddressBookSection";
 import MfaRecoveryCodesPanel from "./MfaRecoveryCodesPanel";
+import NotificationPreferencesSection from "./NotificationPreferencesSection";
 import { QRCodeSVG } from "qrcode.react";
 import {
   User,
@@ -581,6 +582,9 @@ export default function Phase1ProfileView() {
 
           {/* MFA Enrolment Card */}
           <MFAEnrolmentSection user={user} onRefresh={refreshProfile} />
+
+          {/* Notification Channel Preferences Card */}
+          <NotificationPreferencesSection />
         </div>
 
         {/* Right Column: Protected & Read-Only Fields */}

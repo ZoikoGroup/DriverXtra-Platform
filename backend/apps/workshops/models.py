@@ -1592,10 +1592,15 @@ class WorkOrder(BaseUUIDModel):
 
     @property
     def total_actual_labour_minutes(self) -> int:
-        return sum(
+        task_minutes = sum(
             (t.actual_labour_minutes for t in self.tasks.all()),
             0,
         )
+        untasked_minutes = sum(
+            (entry.minutes_spent for entry in self.labour_entries.all() if entry.task_id is None),
+            0,
+        )
+        return task_minutes + untasked_minutes
 
     @property
     def total_estimated_labour_minutes(self) -> int:
@@ -1675,12 +1680,21 @@ class WorkOrder(BaseUUIDModel):
         # Work order quotation must belong to the linked booking
         if self.booking_id and self.quotation_id and self.quotation.booking_id != self.booking_id:
             raise ValidationError("Quotation must belong to the linked booking.")
-        # If lead technician is set, validate they belong to the workshop organisation
+        # If lead technician is newly set or changed, validate active operational membership
         if self.lead_technician_id and self.workshop_id:
-            org = self.workshop.organisation
-            is_member = org.memberships.filter(user_id=self.lead_technician_id, is_active=True).exists()
-            if not is_member and not (self.lead_technician.is_staff or self.lead_technician.is_superuser):
-                raise ValidationError("Lead technician must be an active member of this workshop organisation.")
+            from apps.workshops.permissions import is_workshop_assignable_technician
+            is_new_or_changed = self._state.adding
+            if not is_new_or_changed:
+                prev_tech_id = (
+                    WorkOrder.objects.filter(pk=self.pk)
+                    .values_list('lead_technician_id', flat=True)
+                    .first()
+                )
+                is_new_or_changed = prev_tech_id != self.lead_technician_id
+            if is_new_or_changed and not is_workshop_assignable_technician(self.lead_technician, self.workshop):
+                raise ValidationError(
+                    "Lead technician must be an active operational member of this workshop organisation."
+                )
 
 
 class WorkOrderTask(BaseUUIDModel):
@@ -1729,10 +1743,21 @@ class WorkOrderTask(BaseUUIDModel):
     def clean(self):
         super().clean()
         if self.assigned_technician_id and self.work_order_id:
-            org = self.work_order.workshop.organisation
-            is_member = org.memberships.filter(user_id=self.assigned_technician_id, is_active=True).exists()
-            if not is_member and not (self.assigned_technician.is_staff or self.assigned_technician.is_superuser):
-                raise ValidationError("Assigned technician must belong to this workshop organisation.")
+            from apps.workshops.permissions import is_workshop_assignable_technician
+            is_new_or_changed = self._state.adding
+            if not is_new_or_changed:
+                prev_tech_id = (
+                    WorkOrderTask.objects.filter(pk=self.pk)
+                    .values_list('assigned_technician_id', flat=True)
+                    .first()
+                )
+                is_new_or_changed = prev_tech_id != self.assigned_technician_id
+            if is_new_or_changed and not is_workshop_assignable_technician(
+                self.assigned_technician, self.work_order.workshop
+            ):
+                raise ValidationError(
+                    "Assigned technician must be an active operational member of this workshop organisation."
+                )
 
 
 class WorkOrderPartUsage(BaseUUIDModel):
@@ -1795,17 +1820,34 @@ class WorkOrderPartUsage(BaseUUIDModel):
         db_index=True,
         help_text="Flag indicating whether inventory stock was deducted for this usage.",
     )
+    idempotency_key = models.CharField(
+        max_length=128,
+        null=True,
+        blank=True,
+        db_index=True,
+        help_text="Client-supplied idempotency key preventing duplicate stock deduction on retry.",
+    )
 
     class Meta:
         verbose_name = 'Work Order Part Usage'
         verbose_name_plural = 'Work Order Part Usages'
         ordering = ['-usage_date', '-created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['work_order', 'idempotency_key'],
+                condition=models.Q(idempotency_key__isnull=False),
+                name='uniq_wo_part_usage_idempotency_key',
+            ),
+        ]
 
     def __str__(self):
         return f"{self.part_name} x {self.quantity} (£{self.total_cost})"
 
     def clean(self):
         super().clean()
+        if self.idempotency_key is not None:
+            cleaned_key = self.idempotency_key.strip()
+            self.idempotency_key = cleaned_key or None
         if self.quantity is not None and self.quantity <= Decimal('0.00'):
             raise ValidationError({'quantity': "Quantity must be greater than zero."})
         if self.unit_cost is not None and self.unit_cost < Decimal('0.00'):
@@ -1814,6 +1856,69 @@ class WorkOrderPartUsage(BaseUUIDModel):
     def save(self, *args, **kwargs):
         if self.quantity is not None and self.unit_cost is not None:
             self.total_cost = (self.quantity * self.unit_cost).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+
+class WorkOrderLabourEntry(BaseUUIDModel):
+    """
+    Immutable-friendly historical labour time-log entry recorded by a technician on a work order.
+    Supports both task-linked and work-order-level labour logging while preventing cross-technician tampering.
+    """
+    work_order = models.ForeignKey(
+        WorkOrder,
+        on_delete=models.CASCADE,
+        related_name='labour_entries',
+    )
+    task = models.ForeignKey(
+        WorkOrderTask,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='labour_entries',
+    )
+    technician = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='work_order_labour_entries',
+    )
+    description = models.CharField(max_length=255)
+    minutes_spent = models.PositiveIntegerField(
+        validators=[MinValueValidator(1)],
+        help_text="Recorded repair labour duration in minutes (minimum 1 minute).",
+    )
+    performed_at = models.DateTimeField(default=timezone.now, db_index=True)
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        verbose_name = 'Work Order Labour Entry'
+        verbose_name_plural = 'Work Order Labour Entries'
+        ordering = ['-performed_at', '-created_at']
+        indexes = [
+            models.Index(fields=['work_order', '-performed_at']),
+            models.Index(fields=['technician', '-performed_at']),
+        ]
+
+    def __str__(self):
+        return f"{self.work_order.work_order_number} - {self.description} ({self.minutes_spent}m)"
+
+    def clean(self):
+        super().clean()
+        if not self.description or not self.description.strip():
+            raise ValidationError({'description': "Labour description is required."})
+        self.description = self.description.strip()
+        if self.minutes_spent is None or self.minutes_spent <= 0:
+            raise ValidationError({'minutes_spent': "Minutes spent must be greater than zero."})
+        if self.task_id and self.work_order_id and self.task.work_order_id != self.work_order_id:
+            raise ValidationError({'task': "Selected task does not belong to this work order."})
+        if self._state.adding and self.technician_id and self.work_order_id and self.work_order.workshop_id:
+            from apps.workshops.permissions import is_workshop_assignable_technician
+            if not is_workshop_assignable_technician(self.technician, self.work_order.workshop):
+                raise ValidationError(
+                    "Technician must be an active operational member of this workshop organisation."
+                )
+
+    def save(self, *args, **kwargs):
         self.full_clean()
         super().save(*args, **kwargs)
 

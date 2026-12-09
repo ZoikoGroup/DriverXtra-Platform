@@ -11,7 +11,7 @@ from datetime import timedelta
 from django.db import transaction
 
 from platform_core.audit.models import AuditLog
-from apps.notifications.services import create_notification
+from apps.notifications.services import create_notification, get_platform_staff_recipients
 
 logger = logging.getLogger(__name__)
 
@@ -42,26 +42,65 @@ def _with_reason(message: str, reason: str) -> str:
 # ---------------------------------------------------------------------------
 
 def _seller_application_decision(entry):
-    from apps.onboarding.models import SellerApplication, SellerApplicationStatusChoices
+    from apps.identity.models import RoleChoices
+    from apps.onboarding.models import (
+        BusinessTypeChoices,
+        SellerApplication,
+        SellerApplicationStatusChoices,
+    )
 
     application = SellerApplication.objects.select_related('user').filter(pk=entry.resource_id).first()
     if application is None:
         return []
 
+    requested_roles = list(getattr(application, 'requested_roles', None) or [])
+    is_workshop_onboarding = (
+        application.business_type == BusinessTypeChoices.WORKSHOP
+        or (RoleChoices.WORKSHOP in requested_roles and RoleChoices.SELLER not in requested_roles)
+    )
+    label = "Workshop" if is_workshop_onboarding else "Seller"
+
     if entry.event_type == 'seller.application.approved':
         if application.status != SellerApplicationStatusChoices.APPROVED:
             return []
-        title = "Seller application approved"
-        message = f"Your application for '{application.business_name}' has been approved. Seller features are now available on your account."
+        title = f"{label} application approved"
+        capability = "Workshop" if is_workshop_onboarding else "Seller"
+        message = (
+            f"Your application for '{application.business_name}' has been approved. "
+            f"{capability} features are now available on your account."
+        )
+        link = _tab_link('workshop_landing') if is_workshop_onboarding else _tab_link('seller_onboarding')
     else:
         if application.status != SellerApplicationStatusChoices.REJECTED:
             return []
-        title = "Seller application rejected"
+        title = f"{label} application rejected"
         message = _with_reason(
             f"Your application for '{application.business_name}' was not approved.",
             application.rejection_reason,
         )
-    return [NotificationSpec(application.user, title, message, _tab_link('seller_onboarding'))]
+        link = _tab_link('seller_onboarding')
+    return [NotificationSpec(application.user, title, message, link)]
+
+
+def _seller_application_submitted(entry):
+    from apps.onboarding.models import SellerApplication, SellerApplicationStatusChoices
+
+    application = SellerApplication.objects.select_related('user').filter(pk=entry.resource_id).first()
+    if application is None or application.status != SellerApplicationStatusChoices.PENDING:
+        return []
+
+    reviewers = get_platform_staff_recipients('seller.verify', exclude_user_id=application.user_id)
+    specs = []
+    for reviewer in reviewers:
+        specs.append(
+            NotificationSpec(
+                recipient=reviewer,
+                title=f"Onboarding Review Needed: {application.business_name}",
+                message=f"Application for '{application.business_name}' ({application.get_business_type_display()}) was submitted for verification.",
+                link=f"/platform?tab=seller_reviews&application_id={application.id}",
+            )
+        )
+    return specs
 
 
 _LISTING_DECISIONS = {
@@ -530,11 +569,7 @@ def _vehicle_order_verification_overdue_72h(entry):
 
 def _vehicle_order_verification_escalated_120h(entry):
     from apps.marketplace.models import VehicleOrder
-    from django.contrib.auth import get_user_model
-    from django.db import models
-    from apps.accounts.models import RoleChoices
 
-    User = get_user_model()
     order = (
         VehicleOrder.objects.select_related('buyer', 'seller', 'listing')
         .filter(pk=entry.resource_id)
@@ -559,20 +594,16 @@ def _vehicle_order_verification_escalated_120h(entry):
         ),
     ]
 
-    staff_users = User.objects.filter(
-        models.Q(user_roles__role__in=[RoleChoices.ADMIN, 'SUPPORT_LEAD', 'STAFF'])
-        | models.Q(is_superuser=True)
-        | models.Q(is_staff=True),
-        is_active=True,
-    ).distinct()
-
-    for staff in staff_users[:5]:
+    staff_users = get_platform_staff_recipients(permission_code='order.refund')
+    for staff in staff_users:
+        if staff.id in (order.seller_id, order.buyer_id):
+            continue
         specs.append(
             NotificationSpec(
                 staff,
                 f"Operations Queue: Vehicle Order #{order.order_number} Escalated (120h)",
                 f"Dealer verification unfulfilled after 120 hours for Order #{order.order_number} ({order.currency} {order.agreed_price}, '{listing_title}'). Manual operational intervention required.",
-                _tab_link('platform_operations'),
+                f"/platform?tab=admin_orders_monitoring&order_id={order.id}",
             )
         )
 
@@ -1324,7 +1355,7 @@ def _support_ticket_created(entry):
             recipient=ticket.customer,
             title="Support ticket received",
             message=f"Your support ticket {ticket.ticket_number} ('{ticket.subject}') has been received. Our team will review it shortly.",
-            link="/platform?tab=my_tickets",
+            link=f"/platform?tab=my_tickets&ticket_id={ticket.id}",
         )
     ]
 
@@ -1339,7 +1370,7 @@ def _support_ticket_assigned(entry):
             recipient=ticket.assigned_to,
             title="Support ticket assigned",
             message=f"You have been assigned ticket {ticket.ticket_number}: '{ticket.subject}'.",
-            link="/platform?tab=support_overview",
+            link=f"/platform?tab=support_overview&ticket_id={ticket.id}",
         )
     ]
 
@@ -1354,7 +1385,7 @@ def _support_ticket_customer_replied(entry):
             recipient=ticket.assigned_to,
             title="Customer replied to support ticket",
             message=f"Customer replied on ticket {ticket.ticket_number}: '{ticket.subject}'.",
-            link="/platform?tab=support_overview",
+            link=f"/platform?tab=support_overview&ticket_id={ticket.id}",
         )
     ]
 
@@ -1373,7 +1404,7 @@ def _support_ticket_agent_replied(entry):
             recipient=ticket.customer,
             title="New reply from Support Agent",
             message=f"A support agent has replied to your ticket {ticket.ticket_number}: '{ticket.subject}'.",
-            link="/platform?tab=my_tickets",
+            link=f"/platform?tab=my_tickets&ticket_id={ticket.id}",
         )
     ]
 
@@ -1388,7 +1419,7 @@ def _support_ticket_status_updated(entry):
             recipient=ticket.customer,
             title=f"Support ticket {ticket.status.lower()}",
             message=f"Your support ticket {ticket.ticket_number} is now marked as {ticket.status}.",
-            link="/platform?tab=my_tickets",
+            link=f"/platform?tab=my_tickets&ticket_id={ticket.id}",
         )
     ]
 
@@ -1422,7 +1453,7 @@ def _support_ticket_sla_breached(entry):
                 recipient=r,
                 title="SLA breach notification",
                 message=f"SLA threshold reached on ticket {ticket.ticket_number}: '{ticket.subject}'.",
-                link="/platform?tab=support_overview",
+                link=f"/platform?tab=support_overview&ticket_id={ticket.id}",
             )
         )
     return specs
@@ -1502,30 +1533,726 @@ def _support_ticket_escalated(entry):
             recipient=r,
             title=title[:255],
             message=msg,
-            link="/platform?tab=support_overview",
+            link=f"/platform?tab=support_overview&ticket_id={ticket.id}",
         ))
 
     return specs
 
 
+def _workshop_refund_failed(entry):
+    from apps.workshops.models import WorkshopRefund
+    from apps.workshops.notification_helpers import (
+        get_workshop_manager_recipients,
+        workshop_manager_booking_link,
+    )
+
+    refund = (
+        WorkshopRefund.objects.select_related('booking', 'booking__workshop', 'booking__workshop__organisation')
+        .filter(pk=entry.resource_id)
+        .first()
+    )
+    if not refund or not refund.booking:
+        return []
+
+    booking = refund.booking
+    specs = []
+    seen_ids = set()
+
+    for mgr in get_workshop_manager_recipients(booking.workshop):
+        seen_ids.add(mgr.id)
+        specs.append(
+            NotificationSpec(
+                recipient=mgr,
+                title=f"Workshop Refund Failed #{refund.refund_number}",
+                message=(
+                    f"Refund #{refund.refund_number} ({refund.currency} {refund.amount}) "
+                    f"for booking #{booking.booking_number} failed: {refund.failure_reason or 'Gateway error'}."
+                ),
+                link=workshop_manager_booking_link(booking.id),
+            )
+        )
+
+    for oversight in get_platform_staff_recipients(permission_code='workshop.oversight'):
+        if oversight.id in seen_ids:
+            continue
+        seen_ids.add(oversight.id)
+        specs.append(
+            NotificationSpec(
+                recipient=oversight,
+                title=f"Escalation: Workshop Refund Failed #{refund.refund_number}",
+                message=(
+                    f"Refund #{refund.refund_number} ({refund.currency} {refund.amount}) for "
+                    f"{booking.workshop.display_name} booking #{booking.booking_number} requires intervention."
+                ),
+                link=f"/platform?tab=admin_workshop_oversight&booking_id={booking.id}",
+            )
+        )
+
+    return specs
+
+
+def _workshop_refund_reconciled_succeeded(entry):
+    from apps.workshops.models import WorkshopRefund
+    from apps.workshops.notification_helpers import (
+        buyer_workshop_booking_link,
+        get_workshop_manager_recipients,
+        workshop_manager_booking_link,
+    )
+
+    refund = (
+        WorkshopRefund.objects.select_related(
+            'booking', 'booking__buyer', 'booking__workshop', 'booking__workshop__organisation'
+        )
+        .filter(pk=entry.resource_id)
+        .first()
+    )
+    if not refund or not refund.booking:
+        return []
+
+    booking = refund.booking
+    specs = []
+    if booking.buyer and booking.buyer.is_active:
+        specs.append(
+            NotificationSpec(
+                recipient=booking.buyer,
+                title=f"Refund Completed #{refund.refund_number}",
+                message=(
+                    f"Your refund of {refund.currency} {refund.amount} for booking "
+                    f"#{booking.booking_number} has been confirmed."
+                ),
+                link=buyer_workshop_booking_link(booking.id),
+            )
+        )
+    for mgr in get_workshop_manager_recipients(booking.workshop, exclude_user_id=booking.buyer_id):
+        specs.append(
+            NotificationSpec(
+                recipient=mgr,
+                title=f"Refund Reconciled #{refund.refund_number}",
+                message=(
+                    f"Refund #{refund.refund_number} ({refund.currency} {refund.amount}) for "
+                    f"booking #{booking.booking_number} reconciled as succeeded."
+                ),
+                link=workshop_manager_booking_link(booking.id),
+            )
+        )
+    return specs
+
+
+# ---------------------------------------------------------------------------
+# Priority 2 Workflow Resolvers: Missing Event Coverage
+# ---------------------------------------------------------------------------
+
+def _order_payment_failed(entry):
+    from apps.marketplace.models import Order
+
+    order = Order.objects.select_related('buyer').filter(pk=entry.resource_id).first()
+    if order is None or not order.buyer or not order.buyer.is_active:
+        return []
+
+    meta = entry.metadata or {}
+    reason = meta.get('error') or meta.get('reason') or ''
+    msg = _with_reason(
+        f"Payment failed for order {order.order_number}. Please retry or use another payment method.",
+        reason,
+    )
+    return [
+        NotificationSpec(
+            recipient=order.buyer,
+            title=f"Payment Failed: {order.order_number}",
+            message=msg,
+            link=f"/platform?tab=my_orders&order_id={order.id}",
+        )
+    ]
+
+
+def _order_payment_cancelled(entry):
+    from apps.marketplace.models import Order
+
+    order = Order.objects.select_related('buyer').filter(pk=entry.resource_id).first()
+    if order is None or not order.buyer or not order.buyer.is_active:
+        return []
+
+    return [
+        NotificationSpec(
+            recipient=order.buyer,
+            title=f"Payment Cancelled: {order.order_number}",
+            message=f"Payment session for order {order.order_number} was cancelled.",
+            link=f"/platform?tab=my_orders&order_id={order.id}",
+        )
+    ]
+
+
+def _order_late_payment_refunded(entry):
+    from apps.marketplace.models import Order
+
+    order = Order.objects.select_related('buyer').filter(pk=entry.resource_id).first()
+    if order is None or not order.buyer:
+        return []
+
+    meta = entry.metadata or {}
+    refund_ok = meta.get('refund_success', True)
+    amount = meta.get('amount') or str(order.total_amount)
+    currency = meta.get('currency') or order.currency
+    specs = []
+    if order.buyer.is_active:
+        specs.append(
+            NotificationSpec(
+                recipient=order.buyer,
+                title=f"Late Payment Auto-Refunded: {order.order_number}",
+                message=(
+                    f"Payment ({currency} {amount}) received after order {order.order_number} cancellation "
+                    f"has been queued for automatic refund."
+                ),
+                link=f"/platform?tab=my_orders&order_id={order.id}",
+            )
+        )
+    if refund_ok is False:
+        for staff_user in get_platform_staff_recipients('order.refund', exclude_user_id=order.buyer_id):
+            specs.append(
+                NotificationSpec(
+                    recipient=staff_user,
+                    title=f"Escalation: Late Payment Refund Failed ({order.order_number})",
+                    message=(
+                        f"Automatic refund of {currency} {amount} for cancelled order {order.order_number} "
+                        f"requires manual review."
+                    ),
+                    link="/platform?tab=admin_disputes_refunds",
+                )
+            )
+    return specs
+
+
+def _refund_approved(entry):
+    from apps.marketplace.models import Refund
+
+    refund = Refund.objects.select_related('order__buyer').filter(pk=entry.resource_id).first()
+    if refund is None or not refund.order or not refund.order.buyer or not refund.order.buyer.is_active:
+        return []
+
+    return [
+        NotificationSpec(
+            recipient=refund.order.buyer,
+            title=f"Refund Approved: {refund.refund_number}",
+            message=(
+                f"Your refund of {refund.currency} {refund.amount} for order "
+                f"{refund.order.order_number} has been approved and is being processed."
+            ),
+            link=f"/platform?tab=my_orders&order_id={refund.order_id}",
+        )
+    ]
+
+
+def _refund_reconciled_success(entry):
+    from apps.marketplace.models import Refund
+
+    refund = Refund.objects.select_related('order__buyer').filter(pk=entry.resource_id).first()
+    if refund is None or not refund.order or not refund.order.buyer or not refund.order.buyer.is_active:
+        return []
+
+    return [
+        NotificationSpec(
+            recipient=refund.order.buyer,
+            title=f"Refund Confirmed: {refund.refund_number}",
+            message=(
+                f"Your refund of {refund.currency} {refund.amount} for order "
+                f"{refund.order.order_number} has been confirmed by the payment gateway."
+            ),
+            link=f"/platform?tab=my_orders&order_id={refund.order_id}",
+        )
+    ]
+
+
+def _refund_reconciled_failed(entry):
+    from apps.marketplace.models import Refund
+
+    refund = Refund.objects.select_related('order').filter(pk=entry.resource_id).first()
+    if refund is None:
+        return []
+
+    order_num = refund.order.order_number if refund.order else ''
+    reason = refund.failure_reason or (entry.metadata or {}).get('reason', 'Gateway confirmation failed.')
+    specs = []
+    for staff_user in get_platform_staff_recipients('order.refund'):
+        specs.append(
+            NotificationSpec(
+                recipient=staff_user,
+                title=f"Refund Reconciliation Failed: {refund.refund_number}",
+                message=(
+                    f"Refund {refund.refund_number} ({refund.currency} {refund.amount}) "
+                    f"for order {order_num} failed gateway reconciliation: {reason}"
+                ),
+                link="/platform?tab=admin_disputes_refunds",
+            )
+        )
+    return specs
+
+
+def _refund_manual_resolution(entry):
+    from apps.marketplace.models import Refund
+
+    refund = Refund.objects.select_related('order__buyer').filter(pk=entry.resource_id).first()
+    if refund is None or not refund.order or not refund.order.buyer or not refund.order.buyer.is_active:
+        return []
+
+    return [
+        NotificationSpec(
+            recipient=refund.order.buyer,
+            title=f"Refund Updated: {refund.refund_number}",
+            message=(
+                f"Refund {refund.refund_number} ({refund.currency} {refund.amount}) for order "
+                f"{refund.order.order_number} was manually resolved by support operations."
+            ),
+            link=f"/platform?tab=my_orders&order_id={refund.order_id}",
+        )
+    ]
+
+
+def _vehicle_offer_withdrawn(entry):
+    from apps.marketplace.models import VehiclePurchaseOffer
+
+    offer = (
+        VehiclePurchaseOffer.objects.select_related('seller', 'buyer', 'listing')
+        .filter(pk=entry.resource_id)
+        .first()
+    )
+    if offer is None:
+        return []
+
+    listing_title = offer.listing.title if offer.listing else 'Vehicle'
+    reason = (entry.metadata or {}).get('reason', '')
+    specs = []
+    if entry.actor_id == offer.buyer_id and offer.seller and offer.seller.is_active:
+        specs.append(
+            NotificationSpec(
+                recipient=offer.seller,
+                title="Vehicle offer withdrawn",
+                message=_with_reason(f"The buyer withdrew their offer on '{listing_title}'.", reason),
+                link=_tab_link('seller_orders'),
+            )
+        )
+    elif entry.actor_id == offer.seller_id and offer.buyer and offer.buyer.is_active:
+        specs.append(
+            NotificationSpec(
+                recipient=offer.buyer,
+                title="Dealer counteroffer withdrawn",
+                message=_with_reason(f"The dealer withdrew their counteroffer on '{listing_title}'.", reason),
+                link=_tab_link('my_orders'),
+            )
+        )
+    return specs
+
+
+def _seller_review_created(entry):
+    from apps.marketplace.models import SellerReview
+
+    review = SellerReview.objects.select_related('seller', 'buyer').filter(pk=entry.resource_id).first()
+    if review is None or not review.seller or not review.seller.is_active:
+        return []
+    if review.seller_id == review.buyer_id or review.seller_id == entry.actor_id:
+        return []
+
+    buyer_name = review.buyer.full_name if review.buyer else "A verified buyer"
+    return [
+        NotificationSpec(
+            recipient=review.seller,
+            title="New Seller Rating Received",
+            message=f"{buyer_name} left you a {review.rating}-star seller rating.",
+            link=_tab_link('seller_orders'),
+        )
+    ]
+
+
+def _catalogue_submission_pending(entry):
+    if entry.event_type == 'catalogue.application.submitted':
+        from apps.catalogue.models import VehicleCatalogueApplication, CatalogueApplicationStatusChoices
+
+        app = VehicleCatalogueApplication.objects.select_related('seller').filter(pk=entry.resource_id).first()
+        if app is None or app.status != CatalogueApplicationStatusChoices.PENDING:
+            return []
+        title = "New Catalogue Vehicle Application"
+        vehicle = f"{app.make_name} {app.model_name}".strip()
+        msg = f"A seller submitted '{vehicle}' for catalogue review."
+        exclude_id = app.seller_id
+    else:
+        from apps.catalogue.models import CataloguePhotoProposal, CatalogueApplicationStatusChoices
+
+        prop = (
+            CataloguePhotoProposal.objects.select_related('seller', 'model')
+            .filter(pk=entry.resource_id)
+            .first()
+        )
+        if prop is None or prop.status != CatalogueApplicationStatusChoices.PENDING:
+            return []
+        title = "New Catalogue Photo Proposal"
+        msg = f"A seller proposed a new catalogue photo for '{prop.model}'."
+        exclude_id = prop.seller_id
+
+    return [
+        NotificationSpec(
+            recipient=reviewer,
+            title=title,
+            message=msg,
+            link="/platform?tab=admin_marketplace_review",
+        )
+        for reviewer in get_platform_staff_recipients('catalogue.review', exclude_user_id=exclude_id)
+    ]
+
+
+def _bulk_upload_retry_dispatched(entry):
+    from apps.marketplace.models import BulkUploadJob
+
+    job = BulkUploadJob.objects.select_related('seller').filter(pk=entry.resource_id).first()
+    if job is None or not job.seller or not job.seller.is_active:
+        return []
+    if entry.actor_id == job.seller_id:
+        return []
+
+    return [
+        NotificationSpec(
+            recipient=job.seller,
+            title="Bulk Upload Retry Queued",
+            message=f"A retry for bulk upload '{job.filename}' has been queued for processing.",
+            link=f"/platform?tab=seller_inventory&subtab=bulk_upload&job_id={job.id}",
+        )
+    ]
+
+
+_WORKSHOP_GOVERNANCE_COPY = {
+    'workshop.verified': ("Workshop Profile Verified", "Your workshop profile has been verified and approved."),
+    'workshop.unverified': ("Workshop Verification Revoked", "Your workshop verification status was removed by platform operations."),
+    'workshop.suspended': ("Workshop Bookings Suspended", "Your workshop booking intake has been suspended by platform operations."),
+    'workshop.reactivated': ("Workshop Reactivated", "Your workshop is now active and accepting bookings again."),
+}
+
+
+def _workshop_governance_decision(entry):
+    from apps.workshops.models import WorkshopProfile
+    from apps.workshops.notification_helpers import get_workshop_manager_recipients
+
+    wp = (
+        WorkshopProfile.objects.select_related('organisation')
+        .filter(pk=entry.resource_id)
+        .first()
+    )
+    if wp is None or entry.event_type not in _WORKSHOP_GOVERNANCE_COPY:
+        return []
+
+    title, base_msg = _WORKSHOP_GOVERNANCE_COPY[entry.event_type]
+    reason = (entry.metadata or {}).get('reason', '')
+    msg = _with_reason(f"{wp.display_name}: {base_msg}", reason)
+    return [
+        NotificationSpec(
+            recipient=mgr,
+            title=title,
+            message=msg,
+            link=_tab_link('workshop_landing'),
+        )
+        for mgr in get_workshop_manager_recipients(wp, exclude_user_id=entry.actor_id)
+    ]
+
+
+def _workshop_quotation_deposit_failed(entry):
+    from apps.workshops.models import WorkshopQuotation
+    from apps.workshops.notification_helpers import buyer_workshop_booking_link
+
+    quotation = (
+        WorkshopQuotation.objects.select_related('booking', 'booking__buyer')
+        .filter(pk=entry.resource_id)
+        .first()
+    )
+    if not quotation or not quotation.booking or not quotation.booking.buyer or not quotation.booking.buyer.is_active:
+        return []
+
+    error = (entry.metadata or {}).get('error', '')
+    msg = _with_reason(
+        f"Deposit payment for quotation #{quotation.quotation_number} (booking #{quotation.booking.booking_number}) could not be verified.",
+        error,
+    )
+    return [
+        NotificationSpec(
+            recipient=quotation.booking.buyer,
+            title=f"Deposit Payment Failed #{quotation.quotation_number}",
+            message=msg,
+            link=buyer_workshop_booking_link(quotation.booking_id, quotation_id=quotation.id),
+        )
+    ]
+
+
+def _workshop_settlement_failed(entry):
+    from apps.workshops.models import WorkOrder
+    from apps.workshops.notification_helpers import buyer_workshop_booking_link
+
+    wo = WorkOrder.objects.select_related('booking', 'buyer').filter(pk=entry.resource_id).first()
+    if not wo or not wo.buyer or not wo.buyer.is_active:
+        return []
+
+    error = (entry.metadata or {}).get('error', '')
+    msg = _with_reason(
+        f"Final settlement payment for WorkOrder #{wo.work_order_number} could not be verified. Please retry payment.",
+        error,
+    )
+    return [
+        NotificationSpec(
+            recipient=wo.buyer,
+            title=f"Settlement Payment Failed #{wo.work_order_number}",
+            message=msg,
+            link=buyer_workshop_booking_link(wo.booking_id, work_order_id=wo.id),
+        )
+    ]
+
+
+def _workshop_late_settlement_refunded(entry):
+    from apps.workshops.models import WorkOrder
+    from apps.workshops.notification_helpers import (
+        buyer_workshop_booking_link,
+        get_workshop_manager_recipients,
+        workshop_manager_booking_link,
+    )
+
+    wo = (
+        WorkOrder.objects.select_related('booking', 'buyer', 'workshop', 'workshop__organisation')
+        .filter(pk=entry.resource_id)
+        .first()
+    )
+    if not wo:
+        return []
+
+    meta = entry.metadata or {}
+    amount = meta.get('amount', '')
+    specs = []
+    if wo.buyer and wo.buyer.is_active:
+        specs.append(
+            NotificationSpec(
+                recipient=wo.buyer,
+                title=f"Late Settlement Auto-Refunded #{wo.work_order_number}",
+                message=(
+                    f"Settlement payment ({amount}) received after WorkOrder #{wo.work_order_number} "
+                    f"was closed/cancelled has been automatically refunded."
+                ),
+                link=buyer_workshop_booking_link(wo.booking_id, work_order_id=wo.id),
+            )
+        )
+    if meta.get('refund_success') is False and wo.workshop:
+        for mgr in get_workshop_manager_recipients(wo.workshop, exclude_user_id=wo.buyer_id):
+            specs.append(
+                NotificationSpec(
+                    recipient=mgr,
+                    title=f"Late Settlement Refund Attention #{wo.work_order_number}",
+                    message=f"Automatic refund of {amount} on WorkOrder #{wo.work_order_number} requires attention.",
+                    link=workshop_manager_booking_link(wo.booking_id),
+                )
+            )
+    return specs
+
+
+def _workshop_refund_processed(entry):
+    from apps.workshops.models import WorkshopRefund
+    from apps.workshops.notification_helpers import (
+        buyer_workshop_booking_link,
+        get_workshop_manager_recipients,
+        workshop_manager_booking_link,
+    )
+
+    refund = (
+        WorkshopRefund.objects.select_related(
+            'booking', 'booking__buyer', 'booking__workshop', 'booking__workshop__organisation'
+        )
+        .filter(pk=entry.resource_id)
+        .first()
+    )
+    if not refund or not refund.booking:
+        return []
+
+    booking = refund.booking
+    specs = []
+    if booking.buyer and booking.buyer.is_active and booking.buyer_id != entry.actor_id:
+        specs.append(
+            NotificationSpec(
+                recipient=booking.buyer,
+                title=f"Workshop Refund Processed #{refund.refund_number}",
+                message=(
+                    f"Your refund of {refund.currency} {refund.amount} for booking "
+                    f"#{booking.booking_number} has been processed."
+                ),
+                link=buyer_workshop_booking_link(booking.id),
+            )
+        )
+    for mgr in get_workshop_manager_recipients(
+        booking.workshop,
+        exclude_user_id=entry.actor_id,
+    ):
+        specs.append(
+            NotificationSpec(
+                recipient=mgr,
+                title=f"Workshop Refund Issued #{refund.refund_number}",
+                message=(
+                    f"Refund #{refund.refund_number} ({refund.currency} {refund.amount}) "
+                    f"for booking #{booking.booking_number} succeeded."
+                ),
+                link=workshop_manager_booking_link(booking.id),
+            )
+        )
+    return specs
+
+
+def _approval_request_created(entry):
+    from apps.identity.models import ApprovalRequest
+
+    req = ApprovalRequest.objects.select_related('requester').filter(pk=entry.resource_id).first()
+    if req is None or req.status != 'PENDING':
+        return []
+
+    return [
+        NotificationSpec(
+            recipient=checker,
+            title="Approval Request Requires Review",
+            message=(
+                f"Action '{req.action_type}' ({req.currency} {req.amount or '0.00'}) was submitted "
+                f"for maker-checker approval."
+            ),
+            link="/platform?tab=admin_approvals",
+        )
+        for checker in get_platform_staff_recipients('finance.payout', exclude_user_id=req.requester_id)
+    ]
+
+
+def _approval_request_decision(entry):
+    from apps.identity.models import ApprovalRequest
+
+    req = ApprovalRequest.objects.select_related('requester').filter(pk=entry.resource_id).first()
+    if req is None or not req.requester or not req.requester.is_active:
+        return []
+    if req.requester_id == entry.actor_id:
+        return []
+
+    if entry.event_type == 'approval.request.approved':
+        if req.status not in ('APPROVED', 'EXECUTED'):
+            return []
+        title = "Approval Request Approved"
+        message = f"Your request '{req.action_type}' ({req.target_type}) has been approved."
+    else:
+        if req.status != 'REJECTED':
+            return []
+        reason = req.rejection_reason or (entry.metadata or {}).get('rejection_reason', '')
+        title = "Approval Request Rejected"
+        message = _with_reason(f"Your request '{req.action_type}' ({req.target_type}) was rejected.", reason)
+
+    return [
+        NotificationSpec(
+            recipient=req.requester,
+            title=title,
+            message=message,
+            link="/platform?tab=admin_approvals",
+        )
+    ]
+
+
+def _support_ticket_reassigned(entry):
+    from apps.support.models import Ticket
+
+    ticket = Ticket.objects.select_related('assigned_to').filter(pk=entry.resource_id).first()
+    if not ticket:
+        return []
+
+    meta = entry.metadata or {}
+    if meta.get('reason') == 'AGENT_DEACTIVATED' or not ticket.assigned_to:
+        leads = get_platform_staff_recipients('support.ticket.assign', exclude_user_id=entry.actor_id)
+        return [
+            NotificationSpec(
+                recipient=lead,
+                title=f"Support Ticket Needs Reassignment: {ticket.ticket_number}",
+                message=f"Ticket {ticket.ticket_number} ('{ticket.subject}') became unassigned and needs triage.",
+                link=f"/platform?tab=support_overview&ticket_id={ticket.id}",
+            )
+            for lead in leads
+        ]
+
+    if not ticket.assigned_to.is_active or ticket.assigned_to_id == entry.actor_id:
+        return []
+
+    return [
+        NotificationSpec(
+            recipient=ticket.assigned_to,
+            title=f"Support Ticket Assigned: {ticket.ticket_number}",
+            message=f"Ticket {ticket.ticket_number} ('{ticket.subject}') was reassigned to you.",
+            link=f"/platform?tab=support_overview&ticket_id={ticket.id}",
+        )
+    ]
+
+
+def _support_ticket_attachment_uploaded(entry):
+    from apps.support.models import Ticket
+
+    ticket = Ticket.objects.select_related('customer', 'assigned_to').filter(pk=entry.resource_id).first()
+    if not ticket:
+        return []
+
+    if entry.actor_id == ticket.customer_id:
+        if ticket.assigned_to and ticket.assigned_to.is_active and ticket.assigned_to_id != entry.actor_id:
+            return [
+                NotificationSpec(
+                    recipient=ticket.assigned_to,
+                    title=f"New Attachment on {ticket.ticket_number}",
+                    message=f"Customer added an attachment on ticket {ticket.ticket_number}: '{ticket.subject}'.",
+                    link=f"/platform?tab=support_overview&ticket_id={ticket.id}",
+                )
+            ]
+        return []
+
+    if ticket.customer and ticket.customer.is_active and ticket.customer_id != entry.actor_id:
+        return [
+            NotificationSpec(
+                recipient=ticket.customer,
+                title=f"New Attachment on {ticket.ticket_number}",
+                message=f"Support added an attachment on your ticket {ticket.ticket_number}: '{ticket.subject}'.",
+                link=f"/platform?tab=my_tickets&ticket_id={ticket.id}",
+            )
+        ]
+    return []
+
+
+def _account_lifecycle_reactivated(entry):
+    from apps.identity.models import User
+
+    user = User.objects.filter(pk=entry.resource_id, is_active=True).first()
+    if user is None or user.id == entry.actor_id:
+        return []
+
+    return [
+        NotificationSpec(
+            recipient=user,
+            title="Account Reactivated",
+            message="Your DriverXtra account access has been reactivated by platform administration.",
+            link=_tab_link('profile'),
+        )
+    ]
+
+
 EVENT_RESOLVERS = {
     # Phase 1 & 2
+    'seller.application.submitted': _seller_application_submitted,
     'seller.application.approved': _seller_application_decision,
     'seller.application.rejected': _seller_application_decision,
+    'seller.account.reactivated': _account_lifecycle_reactivated,
+    'buyer.account.reactivated': _account_lifecycle_reactivated,
     'listing.approved': _listing_decision,
     'listing.rejected': _listing_decision,
     'listing.changes_requested': _listing_decision,
+    'catalogue.application.submitted': _catalogue_submission_pending,
     'catalogue.application.approved': _catalogue_application_decision,
     'catalogue.application.rejected': _catalogue_application_decision,
     'catalogue.application.changes_requested': _catalogue_application_decision,
+    'catalogue.photo_proposal.submitted': _catalogue_submission_pending,
     'catalogue.photo_proposal.approved': _photo_proposal_decision,
     'catalogue.photo_proposal.rejected': _photo_proposal_decision,
+    'bulk_upload.retry_dispatched': _bulk_upload_retry_dispatched,
     'marketplace.vehicle_enquiry.created': _vehicle_enquiry_created,
     'marketplace.vehicle_enquiry.updated': _vehicle_enquiry_updated,
     'marketplace.vehicle_offer.submitted': _vehicle_offer_submitted,
     'marketplace.vehicle_offer.countered': _vehicle_offer_countered,
     'marketplace.vehicle_offer.accepted': _vehicle_offer_accepted,
     'marketplace.vehicle_offer.rejected': _vehicle_offer_rejected,
+    'marketplace.vehicle_offer.withdrawn': _vehicle_offer_withdrawn,
     'marketplace.vehicle_offer.superseded': _vehicle_offer_superseded,
     'marketplace.vehicle_offer.expired': _vehicle_offer_expired,
     'marketplace.vehicle_order.created': _vehicle_order_created,
@@ -1551,6 +2278,10 @@ EVENT_RESOLVERS = {
     'marketplace.order.created': _order_created,
     'marketplace.order.payment_verified': _order_payment_verified,
     'marketplace.order.payment_verification_failed': _order_payment_verification_failed,
+    'marketplace.order.payment_failed': _order_payment_failed,
+    'marketplace.order.payment_cancelled': _order_payment_cancelled,
+    'marketplace.order.late_payment_refunded': _order_late_payment_refunded,
+    'marketplace.order.late_webhook_refunded': _order_late_payment_refunded,
     'marketplace.order.status_updated': _order_status_updated,
     'marketplace.order.buyer_cancelled': _order_buyer_cancelled,
     'marketplace.order.cod_collection_updated': _order_cod_collection_updated,
@@ -1565,9 +2296,13 @@ EVENT_RESOLVERS = {
     'marketplace.return.rejected': _return_decision,
     'marketplace.return.completed': _return_completed,
     'marketplace.refund.created': _refund_created,
+    'marketplace.refund.approved': _refund_approved,
     'marketplace.refund.processed': _refund_processed,
     'marketplace.refund.rejected': _refund_rejected,
     'marketplace.refund.failed': _refund_failed,
+    'marketplace.refund.reconciled_success': _refund_reconciled_success,
+    'marketplace.refund.reconciled_failed': _refund_reconciled_failed,
+    'marketplace.refund.manual_resolution': _refund_manual_resolution,
 
     # Disputes
     'marketplace.dispute.created': _dispute_created,
@@ -1576,18 +2311,39 @@ EVENT_RESOLVERS = {
 
     # Reviews & Moderation
     'marketplace.product_review.created': _product_review_created,
+    'marketplace.seller_review.created': _seller_review_created,
     'marketplace.productreview.replied': _review_replied,
     'marketplace.sellerreview.replied': _review_replied,
     'marketplace.review.moderated': _review_moderated,
 
+    # Approvals (Maker-Checker)
+    'approval.request.created': _approval_request_created,
+    'approval.request.approved': _approval_request_decision,
+    'approval.request.rejected': _approval_request_decision,
+
     # Support Tickets
     'support.ticket.created': _support_ticket_created,
     'support.ticket.assigned': _support_ticket_assigned,
+    'support.ticket.reassigned': _support_ticket_reassigned,
     'support.ticket.customer_replied': _support_ticket_customer_replied,
     'support.ticket.agent_replied': _support_ticket_agent_replied,
+    'support.ticket.attachment_uploaded': _support_ticket_attachment_uploaded,
     'support.ticket.status_updated': _support_ticket_status_updated,
     'support.ticket.sla_breached': _support_ticket_sla_breached,
     'support.ticket.escalated': _support_ticket_escalated,
+
+    # Workshop Governance, Payments & Refund Operations
+    'workshop.verified': _workshop_governance_decision,
+    'workshop.unverified': _workshop_governance_decision,
+    'workshop.suspended': _workshop_governance_decision,
+    'workshop.reactivated': _workshop_governance_decision,
+    'workshop.quotation.deposit_failed': _workshop_quotation_deposit_failed,
+    'workshop.work_order.settlement_failed': _workshop_settlement_failed,
+    'workshop.work_order.late_settlement_refunded': _workshop_late_settlement_refunded,
+    'workshop.refund.processed': _workshop_refund_processed,
+    'workshop.refund.failed': _workshop_refund_failed,
+    'workshop.refund.reconciled_failed': _workshop_refund_failed,
+    'workshop.refund.reconciled_succeeded': _workshop_refund_reconciled_succeeded,
 }
 
 

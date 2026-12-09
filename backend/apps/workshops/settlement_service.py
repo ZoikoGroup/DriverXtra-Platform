@@ -34,6 +34,12 @@ from apps.workshops.models import (
 )
 from platform_core.audit.writer import record_audit_entry
 from apps.notifications.services import create_notification
+from apps.workshops.notification_helpers import (
+    buyer_workshop_booking_link,
+    dispatch_notifications,
+    get_workshop_manager_recipients,
+    workshop_manager_work_order_link,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -294,7 +300,8 @@ class WorkOrderSettlementService:
             .get(id=work_order_id)
         )
 
-        if work_order.buyer_id != actor.id and not (actor.is_staff or actor.is_superuser):
+        from apps.workshops.permissions import is_effective_platform_admin
+        if work_order.buyer_id != actor.id and not is_effective_platform_admin(actor):
             raise DjangoValidationError("Only the authorized buyer can verify payment for this work order.")
 
         client_session_id = (
@@ -561,23 +568,25 @@ class WorkOrderSettlementService:
                         audit_entry=audit,
                         title=f"Payment Received #{locked_wo.work_order_number}",
                         message=f"Your balance payment of {payment_record.currency} {payment_record.amount} for Work Order #{locked_wo.work_order_number} has been verified.",
-                        link="/platform?tab=workshops",
+                        link=buyer_workshop_booking_link(locked_wo.booking_id, work_order_id=locked_wo.id),
                         resource_type="WorkOrder",
                         resource_id=str(locked_wo.id),
                         event_type="workshop.work_order.balance_paid",
                     )
-                    org_owner = getattr(locked_wo.workshop.organisation, 'created_by', None)
-                    if org_owner:
-                        create_notification(
-                            recipient=org_owner,
-                            audit_entry=audit,
-                            title=f"Work Order Payment #{locked_wo.work_order_number}",
-                            message=f"Customer {actor.full_name or actor.email} paid {payment_record.currency} {payment_record.amount} towards Work Order #{locked_wo.work_order_number}.",
-                            link="/platform?tab=workshop_landing",
-                            resource_type="WorkOrder",
-                            resource_id=str(locked_wo.id),
-                            event_type="workshop.work_order.balance_paid",
-                        )
+                    managers = get_workshop_manager_recipients(
+                        locked_wo.workshop,
+                        exclude_user_id=actor.id,
+                    )
+                    dispatch_notifications(
+                        managers,
+                        audit_entry=audit,
+                        title=f"Work Order Payment #{locked_wo.work_order_number}",
+                        message=f"Customer {actor.full_name or actor.email} paid {payment_record.currency} {payment_record.amount} towards Work Order #{locked_wo.work_order_number}.",
+                        link=workshop_manager_work_order_link(locked_wo.id),
+                        resource_type="WorkOrder",
+                        resource_id=str(locked_wo.id),
+                        event_type="workshop.work_order.balance_paid",
+                    )
             except Exception as notify_exc:
                 logger.warning("Failed to dispatch settlement notification: %s", notify_exc)
 
@@ -830,7 +839,38 @@ class WorkOrderSettlementService:
             webhook_record.save(update_fields=['processed', 'work_order', 'updated_at'])
             return True, "Refund processed successfully via webhook"
 
-        # Dispatch verification
+        # Handle failed or expired payment events (never trigger payment success verification)
+        if event_type in ('payment.failed', 'payment_intent.payment_failed', 'checkout.session.expired', 'checkout.session.async_payment_failed'):
+            with transaction.atomic():
+                p_locked = WorkOrderPayment.objects.select_for_update().get(id=payment.id)
+                if p_locked.status == WorkOrderPaymentStatusChoices.PENDING:
+                    p_locked.status = WorkOrderPaymentStatusChoices.FAILED
+                    p_locked.error_message = f"Gateway webhook reported {event_type}"
+                    p_locked.save(update_fields=['status', 'error_message', 'updated_at'])
+                    record_audit_entry(
+                        event_type="workshop.work_order.settlement_failed",
+                        action="workshop:work_order.settlement_failed",
+                        resource_type="WorkOrder",
+                        resource_id=str(work_order.id),
+                        actor_id=payment.created_by_id,
+                        metadata={
+                            "work_order_number": work_order.work_order_number,
+                            "payment_number": p_locked.payment_number,
+                            "webhook_event_id": event_id,
+                            "event_type": event_type,
+                            "provider": p_name,
+                        },
+                    )
+            webhook_record.processed = True
+            webhook_record.save(update_fields=['processed', 'work_order', 'updated_at'])
+            return True, f"Failure event {event_type} recorded"
+
+        if event_type not in ('payment.captured', 'order.paid', 'checkout.session.completed', 'payment_intent.succeeded'):
+            webhook_record.processed = True
+            webhook_record.save(update_fields=['processed', 'work_order', 'updated_at'])
+            return True, f"Event {event_type} acknowledged without state change"
+
+        # Dispatch verification for capture/success events only
         try:
             if p_name == 'RAZORPAY':
                 valid_payment_sig = hmac.new(
@@ -844,7 +884,21 @@ class WorkOrderSettlementService:
                     'razorpay_signature': valid_payment_sig,
                 }
             else:
-                verification_payload = payload
+                data_obj = payload.get('data', {}).get('object', {}) or {}
+                if event_type == 'checkout.session.completed' and str(data_obj.get('payment_status', '')).lower() != 'paid':
+                    webhook_record.error_message = f"Stripe checkout.session.completed has unpaid status '{data_obj.get('payment_status')}'."
+                    webhook_record.save(update_fields=['error_message', 'work_order', 'updated_at'])
+                    return False, webhook_record.error_message
+
+                verification_payload = {}
+                if payment_order_id.startswith('cs_') or str(data_obj.get('object', '')).lower() == 'checkout.session' or event_type.startswith('checkout.session'):
+                    verification_payload['session_id'] = payment_order_id
+                if payment_id and str(payment_id).startswith('pi_'):
+                    verification_payload['payment_intent_id'] = payment_id
+                elif payment_id and not verification_payload.get('session_id'):
+                    verification_payload['payment_intent_id'] = payment_id
+                if data_obj.get('payment_status'):
+                    verification_payload['payment_status'] = data_obj.get('payment_status')
 
             cls.verify_settlement_payment(
                 work_order_id=work_order.id,

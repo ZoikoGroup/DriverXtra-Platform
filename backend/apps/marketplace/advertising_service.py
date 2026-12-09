@@ -49,10 +49,18 @@ from apps.marketplace.advertising_pricing import (
     is_live_advertising_charge_authorized,
     is_live_advertising_refund_authorized,
 )
-from apps.notifications.services import create_notification
+from apps.notifications.services import create_notification, get_platform_staff_recipients
 from platform_core.audit.writer import record_audit_entry
 
 logger = logging.getLogger(__name__)
+
+
+def _seller_advertising_link(campaign_id) -> str:
+    return f"/platform?tab=seller_advertising&campaign_id={campaign_id}"
+
+
+def _admin_advertising_link(campaign_id) -> str:
+    return f"/platform?tab=admin_advertising&campaign_id={campaign_id}"
 
 
 def _is_advertising_manager(user) -> bool:
@@ -347,8 +355,26 @@ class AdvertisingCampaignService:
                 audit_entry=audit_entry,
                 title="Advertising Campaign Submitted",
                 message=f"Campaign '{campaign.title}' has been submitted for staff review.",
+                link=_seller_advertising_link(campaign.id),
                 resource_type="AdvertisingCampaign",
                 resource_id=str(campaign.id),
+                event_type="advertising.campaign.submitted",
+            )
+
+        reviewers = get_platform_staff_recipients(
+            permission_code="advertising.review",
+            exclude_user_id=campaign.seller_id,
+        )
+        for reviewer in reviewers:
+            create_notification(
+                recipient=reviewer,
+                audit_entry=audit_entry,
+                title="Advertising Campaign Review Required",
+                message=f"Seller {seller.full_name or seller.email} submitted campaign '{campaign.title}' for approval.",
+                link=_admin_advertising_link(campaign.id),
+                resource_type="AdvertisingCampaign",
+                resource_id=str(campaign.id),
+                event_type="advertising.campaign.submitted",
             )
 
         return campaign
@@ -397,8 +423,10 @@ class AdvertisingCampaignService:
                 audit_entry=audit_entry,
                 title="Advertising Campaign Approved!",
                 message=f"Your campaign '{campaign.title}' has been approved. Please complete payment to activate.",
+                link=_seller_advertising_link(campaign.id),
                 resource_type="AdvertisingCampaign",
                 resource_id=str(campaign.id),
+                event_type="advertising.campaign.approved",
             )
 
         return campaign
@@ -450,8 +478,10 @@ class AdvertisingCampaignService:
                 audit_entry=audit_entry,
                 title="Advertising Campaign Rejected",
                 message=f"Your campaign '{campaign.title}' was rejected: {clean_reason}",
+                link=_seller_advertising_link(campaign.id),
                 resource_type="AdvertisingCampaign",
                 resource_id=str(campaign.id),
+                event_type="advertising.campaign.rejected",
             )
 
         return campaign
@@ -605,13 +635,20 @@ class AdvertisingCampaignService:
         )
 
         if campaign.seller:
+            pay_event_type = (
+                "advertising.payment.confirmed"
+                if not activation_held
+                else "advertising.payment.confirmed_activation_held"
+            )
             create_notification(
                 recipient=campaign.seller,
                 audit_entry=audit_entry,
                 title="Advertising Payment Confirmed",
                 message=f"Payment of {currency} {amount_minor / 100:.2f} confirmed for campaign '{campaign.title}'. Status: {campaign.get_status_display()}.",
+                link=_seller_advertising_link(campaign.id),
                 resource_type="AdvertisingCampaign",
                 resource_id=str(campaign.id),
+                event_type=pay_event_type,
             )
 
         return payment
@@ -634,7 +671,7 @@ class AdvertisingCampaignService:
         campaign.paused_at = timezone.now()
         campaign.save(update_fields=['status', 'paused_at', 'updated_at'])
 
-        record_audit_entry(
+        pause_audit = record_audit_entry(
             event_type="advertising.campaign.paused",
             action="advertising:pause",
             resource_type="AdvertisingCampaign",
@@ -642,6 +679,21 @@ class AdvertisingCampaignService:
             actor_id=acting_user.id if acting_user else None,
             operating_org_id=campaign.organisation_id,
         )
+        if (
+            campaign.seller
+            and getattr(campaign.seller, "is_active", False)
+            and (not acting_user or acting_user.id != campaign.seller_id)
+        ):
+            create_notification(
+                recipient=campaign.seller,
+                audit_entry=pause_audit,
+                title="Advertising Campaign Paused",
+                message=f"Your campaign '{campaign.title}' has been paused.",
+                link=_seller_advertising_link(campaign.id),
+                resource_type="AdvertisingCampaign",
+                resource_id=str(campaign.id),
+                event_type="advertising.campaign.paused",
+            )
         return campaign
 
     @classmethod
@@ -669,7 +721,7 @@ class AdvertisingCampaignService:
 
         campaign.save(update_fields=['status', 'completed_at', 'updated_at'])
 
-        record_audit_entry(
+        resume_audit = record_audit_entry(
             event_type="advertising.campaign.resumed",
             action="advertising:resume",
             resource_type="AdvertisingCampaign",
@@ -678,6 +730,31 @@ class AdvertisingCampaignService:
             operating_org_id=campaign.organisation_id,
             metadata={"new_status": campaign.status},
         )
+        if (
+            campaign.seller
+            and getattr(campaign.seller, "is_active", False)
+            and (not acting_user or acting_user.id != campaign.seller_id or campaign.status == CampaignStatusChoices.COMPLETED)
+        ):
+            ev = (
+                "advertising.campaign.completed"
+                if campaign.status == CampaignStatusChoices.COMPLETED
+                else "advertising.campaign.resumed"
+            )
+            title = (
+                "Advertising Campaign Completed"
+                if campaign.status == CampaignStatusChoices.COMPLETED
+                else "Advertising Campaign Resumed"
+            )
+            create_notification(
+                recipient=campaign.seller,
+                audit_entry=resume_audit,
+                title=title,
+                message=f"Campaign '{campaign.title}' status is now {campaign.get_status_display()}.",
+                link=_seller_advertising_link(campaign.id),
+                resource_type="AdvertisingCampaign",
+                resource_id=str(campaign.id),
+                event_type=ev,
+            )
         return campaign
 
     @classmethod
@@ -738,8 +815,10 @@ class AdvertisingCampaignService:
                 audit_entry=audit_entry,
                 title="Advertising Campaign Cancelled",
                 message=f"Campaign '{campaign.title}' has been cancelled. Refund due: {campaign.currency} {refund_minor / 100:.2f}.",
+                link=_seller_advertising_link(campaign.id),
                 resource_type="AdvertisingCampaign",
                 resource_id=str(campaign.id),
+                event_type="advertising.campaign.cancelled",
             )
 
         return campaign, refund_minor
@@ -1120,16 +1199,44 @@ class AdvertisingCampaignService:
     def activate_scheduled_campaigns(cls) -> int:
         """Finds SCHEDULED campaigns whose start_date has arrived and activates them."""
         today = timezone.localdate()
-        scheduled_qs = AdvertisingCampaign.objects.filter(
+        scheduled_qs = AdvertisingCampaign.objects.select_related('seller').filter(
             status=CampaignStatusChoices.SCHEDULED,
             payment_status=CampaignPaymentStatusChoices.PAID,
             start_date__lte=today,
             end_date__gte=today,
         )
-        activated_count = scheduled_qs.update(
+        campaigns = list(scheduled_qs)
+        if not campaigns:
+            return 0
+        activated_count = AdvertisingCampaign.objects.filter(
+            id__in=[c.id for c in campaigns]
+        ).update(
             status=CampaignStatusChoices.ACTIVE,
             updated_at=timezone.now(),
         )
+        for c in campaigns:
+            try:
+                audit_entry = record_audit_entry(
+                    event_type="advertising.campaign.activated",
+                    action="advertising:activate",
+                    resource_type="AdvertisingCampaign",
+                    resource_id=str(c.id),
+                    actor_id=None,
+                    operating_org_id=c.organisation_id,
+                )
+                if c.seller and getattr(c.seller, "is_active", False):
+                    create_notification(
+                        recipient=c.seller,
+                        audit_entry=audit_entry,
+                        title="Advertising Campaign Live",
+                        message=f"Your scheduled campaign '{c.title}' is now active and live.",
+                        link=_seller_advertising_link(c.id),
+                        resource_type="AdvertisingCampaign",
+                        resource_id=str(c.id),
+                        event_type="advertising.campaign.activated",
+                    )
+            except Exception as exc:
+                logger.warning("Failed to dispatch campaign activation notification for %s: %s", c.id, exc)
         if activated_count > 0:
             logger.info("Activated %d scheduled advertising campaigns.", activated_count)
         return activated_count
@@ -1138,15 +1245,44 @@ class AdvertisingCampaignService:
     def complete_expired_campaigns(cls) -> int:
         """Finds ACTIVE or PAUSED campaigns whose end_date has passed and marks them COMPLETED."""
         today = timezone.localdate()
-        expired_qs = AdvertisingCampaign.objects.filter(
+        now = timezone.now()
+        expired_qs = AdvertisingCampaign.objects.select_related('seller').filter(
             status__in=[CampaignStatusChoices.ACTIVE, CampaignStatusChoices.PAUSED],
             end_date__lt=today,
         )
-        completed_count = expired_qs.update(
+        campaigns = list(expired_qs)
+        if not campaigns:
+            return 0
+        completed_count = AdvertisingCampaign.objects.filter(
+            id__in=[c.id for c in campaigns]
+        ).update(
             status=CampaignStatusChoices.COMPLETED,
-            completed_at=timezone.now(),
-            updated_at=timezone.now(),
+            completed_at=now,
+            updated_at=now,
         )
+        for c in campaigns:
+            try:
+                audit_entry = record_audit_entry(
+                    event_type="advertising.campaign.completed",
+                    action="advertising:complete",
+                    resource_type="AdvertisingCampaign",
+                    resource_id=str(c.id),
+                    actor_id=None,
+                    operating_org_id=c.organisation_id,
+                )
+                if c.seller and getattr(c.seller, "is_active", False):
+                    create_notification(
+                        recipient=c.seller,
+                        audit_entry=audit_entry,
+                        title="Advertising Campaign Completed",
+                        message=f"Your campaign '{c.title}' has reached its end date and is now completed.",
+                        link=_seller_advertising_link(c.id),
+                        resource_type="AdvertisingCampaign",
+                        resource_id=str(c.id),
+                        event_type="advertising.campaign.completed",
+                    )
+            except Exception as exc:
+                logger.warning("Failed to dispatch campaign completion notification for %s: %s", c.id, exc)
         if completed_count > 0:
             logger.info("Completed %d expired advertising campaigns.", completed_count)
         return completed_count

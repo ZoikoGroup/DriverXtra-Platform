@@ -55,6 +55,8 @@ jobs:
           TEST_USE_SQLITE: "True"
         run: |
           set +e
+          python manage.py check && \
+          python manage.py makemigrations --check --dry-run && \
           python -m pytest
           exit_code=$?
           echo "exit_code=${exit_code}" >> "${GITHUB_OUTPUT}"
@@ -73,7 +75,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          npm run build
+          npx tsc --noEmit && npm run build
           exit_code=$?
           echo "exit_code=${exit_code}" >> "${GITHUB_OUTPUT}"
           exit 0
@@ -216,6 +218,8 @@ jobs:
           fi
 
   deploy:
+    needs: [technical-evidence]
+    if: ${{ needs.technical-evidence.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

@@ -34,6 +34,11 @@ from apps.workshops.views import (
     WorkOrderPartUsageListCreateView,
     WorkOrderPartUsageDetailView,
     WorkshopTechnicianListView,
+    WorkshopTeamListCreateView,
+    WorkshopTeamUserSearchView,
+    WorkshopTeamMemberDetailView,
+    WorkshopTeamMemberActivateView,
+    WorkshopTeamMemberDeactivateView,
     BuyerWorkOrderDetailView,
     WorkOrderSettlementDetailView,
     WorkOrderSettlementSessionCreateView,
@@ -64,6 +69,10 @@ from apps.workshops.views import (
     TechnicianWorkOrderStatusUpdateView,
     TechnicianWorkOrderTaskUpdateView,
     TechnicianWorkOrderPartUsageView,
+    TechnicianDashboardSummaryView,
+    TechnicianInventoryListView,
+    TechnicianWorkOrderLabourListCreateView,
+    TechnicianWorkOrderLabourDetailView,
 )
 
 urlpatterns = [
@@ -110,14 +119,23 @@ urlpatterns = [
     path('manage/work-orders/<uuid:id>/parts/', WorkOrderPartUsageListCreateView.as_view(), name='workshop-work-order-parts'),
     path('manage/work-orders/<uuid:id>/parts/<uuid:part_id>/', WorkOrderPartUsageDetailView.as_view(), name='workshop-work-order-part-detail'),
     path('manage/technicians/', WorkshopTechnicianListView.as_view(), name='workshop-technicians-list'),
+    path('manage/team/', WorkshopTeamListCreateView.as_view(), name='workshop-team-list-create'),
+    path('manage/team/search-user/', WorkshopTeamUserSearchView.as_view(), name='workshop-team-search-user'),
+    path('manage/team/<uuid:id>/', WorkshopTeamMemberDetailView.as_view(), name='workshop-team-member-detail'),
+    path('manage/team/<uuid:id>/activate/', WorkshopTeamMemberActivateView.as_view(), name='workshop-team-member-activate'),
+    path('manage/team/<uuid:id>/deactivate/', WorkshopTeamMemberDeactivateView.as_view(), name='workshop-team-member-deactivate'),
     path('manage/settlements/', WorkshopSettlementManageListView.as_view(), name='workshop-manage-settlements'),
     path('manage/invoices/', WorkshopInvoiceManageListView.as_view(), name='workshop-manage-invoices'),
 
-    # Technician Mobile Workflow
+    # Technician Dashboard & Mobile Workflow
+    path('technician/dashboard/', TechnicianDashboardSummaryView.as_view(), name='workshop-technician-dashboard'),
+    path('technician/inventory/', TechnicianInventoryListView.as_view(), name='workshop-technician-inventory'),
     path('technician/work-orders/', TechnicianWorkOrderListView.as_view(), name='workshop-technician-work-orders-list'),
     path('technician/work-orders/<uuid:id>/', TechnicianWorkOrderDetailView.as_view(), name='workshop-technician-work-order-detail'),
     path('technician/work-orders/<uuid:id>/status/', TechnicianWorkOrderStatusUpdateView.as_view(), name='workshop-technician-work-order-status-update'),
     path('technician/work-orders/<uuid:id>/tasks/<uuid:task_id>/', TechnicianWorkOrderTaskUpdateView.as_view(), name='workshop-technician-work-order-task-update'),
+    path('technician/work-orders/<uuid:id>/labour/', TechnicianWorkOrderLabourListCreateView.as_view(), name='workshop-technician-work-order-labour'),
+    path('technician/work-orders/<uuid:id>/labour/<uuid:entry_id>/', TechnicianWorkOrderLabourDetailView.as_view(), name='workshop-technician-work-order-labour-detail'),
     path('technician/work-orders/<uuid:id>/parts/', TechnicianWorkOrderPartUsageView.as_view(), name='workshop-technician-work-order-parts'),
 
     # Buyer Work Order inspection & Settlement

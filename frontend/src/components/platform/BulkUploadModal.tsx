@@ -38,6 +38,7 @@ interface BulkUploadModalProps {
   isOpen: boolean;
   onClose: () => void;
   initialUploadType?: "VEHICLES" | "SPARE_PARTS";
+  initialJobId?: string;
   userOrgs?: BackendOrganisation[];
   onUploadComplete?: () => void;
 }
@@ -64,6 +65,7 @@ export default function BulkUploadModal({
   isOpen,
   onClose,
   initialUploadType = "VEHICLES",
+  initialJobId,
   userOrgs = [],
   onUploadComplete,
 }: BulkUploadModalProps) {
@@ -116,6 +118,7 @@ export default function BulkUploadModal({
   const zipInputRef = useRef<HTMLInputElement>(null);
   const pollingRef = useRef<NodeJS.Timeout | null>(null);
   const isMountedRef = useRef<boolean>(true);
+  const lastHandledInitialJobIdRef = useRef<string | null>(null);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -376,13 +379,46 @@ export default function BulkUploadModal({
   }, [fetchJobStatus]);
 
   // Stop polling on close or unmount
-  const stopPolling = () => {
+  const stopPolling = useCallback(() => {
     if (pollingRef.current) {
       clearInterval(pollingRef.current);
       pollingRef.current = null;
     }
     setIsPolling(false);
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen || !initialJobId || lastHandledInitialJobIdRef.current === initialJobId) {
+      return;
+    }
+    lastHandledInitialJobIdRef.current = initialJobId;
+    let ignore = false;
+    api.marketplace
+      .getBulkUploadJob(initialJobId)
+      .then((job) => {
+        if (ignore || !isMountedRef.current) return;
+        setActiveJob(job);
+        setActiveTab("progress");
+        if (!job.is_finished && ["PENDING", "PROCESSING", "PARSING"].includes(job.status)) {
+          startPolling(job.id);
+        } else {
+          stopPolling();
+          if (job.failed_rows > 0) {
+            void loadJobErrors(job.id, 1, false);
+          } else {
+            setJobErrors([]);
+          }
+        }
+      })
+      .catch(() => {
+        if (!ignore && isMountedRef.current) {
+          setActiveTab("history");
+        }
+      });
+    return () => {
+      ignore = true;
+    };
+  }, [isOpen, initialJobId, startPolling, stopPolling, loadJobErrors]);
 
   const handleExportErrors = async (jobId: string) => {
     setExportingErrors(true);

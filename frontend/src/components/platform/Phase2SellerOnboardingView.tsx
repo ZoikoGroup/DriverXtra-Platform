@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
 import {
   api,
@@ -28,7 +28,13 @@ import {
   Eye
 } from "lucide-react";
 
-export default function Phase2SellerOnboardingView({ initialTab }: { initialTab?: "my_application" | "admin_queue" }) {
+export default function Phase2SellerOnboardingView({
+  initialTab,
+  initialApplicationId,
+}: {
+  initialTab?: "my_application" | "admin_queue";
+  initialApplicationId?: string;
+}) {
   const { user } = useAuth();
 
   // Robust check for staff/admin permissions
@@ -83,6 +89,7 @@ export default function Phase2SellerOnboardingView({ initialTab }: { initialTab?
   const [reviewModalApp, setReviewModalApp] = useState<SellerApplication | null>(null);
   const [rejectionReason, setRejectionReason] = useState("");
   const [isReviewing, setIsReviewing] = useState(false);
+  const lastHandledApplicationIdRef = useRef<string | null>(null);
 
   const showSuccess = (msg: string) => {
     setSuccessMsg(msg);
@@ -211,6 +218,46 @@ export default function Phase2SellerOnboardingView({ initialTab }: { initialTab?
       ignore = true;
     };
   }, [activeTab, isStaffOrAdmin, adminFilterStatus]);
+
+  useEffect(() => {
+    if (!initialApplicationId || !isStaffOrAdmin || lastHandledApplicationIdRef.current === initialApplicationId) {
+      return;
+    }
+    let ignore = false;
+    if (activeTab !== "admin_queue") {
+      queueMicrotask(() => {
+        if (!ignore) setActiveTab("admin_queue");
+      });
+      return () => {
+        ignore = true;
+      };
+    }
+    const match = adminApplications.find((app) => app.id === initialApplicationId);
+    if (match) {
+      lastHandledApplicationIdRef.current = initialApplicationId;
+      queueMicrotask(() => {
+        if (!ignore) setReviewModalApp(match);
+      });
+      return () => {
+        ignore = true;
+      };
+    }
+    if (isLoadingAdminList) {
+      return () => {
+        ignore = true;
+      };
+    }
+    lastHandledApplicationIdRef.current = initialApplicationId;
+    api.seller
+      .getAdminApplication(initialApplicationId)
+      .then((app) => {
+        if (!ignore && app) setReviewModalApp(app);
+      })
+      .catch(() => {});
+    return () => {
+      ignore = true;
+    };
+  }, [initialApplicationId, isStaffOrAdmin, activeTab, adminApplications, isLoadingAdminList]);
 
   const getPayloadFromForm = (): SellerApplicationCreateUpdatePayload => {
     return {

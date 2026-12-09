@@ -89,7 +89,13 @@ export default function AdminBuyerManagementView() {
   }, [currentPage, pageSize, searchQuery, statusFilter, emailVerifiedFilter, ordering]);
 
   useEffect(() => {
-    fetchBuyers();
+    let ignore = false;
+    Promise.resolve().then(() => {
+      if (!ignore) void fetchBuyers();
+    });
+    return () => {
+      ignore = true;
+    };
   }, [fetchBuyers]);
 
   // Fetch full details when opening drawer

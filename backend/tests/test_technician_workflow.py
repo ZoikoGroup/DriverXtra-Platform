@@ -273,8 +273,8 @@ def test_technician_updates_task_progress(assigned_work_order, lead_technician):
 
 
 @pytest.mark.django_db
-def test_technician_status_transitions_workflow(assigned_work_order, lead_technician):
-    """Technician advances work order from ASSIGNED -> IN_PROGRESS -> QUALITY_CHECK -> COMPLETED."""
+def test_technician_status_transitions_workflow(assigned_work_order, lead_technician, workshop_owner):
+    """Technician advances work order ASSIGNED -> IN_PROGRESS -> QUALITY_CHECK; Owner completes."""
     client = APIClient()
     client.force_authenticate(user=lead_technician)
     url = f"/api/v1/workshops/technician/work-orders/{assigned_work_order.id}/status/"
@@ -291,8 +291,16 @@ def test_technician_status_transitions_workflow(assigned_work_order, lead_techni
     assigned_work_order.refresh_from_db()
     assert assigned_work_order.status == WorkOrderStatusChoices.QUALITY_CHECK
 
-    # Step 3: Complete job (QUALITY_CHECK -> COMPLETED)
-    resp3 = client.post(url, {"status": "COMPLETED", "quality_notes": "Final road test passed OK"}, format='json')
+    # Step 3: Technician cannot bypass Owner/Admin QC sign-off to COMPLETED
+    resp_forbidden = client.post(url, {"status": "COMPLETED", "quality_notes": "Bypass attempt"}, format='json')
+    assert resp_forbidden.status_code == status.HTTP_403_FORBIDDEN
+    assigned_work_order.refresh_from_db()
+    assert assigned_work_order.status == WorkOrderStatusChoices.QUALITY_CHECK
+
+    # Step 4: Workshop Owner passes quality check -> COMPLETED
+    owner_client = APIClient()
+    owner_client.force_authenticate(user=workshop_owner)
+    resp3 = owner_client.post(url, {"status": "COMPLETED", "quality_notes": "Final road test passed OK"}, format='json')
     assert resp3.status_code == status.HTTP_200_OK
     assigned_work_order.refresh_from_db()
     assert assigned_work_order.status == WorkOrderStatusChoices.COMPLETED

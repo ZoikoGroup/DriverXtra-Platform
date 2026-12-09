@@ -18,6 +18,7 @@ from apps.workshops.models import (
     WorkOrder,
     WorkOrderTask,
     WorkOrderPartUsage,
+    WorkOrderLabourEntry,
     WorkOrderStatusChoices,
     WorkOrderTaskStatusChoices,
     ChangeOrder,
@@ -34,6 +35,16 @@ from apps.identity.models import User
 from platform_core.audit.writer import record_audit_entry
 from apps.notifications.services import create_notification
 from apps.workshops.deposit_service import WorkshopDepositPaymentService
+from apps.workshops.notification_helpers import (
+    buyer_workshop_booking_link,
+    dispatch_notifications,
+    get_active_workshop_technician,
+    get_work_order_assigned_technicians,
+    get_workshop_manager_recipients,
+    technician_work_order_link,
+    workshop_manager_booking_link,
+    workshop_manager_work_order_link,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -107,29 +118,26 @@ class BookingService:
                 },
             )
 
-            # Send notification to workshop owner/admin
-            try:
-                org_owner = workshop.organisation.created_by
-                if org_owner and audit:
-                    create_notification(
-                        recipient=org_owner,
-                        audit_entry=audit,
-                        title=f"New Booking Request #{booking.booking_number}",
-                        message=f"{buyer.full_name or buyer.email} requested a booking for {booking.vehicle_make} {booking.vehicle_model} on {preferred_date}.",
-                        link="/platform?tab=workshop_landing",
-                        resource_type="WorkshopBooking",
-                        resource_id=str(booking.id),
-                        event_type="workshop.booking.created",
-                    )
-            except Exception as e:
-                logger.warning("Failed to dispatch booking notification: %s", e)
+            # Send notification to active workshop managers (OWNER + ADMIN)
+            managers = get_workshop_manager_recipients(workshop, exclude_user_id=buyer.id)
+            dispatch_notifications(
+                managers,
+                audit_entry=audit,
+                title=f"New Booking Request #{booking.booking_number}",
+                message=f"{buyer.full_name or buyer.email} requested a booking for {booking.vehicle_make} {booking.vehicle_model} on {preferred_date}.",
+                link=workshop_manager_booking_link(booking.id),
+                resource_type="WorkshopBooking",
+                resource_id=str(booking.id),
+                event_type="workshop.booking.created",
+            )
 
             return booking
 
     @classmethod
     def accept_booking(cls, booking: WorkshopBooking, actor: User, internal_notes: str = '') -> WorkshopBooking:
         with transaction.atomic():
-            booking = WorkshopBooking.objects.select_for_update().get(id=booking.id)
+            booking = WorkshopBooking.objects.select_for_update().select_related('assigned_technician').get(id=booking.id)
+            previous_tech = booking.assigned_technician
             if booking.status not in (BookingStatusChoices.REQUESTED, BookingStatusChoices.UNDER_REVIEW):
                 raise DjangoValidationError(f"Cannot accept booking in current status: {booking.status}")
 
@@ -148,13 +156,14 @@ class BookingService:
             )
 
             try:
-                if audit:
+                actor_id = actor.id if actor else None
+                if audit and booking.buyer and booking.buyer_id != actor_id:
                     create_notification(
                         recipient=booking.buyer,
                         audit_entry=audit,
                         title=f"Booking Accepted #{booking.booking_number}",
                         message=f"{booking.workshop.display_name} has accepted your booking request.",
-                        link="/platform?tab=my_orders",
+                        link=buyer_workshop_booking_link(booking.id),
                         resource_type="WorkshopBooking",
                         resource_id=str(booking.id),
                         event_type="workshop.booking.accepted",
@@ -170,7 +179,8 @@ class BookingService:
             raise DjangoValidationError("A rejection reason is mandatory.")
 
         with transaction.atomic():
-            booking = WorkshopBooking.objects.select_for_update().get(id=booking.id)
+            booking = WorkshopBooking.objects.select_for_update().select_related('assigned_technician').get(id=booking.id)
+            previous_tech = booking.assigned_technician
             if booking.status in (BookingStatusChoices.CONFIRMED, BookingStatusChoices.CANCELLED, BookingStatusChoices.REJECTED):
                 raise DjangoValidationError(f"Cannot reject booking in current status: {booking.status}")
 
@@ -188,13 +198,14 @@ class BookingService:
             )
 
             try:
-                if audit:
+                actor_id = actor.id if actor else None
+                if audit and booking.buyer and booking.buyer_id != actor_id:
                     create_notification(
                         recipient=booking.buyer,
                         audit_entry=audit,
                         title=f"Booking Update #{booking.booking_number}",
                         message=f"{booking.workshop.display_name} could not accept your booking: {reason}",
-                        link="/platform?tab=my_orders",
+                        link=buyer_workshop_booking_link(booking.id),
                         resource_type="WorkshopBooking",
                         resource_id=str(booking.id),
                         event_type="workshop.booking.rejected",
@@ -223,7 +234,8 @@ class BookingService:
         with transaction.atomic():
             # Lock the workshop profile row to serialize concurrent scheduling
             workshop = WorkshopProfile.objects.select_for_update().get(id=booking.workshop_id)
-            booking = WorkshopBooking.objects.select_for_update().get(id=booking.id)
+            booking = WorkshopBooking.objects.select_for_update().select_related('assigned_technician').get(id=booking.id)
+            previous_tech = booking.assigned_technician
 
             if booking.status in (BookingStatusChoices.CANCELLED, BookingStatusChoices.REJECTED):
                 raise DjangoValidationError(f"Cannot schedule an appointment for a {booking.status} booking.")
@@ -245,14 +257,24 @@ class BookingService:
             booking.scheduled_appointment_end = end_time
             booking.status = BookingStatusChoices.CONFIRMED
 
+            assigned_tech_obj = None
             if technician_id:
-                tech = User.objects.get(id=technician_id)
+                from apps.workshops.permissions import is_workshop_assignable_technician
+                tech = User.objects.filter(id=technician_id).first()
+                if not tech:
+                    raise DjangoValidationError("Selected technician does not exist.")
+                if not tech.is_active or not is_workshop_assignable_technician(tech, workshop):
+                    raise DjangoValidationError(
+                        "Assigned technician must be an active operational member of this workshop organisation."
+                    )
                 booking.assigned_technician = tech
+                assigned_tech_obj = tech
             if internal_notes:
                 booking.internal_notes = internal_notes
 
             booking.save()
 
+            actor_id = actor.id if actor else None
             audit = record_audit_entry(
                 event_type="workshop.booking.scheduled",
                 action="workshop:booking.schedule",
@@ -267,19 +289,80 @@ class BookingService:
             )
 
             try:
-                if audit:
+                if audit and booking.buyer_id != actor_id:
                     create_notification(
                         recipient=booking.buyer,
                         audit_entry=audit,
                         title=f"Appointment Confirmed #{booking.booking_number}",
                         message=f"Your appointment at {workshop.display_name} has been scheduled for {start_time.strftime('%d %b %Y at %H:%M')}.",
-                        link="/platform?tab=my_orders",
+                        link=buyer_workshop_booking_link(booking.id),
                         resource_type="WorkshopBooking",
                         resource_id=str(booking.id),
                         event_type="workshop.booking.scheduled",
                     )
             except Exception as e:
                 logger.warning("Failed to dispatch schedule notification: %s", e)
+
+            # Notify assigned technician (and previous technician on reassignment)
+            prev_tech_id = previous_tech.id if previous_tech else None
+            if assigned_tech_obj and prev_tech_id != assigned_tech_obj.id:
+                existing_wo = getattr(booking, 'work_order', None)
+                tech_link = (
+                    technician_work_order_link(existing_wo.id, booking_id=booking.id)
+                    if existing_wo
+                    else f"/platform?tab=technician_dashboard&booking_id={booking.id}"
+                )
+                tech_res_type = "WorkOrder" if existing_wo else "WorkshopBooking"
+                tech_res_id = str(existing_wo.id if existing_wo else booking.id)
+
+                tech_audit = record_audit_entry(
+                    event_type="workshop.booking.technician_assigned",
+                    action="workshop:booking.assign_technician",
+                    resource_type=tech_res_type,
+                    resource_id=tech_res_id,
+                    actor_id=actor_id,
+                    metadata={
+                        "booking_number": booking.booking_number,
+                        "technician_id": str(assigned_tech_obj.id),
+                        "previous_technician_id": str(prev_tech_id) if prev_tech_id else None,
+                    },
+                )
+                valid_new_tech = get_active_workshop_technician(
+                    assigned_tech_obj, workshop, exclude_user_id=actor_id
+                )
+                if valid_new_tech:
+                    dispatch_notifications(
+                        [valid_new_tech],
+                        audit_entry=tech_audit,
+                        title=f"Appointment Assigned #{booking.booking_number}",
+                        message=(
+                            f"You have been assigned to appointment #{booking.booking_number} "
+                            f"({booking.vehicle_make} {booking.vehicle_model}) on {start_time.strftime('%d %b %Y at %H:%M')}."
+                        ),
+                        link=tech_link,
+                        resource_type=tech_res_type,
+                        resource_id=tech_res_id,
+                        event_type="workshop.booking.technician_assigned",
+                    )
+
+                if previous_tech:
+                    valid_prev_tech = get_active_workshop_technician(
+                        previous_tech, workshop, exclude_user_id=actor_id
+                    )
+                    if valid_prev_tech and valid_prev_tech.id != assigned_tech_obj.id:
+                        dispatch_notifications(
+                            [valid_prev_tech],
+                            audit_entry=tech_audit,
+                            title=f"Appointment Reassigned #{booking.booking_number}",
+                            message=(
+                                f"Your technician assignment for appointment #{booking.booking_number} "
+                                f"({booking.vehicle_make} {booking.vehicle_model}) has been reassigned."
+                            ),
+                            link="/platform?tab=technician_dashboard",
+                            resource_type="WorkshopBooking",
+                            resource_id=str(booking.id),
+                            event_type="workshop.booking.technician_reassigned",
+                        )
 
             return booking
 
@@ -328,7 +411,8 @@ class QuotationService:
                 .values_list('id', flat=True)
             )
             # Lock booking row to prevent concurrent version assignment races
-            booking = WorkshopBooking.objects.select_for_update().get(id=booking.id)
+            booking = WorkshopBooking.objects.select_for_update().select_related('assigned_technician').get(id=booking.id)
+            previous_tech = booking.assigned_technician
 
             if requires_deposit is None and getattr(booking.workshop, 'requires_deposit', False):
                 requires_deposit = True
@@ -497,13 +581,14 @@ class QuotationService:
             )
 
             try:
-                if audit:
+                actor_id = actor.id if actor else None
+                if audit and booking.buyer and booking.buyer_id != actor_id:
                     create_notification(
                         recipient=booking.buyer,
                         audit_entry=audit,
                         title=f"Quotation Ready #{quotation.quotation_number}",
                         message=f"{booking.workshop.display_name} has prepared an estimate of {quotation.currency} {quotation.total_amount} for your review.",
-                        link="/platform?tab=my_orders",
+                        link=buyer_workshop_booking_link(booking.id),
                         resource_type="WorkshopQuotation",
                         resource_id=str(quotation.id),
                         event_type="workshop.quotation.issued",
@@ -564,21 +649,17 @@ class QuotationService:
                 },
             )
 
-            try:
-                org_owner = booking.workshop.organisation.created_by
-                if org_owner and audit:
-                    create_notification(
-                        recipient=org_owner,
-                        audit_entry=audit,
-                        title=f"Quotation Accepted #{quotation.quotation_number}",
-                        message=f"Customer {buyer.full_name or buyer.email} has accepted quotation #{quotation.quotation_number} ({quotation.currency} {quotation.total_amount}).",
-                        link="/platform?tab=workshop_landing",
-                        resource_type="WorkshopQuotation",
-                        resource_id=str(quotation.id),
-                        event_type="workshop.quotation.accepted",
-                    )
-            except Exception as e:
-                logger.warning("Failed to dispatch quotation accepted notification: %s", e)
+            managers = get_workshop_manager_recipients(booking.workshop, exclude_user_id=buyer.id)
+            dispatch_notifications(
+                managers,
+                audit_entry=audit,
+                title=f"Quotation Accepted #{quotation.quotation_number}",
+                message=f"Customer {buyer.full_name or buyer.email} has accepted quotation #{quotation.quotation_number} ({quotation.currency} {quotation.total_amount}).",
+                link=workshop_manager_booking_link(booking.id),
+                resource_type="WorkshopQuotation",
+                resource_id=str(quotation.id),
+                event_type="workshop.quotation.accepted",
+            )
 
             return quotation
 
@@ -612,21 +693,17 @@ class QuotationService:
                 },
             )
 
-            try:
-                org_owner = booking.workshop.organisation.created_by
-                if org_owner and audit:
-                    create_notification(
-                        recipient=org_owner,
-                        audit_entry=audit,
-                        title=f"Quotation Declined #{quotation.quotation_number}",
-                        message=f"Customer declined quotation #{quotation.quotation_number}. Reason: {reason or 'No reason provided'}",
-                        link="/platform?tab=workshop_landing",
-                        resource_type="WorkshopQuotation",
-                        resource_id=str(quotation.id),
-                        event_type="workshop.quotation.rejected",
-                    )
-            except Exception as e:
-                logger.warning("Failed to dispatch quotation rejected notification: %s", e)
+            managers = get_workshop_manager_recipients(booking.workshop, exclude_user_id=buyer.id)
+            dispatch_notifications(
+                managers,
+                audit_entry=audit,
+                title=f"Quotation Declined #{quotation.quotation_number}",
+                message=f"Customer declined quotation #{quotation.quotation_number}. Reason: {reason or 'No reason provided'}",
+                link=workshop_manager_booking_link(booking.id),
+                resource_type="WorkshopQuotation",
+                resource_id=str(quotation.id),
+                event_type="workshop.quotation.rejected",
+            )
 
             return quotation
 
@@ -731,22 +808,51 @@ class WorkOrderService:
                     },
                 )
 
-                # Notify workshop owner
-                try:
-                    org_owner = booking.workshop.organisation.created_by
-                    if org_owner and audit:
-                        create_notification(
-                            recipient=org_owner,
-                            audit_entry=audit,
-                            title=f"Work Order Created #{work_order.work_order_number}",
-                            message=f"Work Order #{work_order.work_order_number} has been generated for {work_order.vehicle_make} {work_order.vehicle_model} ({work_order.vehicle_registration_plate}).",
-                            link="/platform?tab=workshop_landing",
+                # Notify active workshop managers (OWNER + ADMIN)
+                actor_id = actor.id if actor else None
+                managers = get_workshop_manager_recipients(booking.workshop, exclude_user_id=actor_id)
+                dispatch_notifications(
+                    managers,
+                    audit_entry=audit,
+                    title=f"Work Order Created #{work_order.work_order_number}",
+                    message=f"Work Order #{work_order.work_order_number} has been generated for {work_order.vehicle_make} {work_order.vehicle_model} ({work_order.vehicle_registration_plate}).",
+                    link=workshop_manager_work_order_link(work_order.id),
+                    resource_type="WorkOrder",
+                    resource_id=str(work_order.id),
+                    event_type="workshop.workorder.created",
+                )
+
+                # Notify pre-assigned lead technician when WorkOrder is created
+                if work_order.lead_technician:
+                    assigned_tech = get_active_workshop_technician(
+                        work_order.lead_technician,
+                        booking.workshop,
+                        exclude_user_id=actor_id,
+                    )
+                    if assigned_tech:
+                        assign_audit = record_audit_entry(
+                            event_type="workshop.workorder.assigned",
+                            action="workshop:workorder.assign",
                             resource_type="WorkOrder",
                             resource_id=str(work_order.id),
-                            event_type="workshop.workorder.created",
+                            actor_id=actor_id,
+                            metadata={
+                                "work_order_number": work_order.work_order_number,
+                                "technician_id": str(assigned_tech.id),
+                                "technician_name": assigned_tech.full_name or assigned_tech.email,
+                                "source": "work_order_creation",
+                            },
                         )
-                except Exception as e:
-                    logger.warning("Failed to dispatch work order created notification: %s", e)
+                        dispatch_notifications(
+                            [assigned_tech],
+                            audit_entry=assign_audit,
+                            title=f"Work Order Assigned #{work_order.work_order_number}",
+                            message=f"You have been assigned as lead technician on Work Order #{work_order.work_order_number} ({work_order.vehicle_make} {work_order.vehicle_model}).",
+                            link=technician_work_order_link(work_order.id),
+                            resource_type="WorkOrder",
+                            resource_id=str(work_order.id),
+                            event_type="workshop.workorder.assigned",
+                        )
 
                 return work_order
         except IntegrityError:
@@ -767,14 +873,29 @@ class WorkOrderService:
         Validates technician is an active member of the workshop organisation.
         """
         with transaction.atomic():
-            work_order = WorkOrder.objects.select_for_update().get(id=work_order.id)
+            work_order = (
+                WorkOrder.objects.select_for_update()
+                .select_related('workshop', 'workshop__organisation', 'lead_technician', 'booking')
+                .get(id=work_order.id)
+            )
 
-            # Validate technician is active member of this workshop organisation
-            org = work_order.workshop.organisation
-            is_member = org.memberships.filter(user=technician, is_active=True).exists()
-            if not is_member and not (technician.is_staff or technician.is_superuser):
-                raise DjangoValidationError("Selected technician must be an active member of this workshop organisation.")
+            from apps.workshops.permissions import (
+                is_workshop_assignable_technician,
+                is_workshop_assigned_technician,
+                is_workshop_manager,
+            )
 
+            if not (actor and is_workshop_manager(actor, work_order.workshop)):
+                raise PermissionDenied("Only workshop Owners, Admins, or authorized platform oversight can assign technicians.")
+
+            # Validate technician is an active operational member of this workshop organisation
+            if not getattr(technician, 'is_active', False) or not is_workshop_assignable_technician(technician, work_order.workshop):
+                raise DjangoValidationError(
+                    "Selected technician must be an active member of this workshop organisation with technician access."
+                )
+
+            previous_lead = work_order.lead_technician
+            previous_lead_id = previous_lead.id if previous_lead else None
             work_order.lead_technician = technician
             work_order.assigned_by = actor
             work_order.assigned_at = timezone.now()
@@ -795,24 +916,44 @@ class WorkOrderService:
                     "work_order_number": work_order.work_order_number,
                     "technician_id": str(technician.id),
                     "technician_name": technician.full_name or technician.email,
+                    "previous_technician_id": str(previous_lead_id) if previous_lead_id else None,
                 },
             )
 
-            # Notify the assigned technician
-            try:
-                if audit and technician.id != actor.id:
-                    create_notification(
-                        recipient=technician,
+            # Notify only when assignment changed; notify previous lead if reassigned away
+            if audit and previous_lead_id != technician.id:
+                new_tech = get_active_workshop_technician(technician, work_order.workshop, exclude_user_id=actor.id)
+                if new_tech:
+                    dispatch_notifications(
+                        [new_tech],
                         audit_entry=audit,
                         title=f"Work Order Assigned #{work_order.work_order_number}",
                         message=f"You have been assigned as lead technician on Work Order #{work_order.work_order_number} ({work_order.vehicle_make} {work_order.vehicle_model}).",
-                        link="/platform?tab=workshop_landing",
+                        link=technician_work_order_link(work_order.id),
                         resource_type="WorkOrder",
                         resource_id=str(work_order.id),
                         event_type="workshop.workorder.assigned",
                     )
-            except Exception as e:
-                logger.warning("Failed to dispatch technician assigned notification: %s", e)
+
+                if previous_lead and previous_lead.id != technician.id:
+                    prev_tech = get_active_workshop_technician(previous_lead, work_order.workshop, exclude_user_id=actor.id)
+                    if prev_tech:
+                        still_assigned = is_workshop_assigned_technician(prev_tech, work_order)
+                        prev_link = (
+                            technician_work_order_link(work_order.id)
+                            if still_assigned
+                            else "/platform?tab=technician_dashboard"
+                        )
+                        dispatch_notifications(
+                            [prev_tech],
+                            audit_entry=audit,
+                            title=f"Work Order Reassigned #{work_order.work_order_number}",
+                            message=f"Lead technician assignment on Work Order #{work_order.work_order_number} ({work_order.vehicle_make} {work_order.vehicle_model}) has changed.",
+                            link=prev_link,
+                            resource_type="WorkOrder",
+                            resource_id=str(work_order.id),
+                            event_type="workshop.workorder.reassigned",
+                        )
 
             return work_order
 
@@ -825,6 +966,7 @@ class WorkOrderService:
         internal_notes: str = '',
         quality_notes: str = '',
         cancellation_reason: str = '',
+        progress_notes: str = '',
     ) -> WorkOrder:
         """
         Executes a validated status transition for a WorkOrder:
@@ -836,6 +978,14 @@ class WorkOrderService:
         - QUALITY_CHECK -> COMPLETED (inspection passed, repair completed)
         - CANCELLED (from any non-completed state)
         """
+        from apps.workshops.permissions import (
+            can_access_workshop_work_order,
+            can_transition_work_order_status,
+        )
+
+        if not actor or not getattr(actor, 'is_authenticated', False):
+            raise PermissionDenied("An authenticated actor is required to update work order status.")
+
         valid_transitions = {
             WorkOrderStatusChoices.ASSIGNED: [
                 WorkOrderStatusChoices.IN_PROGRESS,
@@ -860,8 +1010,20 @@ class WorkOrderService:
         }
 
         with transaction.atomic():
-            work_order = WorkOrder.objects.select_for_update().get(id=work_order.id)
+            work_order = (
+                WorkOrder.objects.select_for_update()
+                .select_related('workshop', 'workshop__organisation')
+                .get(id=work_order.id)
+            )
             current_status = work_order.status
+
+            if not can_access_workshop_work_order(actor, work_order):
+                raise PermissionDenied("You are not authorized to update this work order.")
+
+            if not can_transition_work_order_status(actor, work_order, current_status, new_status):
+                raise PermissionDenied(
+                    "Only workshop Owners, Admins, or authorized platform oversight can complete quality inspection, reopen work orders, or cancel work orders."
+                )
 
             if new_status == current_status:
                 return work_order
@@ -872,13 +1034,22 @@ class WorkOrderService:
                     f"Cannot transition Work Order from '{current_status}' to '{new_status}'."
                 )
 
+            from apps.workshops.permissions import (
+                is_workshop_manager,
+            )
+            actor_is_manager = is_workshop_manager(actor, work_order.workshop)
+
             # Apply state updates
             work_order.status = new_status
             update_fields = ['status', 'updated_at']
 
-            if internal_notes:
+            if internal_notes and actor_is_manager:
                 work_order.internal_notes = internal_notes
                 update_fields.append('internal_notes')
+
+            cleaned_progress_note = (progress_notes or '').strip()
+            if not cleaned_progress_note and not actor_is_manager and internal_notes:
+                cleaned_progress_note = internal_notes.strip()
 
             if new_status == WorkOrderStatusChoices.IN_PROGRESS:
                 if not work_order.started_at:
@@ -966,6 +1137,8 @@ class WorkOrderService:
                 "previous_status": current_status,
                 "new_status": new_status,
             }
+            if cleaned_progress_note:
+                audit_metadata["progress_notes"] = cleaned_progress_note
             if status_warnings:
                 audit_metadata["warnings"] = status_warnings
                 for w in status_warnings:
@@ -986,45 +1159,127 @@ class WorkOrderService:
             # Send notifications
             try:
                 if new_status == WorkOrderStatusChoices.IN_PROGRESS:
-                    create_notification(
-                        recipient=work_order.buyer,
-                        audit_entry=audit,
-                        title=f"Repair Work Commenced #{work_order.work_order_number}",
-                        message=f"Work has started on your {work_order.vehicle_make} {work_order.vehicle_model} at {work_order.workshop.display_name}.",
-                        link="/platform?tab=workshops_browse",
-                        resource_type="WorkOrder",
-                        resource_id=str(work_order.id),
-                        event_type="workshop.workorder.in_progress",
-                    )
-                elif new_status == WorkOrderStatusChoices.QUALITY_CHECK:
-                    org_owner = work_order.workshop.organisation.created_by
-                    if org_owner:
+                    if work_order.buyer_id != actor.id:
                         create_notification(
-                            recipient=org_owner,
+                            recipient=work_order.buyer,
                             audit_entry=audit,
-                            title=f"Quality Check Required #{work_order.work_order_number}",
-                            message=f"Work Order #{work_order.work_order_number} is ready for quality inspection.",
-                            link="/platform?tab=workshop_landing",
+                            title=f"Repair Work Commenced #{work_order.work_order_number}",
+                            message=f"Work has started on your {work_order.vehicle_make} {work_order.vehicle_model} at {work_order.workshop.display_name}.",
+                            link=buyer_workshop_booking_link(work_order.booking_id, work_order_id=work_order.id),
                             resource_type="WorkOrder",
                             resource_id=str(work_order.id),
-                            event_type="workshop.workorder.quality_check",
+                            event_type="workshop.workorder.in_progress",
                         )
-                elif new_status == WorkOrderStatusChoices.COMPLETED:
-                    completed_msg = f"Repairs and quality inspection on your {work_order.vehicle_make} {work_order.vehicle_model} have been successfully completed."
-                    if status_warnings:
-                        for w in status_warnings:
-                            if w.get("code") == "ODOMETER_UNIT_MISMATCH":
-                                completed_msg += f" Note: Vehicle odometer was not updated due to unit difference ({w['vehicle_odometer_unit']} vs {w['work_order_odometer_unit']})."
-                    create_notification(
-                        recipient=work_order.buyer,
+                    if current_status == WorkOrderStatusChoices.QUALITY_CHECK:
+                        assigned_techs = get_work_order_assigned_technicians(work_order, exclude_user_id=actor.id)
+                        if assigned_techs:
+                            rework_audit = record_audit_entry(
+                                event_type="workshop.workorder.rework_required",
+                                action="workshop:workorder.rework",
+                                resource_type="WorkOrder",
+                                resource_id=str(work_order.id),
+                                actor_id=actor.id,
+                                metadata={
+                                    "work_order_number": work_order.work_order_number,
+                                    "quality_notes": quality_notes or "",
+                                    "progress_notes": cleaned_progress_note,
+                                },
+                            )
+                            rework_note = (quality_notes or cleaned_progress_note or "").strip()
+                            rework_msg = (
+                                f"Work Order #{work_order.work_order_number} failed quality inspection and requires rework."
+                                + (f" Notes: {rework_note}" if rework_note else "")
+                            )
+                            dispatch_notifications(
+                                assigned_techs,
+                                audit_entry=rework_audit,
+                                title=f"QC Rework Required #{work_order.work_order_number}",
+                                message=rework_msg,
+                                link=technician_work_order_link(work_order.id),
+                                resource_type="WorkOrder",
+                                resource_id=str(work_order.id),
+                                event_type="workshop.workorder.rework_required",
+                            )
+                elif new_status == WorkOrderStatusChoices.QUALITY_CHECK:
+                    managers = get_workshop_manager_recipients(work_order.workshop, exclude_user_id=actor.id)
+                    dispatch_notifications(
+                        managers,
                         audit_entry=audit,
-                        title=f"Service Completed #{work_order.work_order_number}",
-                        message=completed_msg,
-                        link="/platform?tab=workshops_browse",
+                        title=f"Quality Check Required #{work_order.work_order_number}",
+                        message=f"Work Order #{work_order.work_order_number} is ready for quality inspection.",
+                        link=workshop_manager_work_order_link(work_order.id),
                         resource_type="WorkOrder",
                         resource_id=str(work_order.id),
-                        event_type="workshop.workorder.completed",
+                        event_type="workshop.workorder.quality_check",
                     )
+                elif new_status == WorkOrderStatusChoices.COMPLETED:
+                    if work_order.buyer_id != actor.id:
+                        completed_msg = f"Repairs and quality inspection on your {work_order.vehicle_make} {work_order.vehicle_model} have been successfully completed."
+                        if status_warnings:
+                            for w in status_warnings:
+                                if w.get("code") == "ODOMETER_UNIT_MISMATCH":
+                                    completed_msg += f" Note: Vehicle odometer was not updated due to unit difference ({w['vehicle_odometer_unit']} vs {w['work_order_odometer_unit']})."
+                        create_notification(
+                            recipient=work_order.buyer,
+                            audit_entry=audit,
+                            title=f"Service Completed #{work_order.work_order_number}",
+                            message=completed_msg,
+                            link=buyer_workshop_booking_link(work_order.booking_id, work_order_id=work_order.id),
+                            resource_type="WorkOrder",
+                            resource_id=str(work_order.id),
+                            event_type="workshop.workorder.completed",
+                        )
+                elif new_status == WorkOrderStatusChoices.CANCELLED:
+                    reason_text = (cancellation_reason or work_order.cancellation_reason or "").strip()
+                    cancel_msg = f"Work Order #{work_order.work_order_number} has been cancelled." + (
+                        f" Reason: {reason_text}" if reason_text else ""
+                    )
+                    notified_ids = set()
+                    if work_order.buyer_id != actor.id:
+                        create_notification(
+                            recipient=work_order.buyer,
+                            audit_entry=audit,
+                            title=f"Work Order Cancelled #{work_order.work_order_number}",
+                            message=cancel_msg,
+                            link=buyer_workshop_booking_link(work_order.booking_id, work_order_id=work_order.id),
+                            resource_type="WorkOrder",
+                            resource_id=str(work_order.id),
+                            event_type="workshop.workorder.cancelled",
+                        )
+                        notified_ids.add(work_order.buyer_id)
+
+                    assigned_techs = [
+                        t for t in get_work_order_assigned_technicians(work_order, exclude_user_id=actor.id)
+                        if t.id not in notified_ids
+                    ]
+                    if assigned_techs:
+                        dispatch_notifications(
+                            assigned_techs,
+                            audit_entry=audit,
+                            title=f"Work Order Cancelled #{work_order.work_order_number}",
+                            message=cancel_msg,
+                            link=technician_work_order_link(work_order.id),
+                            resource_type="WorkOrder",
+                            resource_id=str(work_order.id),
+                            event_type="workshop.workorder.cancelled",
+                        )
+                        notified_ids.update(t.id for t in assigned_techs)
+
+                    managers = [
+                        m for m in get_workshop_manager_recipients(work_order.workshop, exclude_user_id=actor.id)
+                        if m.id not in notified_ids
+                    ]
+                    if managers:
+                        dispatch_notifications(
+                            managers,
+                            audit_entry=audit,
+                            title=f"Work Order Cancelled #{work_order.work_order_number}",
+                            message=cancel_msg,
+                            link=workshop_manager_work_order_link(work_order.id),
+                            resource_type="WorkOrder",
+                            resource_id=str(work_order.id),
+                            event_type="workshop.workorder.cancelled",
+                        )
             except Exception as e:
                 logger.warning("Failed to dispatch work order status notification: %s", e)
 
@@ -1040,24 +1295,61 @@ class WorkOrderService:
         notes: str = '',
         actor: User | None = None,
     ) -> WorkOrderTask:
-        """Adds a new task to a work order."""
+        """Adds a new task to a work order and notifies the assigned active technician."""
         if work_order.status in (WorkOrderStatusChoices.COMPLETED, WorkOrderStatusChoices.CANCELLED):
             raise DjangoValidationError("Cannot add tasks to a completed or cancelled work order.")
 
         if assigned_technician:
-            org = work_order.workshop.organisation
-            is_member = org.memberships.filter(user=assigned_technician, is_active=True).exists()
-            if not is_member and not (assigned_technician.is_staff or assigned_technician.is_superuser):
-                raise DjangoValidationError("Assigned technician must belong to this workshop organisation.")
+            from apps.workshops.permissions import is_workshop_assignable_technician
+            if not getattr(assigned_technician, 'is_active', False) or not is_workshop_assignable_technician(
+                assigned_technician, work_order.workshop
+            ):
+                raise DjangoValidationError(
+                    "Assigned technician must be an active technician member of this workshop organisation."
+                )
 
-        task = WorkOrderTask.objects.create(
-            work_order=work_order,
-            description=description,
-            assigned_technician=assigned_technician or work_order.lead_technician,
-            estimated_labour_minutes=estimated_labour_minutes,
-            notes=notes,
-            order_index=work_order.tasks.count(),
-        )
+        effective_tech = assigned_technician or work_order.lead_technician
+        actor_id = actor.id if actor else None
+
+        with transaction.atomic():
+            task = WorkOrderTask.objects.create(
+                work_order=work_order,
+                description=description,
+                assigned_technician=effective_tech,
+                estimated_labour_minutes=estimated_labour_minutes,
+                notes=notes,
+                order_index=work_order.tasks.count(),
+            )
+
+            audit = record_audit_entry(
+                event_type="workshop.workorder.task_assigned",
+                action="workshop:workorder.task.assign",
+                resource_type="WorkOrderTask",
+                resource_id=str(task.id),
+                actor_id=actor_id,
+                metadata={
+                    "work_order_id": str(work_order.id),
+                    "work_order_number": work_order.work_order_number,
+                    "task_description": task.description,
+                    "technician_id": str(effective_tech.id) if effective_tech else None,
+                },
+            )
+
+            valid_tech = get_active_workshop_technician(
+                effective_tech, work_order.workshop, exclude_user_id=actor_id
+            )
+            if valid_tech:
+                dispatch_notifications(
+                    [valid_tech],
+                    audit_entry=audit,
+                    title=f"New Task Assigned #{work_order.work_order_number}",
+                    message=f"You have been assigned task '{task.description}' on Work Order #{work_order.work_order_number}.",
+                    link=technician_work_order_link(work_order.id, task_id=task.id),
+                    resource_type="WorkOrderTask",
+                    resource_id=str(task.id),
+                    event_type="workshop.workorder.task_assigned",
+                )
+
         return task
 
     @classmethod
@@ -1070,8 +1362,13 @@ class WorkOrderService:
         assigned_technician: User | None = None,
         actor: User | None = None,
     ) -> WorkOrderTask:
-        """Updates task progress, actual labour time, and status."""
+        """Updates task progress, actual labour time, and status, notifying on technician assignment changes."""
+        from apps.workshops.permissions import is_workshop_assignable_technician, is_workshop_assigned_technician
+
         update_fields = ['updated_at']
+        previous_tech = task.assigned_technician
+        previous_tech_id = previous_tech.id if previous_tech else None
+        assignment_changed = False
 
         if status:
             task.status = status
@@ -1092,14 +1389,75 @@ class WorkOrderService:
             update_fields.append('notes')
 
         if assigned_technician is not None:
-            org = task.work_order.workshop.organisation
-            is_member = org.memberships.filter(user=assigned_technician, is_active=True).exists()
-            if not is_member and not (assigned_technician.is_staff or assigned_technician.is_superuser):
-                raise DjangoValidationError("Assigned technician must belong to this workshop organisation.")
-            task.assigned_technician = assigned_technician
-            update_fields.append('assigned_technician')
+            if not getattr(assigned_technician, 'is_active', False) or not is_workshop_assignable_technician(
+                assigned_technician, task.work_order.workshop
+            ):
+                raise DjangoValidationError(
+                    "Assigned technician must be an active technician member of this workshop organisation."
+                )
+            if previous_tech_id != assigned_technician.id:
+                task.assigned_technician = assigned_technician
+                update_fields.append('assigned_technician')
+                assignment_changed = True
 
-        task.save(update_fields=update_fields)
+        actor_id = actor.id if actor else None
+        with transaction.atomic():
+            task.save(update_fields=update_fields)
+
+            if assignment_changed and assigned_technician is not None:
+                work_order = task.work_order
+                audit = record_audit_entry(
+                    event_type="workshop.workorder.task_reassigned",
+                    action="workshop:workorder.task.assign",
+                    resource_type="WorkOrderTask",
+                    resource_id=str(task.id),
+                    actor_id=actor_id,
+                    metadata={
+                        "work_order_id": str(work_order.id),
+                        "work_order_number": work_order.work_order_number,
+                        "task_description": task.description,
+                        "technician_id": str(assigned_technician.id),
+                        "previous_technician_id": str(previous_tech_id) if previous_tech_id else None,
+                    },
+                )
+
+                new_tech = get_active_workshop_technician(
+                    assigned_technician, work_order.workshop, exclude_user_id=actor_id
+                )
+                if new_tech:
+                    dispatch_notifications(
+                        [new_tech],
+                        audit_entry=audit,
+                        title=f"Task Assigned #{work_order.work_order_number}",
+                        message=f"You have been assigned task '{task.description}' on Work Order #{work_order.work_order_number}.",
+                        link=technician_work_order_link(work_order.id, task_id=task.id),
+                        resource_type="WorkOrderTask",
+                        resource_id=str(task.id),
+                        event_type="workshop.workorder.task_assigned",
+                    )
+
+                if previous_tech and previous_tech.id != assigned_technician.id:
+                    prev_tech = get_active_workshop_technician(
+                        previous_tech, work_order.workshop, exclude_user_id=actor_id
+                    )
+                    if prev_tech:
+                        still_assigned = is_workshop_assigned_technician(prev_tech, work_order)
+                        prev_link = (
+                            technician_work_order_link(work_order.id)
+                            if still_assigned
+                            else "/platform?tab=technician_dashboard"
+                        )
+                        dispatch_notifications(
+                            [prev_tech],
+                            audit_entry=audit,
+                            title=f"Task Reassigned #{work_order.work_order_number}",
+                            message=f"Task '{task.description}' on Work Order #{work_order.work_order_number} has been reassigned.",
+                            link=prev_link,
+                            resource_type="WorkOrderTask",
+                            resource_id=str(task.id),
+                            event_type="workshop.workorder.task_reassigned",
+                        )
+
         return task
 
     @classmethod
@@ -1108,61 +1466,111 @@ class WorkOrderService:
         work_order: WorkOrder,
         part_name: str,
         quantity: Decimal,
-        unit_cost: Decimal,
+        unit_cost: Decimal = Decimal('0.00'),
         part_number: str = '',
         description: str = '',
         catalogue_part=None,
         inventory_item=None,
         actor: User | None = None,
+        idempotency_key: str | None = None,
     ) -> WorkOrderPartUsage:
         """
         Records physical spare part usage on a work order.
         If linked to workshop inventory (SparePartListing), atomically validates
         and decrements stock, creating a StockMovement ledger audit entry.
+        Prevents duplicate stock deductions when the same idempotency_key is replayed.
         """
         import math
         from apps.marketplace.models import SparePartListing, StockMovement, StockMovementReasonChoices
+        from apps.workshops.permissions import can_access_workshop_work_order, is_workshop_manager
 
-        if work_order.status in (WorkOrderStatusChoices.COMPLETED, WorkOrderStatusChoices.CANCELLED):
-            raise DjangoValidationError("Cannot add parts to a completed or cancelled work order.")
+        if quantity is None or Decimal(quantity) <= Decimal('0.00'):
+            raise DjangoValidationError("Part quantity must be greater than zero.")
+        if unit_cost is None or Decimal(unit_cost) < Decimal('0.00'):
+            raise DjangoValidationError("Unit cost cannot be negative.")
 
-        org = getattr(work_order.workshop, 'organisation', None)
-        if not inventory_item and org:
-            if part_number:
-                inventory_item = SparePartListing.objects.filter(
-                    organisation=org,
-                    mpn__iexact=part_number,
-                ).first()
-            if not inventory_item and catalogue_part:
-                inventory_item = SparePartListing.objects.filter(
-                    organisation=org,
-                    catalogue_part=catalogue_part,
-                ).first()
+        cleaned_idem_key = (idempotency_key or '').strip() or None
 
         with transaction.atomic():
+            work_order = (
+                WorkOrder.objects.select_for_update()
+                .select_related('workshop', 'workshop__organisation')
+                .get(id=work_order.id)
+            )
+            if actor is not None and not can_access_workshop_work_order(actor, work_order):
+                raise PermissionDenied("You are not authorized to record part usage on this work order.")
+
+            if work_order.status in (WorkOrderStatusChoices.COMPLETED, WorkOrderStatusChoices.CANCELLED):
+                raise DjangoValidationError("Cannot add parts to a completed or cancelled work order.")
+
+            if cleaned_idem_key:
+                existing_usage = WorkOrderPartUsage.objects.filter(
+                    work_order=work_order,
+                    idempotency_key=cleaned_idem_key,
+                ).first()
+                if existing_usage:
+                    existing_usage._idempotent_replay = True
+                    return existing_usage
+
+            org = getattr(work_order.workshop, 'organisation', None)
+            if inventory_item is not None:
+                if not org or inventory_item.organisation_id != org.id:
+                    raise DjangoValidationError("Inventory part does not belong to this workshop organisation.")
+                if not getattr(inventory_item, 'is_active', True):
+                    raise DjangoValidationError("Selected inventory item is inactive.")
+            elif org:
+                if part_number:
+                    inventory_item = SparePartListing.objects.filter(
+                        organisation=org,
+                        mpn__iexact=part_number,
+                        is_active=True,
+                    ).first()
+                if not inventory_item and catalogue_part:
+                    inventory_item = SparePartListing.objects.filter(
+                        organisation=org,
+                        catalogue_part=catalogue_part,
+                        is_active=True,
+                    ).first()
+
             is_deducted = False
             qty_units = max(1, int(math.ceil(quantity)))
+            resolved_unit_cost = Decimal(unit_cost)
+            is_non_manager_tech = bool(actor is not None and not is_workshop_manager(actor, work_order.workshop))
 
             if inventory_item:
-                listing = SparePartListing.objects.select_for_update().filter(id=inventory_item.id).first()
-                if listing:
-                    if listing.stock_quantity < qty_units:
-                        raise DjangoValidationError(
-                            f"Insufficient inventory stock for '{listing.name}'. Available: {listing.stock_quantity}, requested: {qty_units}."
-                        )
-                    listing.stock_quantity -= qty_units
-                    listing.save(update_fields=['stock_quantity', 'updated_at'])
-
-                    StockMovement.objects.create(
-                        listing=listing,
-                        delta=-qty_units,
-                        resulting_quantity=listing.stock_quantity,
-                        reason=StockMovementReasonChoices.WORK_ORDER,
-                        actor=actor,
-                        note=f"Consumed in Work Order {work_order.work_order_number}",
+                listing = SparePartListing.objects.select_for_update().filter(
+                    id=inventory_item.id,
+                    organisation=org,
+                    is_active=True,
+                ).first()
+                if not listing:
+                    raise DjangoValidationError("Selected inventory item does not belong to this workshop or is inactive.")
+                if listing.stock_quantity < qty_units:
+                    raise DjangoValidationError(
+                        f"Insufficient inventory stock for '{listing.name}'. Available: {listing.stock_quantity}, requested: {qty_units}."
                     )
-                    is_deducted = True
-                    inventory_item = listing
+                listing.stock_quantity -= qty_units
+                listing.save(update_fields=['stock_quantity', 'updated_at'])
+
+                StockMovement.objects.create(
+                    listing=listing,
+                    delta=-qty_units,
+                    resulting_quantity=listing.stock_quantity,
+                    reason=StockMovementReasonChoices.WORK_ORDER,
+                    actor=actor,
+                    note=f"Consumed in Work Order {work_order.work_order_number}",
+                )
+                is_deducted = True
+                inventory_item = listing
+                if is_non_manager_tech:
+                    resolved_unit_cost = listing.price if listing.price is not None else Decimal('0.00')
+                    if not part_number and listing.mpn:
+                        part_number = listing.mpn
+                    if not part_name and listing.name:
+                        part_name = listing.name
+            elif is_non_manager_tech:
+                # Non-manager technicians cannot invent or override financial part pricing
+                resolved_unit_cost = Decimal('0.00')
 
             part_usage = WorkOrderPartUsage.objects.create(
                 work_order=work_order,
@@ -1173,9 +1581,11 @@ class WorkOrderService:
                 inventory_item=inventory_item,
                 is_stock_deducted=is_deducted,
                 quantity=quantity,
-                unit_cost=unit_cost,
+                unit_cost=resolved_unit_cost,
                 added_by=actor,
+                idempotency_key=cleaned_idem_key,
             )
+            part_usage._idempotent_replay = False
 
         record_audit_entry(
             event_type="workshop.workorder.part_recorded",
@@ -1184,14 +1594,283 @@ class WorkOrderService:
             resource_id=str(part_usage.id),
             actor_id=actor.id if actor else None,
             metadata={
+                "work_order_id": str(work_order.id),
                 "work_order_number": work_order.work_order_number,
-                "part_name": part_name,
+                "part_name": part_usage.part_name,
+                "part_number": part_usage.part_number,
                 "quantity": str(quantity),
                 "total_cost": str(part_usage.total_cost),
                 "stock_deducted": is_deducted,
+                "inventory_item_id": str(inventory_item.id) if inventory_item else None,
             },
         )
         return part_usage
+
+    @classmethod
+    def log_labour(
+        cls,
+        work_order: WorkOrder,
+        actor: User,
+        description: str,
+        minutes_spent: int,
+        task: WorkOrderTask | None = None,
+        performed_at=None,
+        notes: str = '',
+    ) -> WorkOrderLabourEntry:
+        """
+        Records a historical technician labour time entry against an assigned work order
+        and (optionally) a specific task, atomically syncing task actual_labour_minutes.
+        """
+        from apps.workshops.permissions import (
+            can_access_workshop_work_order,
+            is_workshop_assignable_technician,
+            is_workshop_manager,
+        )
+
+        if not actor or not getattr(actor, 'is_authenticated', False):
+            raise PermissionDenied("An authenticated user is required to record labour.")
+
+        cleaned_desc = (description or '').strip()
+        if not cleaned_desc:
+            raise DjangoValidationError("Labour description is required.")
+        if minutes_spent is None or int(minutes_spent) <= 0:
+            raise DjangoValidationError("Time spent must be greater than zero minutes.")
+
+        with transaction.atomic():
+            work_order = (
+                WorkOrder.objects.select_for_update()
+                .select_related('workshop', 'workshop__organisation')
+                .get(id=work_order.id)
+            )
+            if not can_access_workshop_work_order(actor, work_order):
+                raise PermissionDenied("You are not authorized to record labour on this work order.")
+
+            if not is_workshop_assignable_technician(actor, work_order.workshop):
+                raise PermissionDenied("Only active workshop operational members can record labour.")
+
+            if work_order.status in (WorkOrderStatusChoices.COMPLETED, WorkOrderStatusChoices.CANCELLED):
+                raise DjangoValidationError("Cannot record labour on a completed or cancelled work order.")
+
+            locked_task = None
+            if task is not None:
+                locked_task = WorkOrderTask.objects.select_for_update().filter(id=task.id).first()
+                if not locked_task or locked_task.work_order_id != work_order.id:
+                    raise DjangoValidationError("Selected task does not belong to this work order.")
+                is_manager = is_workshop_manager(actor, work_order.workshop)
+                if not is_manager and work_order.lead_technician_id != actor.id and locked_task.assigned_technician_id != actor.id:
+                    raise PermissionDenied("You can only log labour against tasks assigned to you.")
+
+            entry = WorkOrderLabourEntry.objects.create(
+                work_order=work_order,
+                task=locked_task,
+                technician=actor,
+                description=cleaned_desc,
+                minutes_spent=int(minutes_spent),
+                performed_at=performed_at or timezone.now(),
+                notes=(notes or '').strip(),
+            )
+
+            if locked_task is not None:
+                locked_task.actual_labour_minutes = (locked_task.actual_labour_minutes or 0) + entry.minutes_spent
+                update_fields = ['actual_labour_minutes', 'updated_at']
+                if not locked_task.started_at:
+                    locked_task.started_at = timezone.now()
+                    update_fields.append('started_at')
+                locked_task.save(update_fields=update_fields)
+
+        record_audit_entry(
+            event_type="workshop.workorder.labour_logged",
+            action="workshop:workorder.labour.log",
+            resource_type="WorkOrderLabourEntry",
+            resource_id=str(entry.id),
+            actor_id=actor.id,
+            operating_org_id=work_order.workshop.organisation_id,
+            metadata={
+                "work_order_id": str(work_order.id),
+                "work_order_number": work_order.work_order_number,
+                "task_id": str(locked_task.id) if locked_task else None,
+                "description": entry.description,
+                "minutes_spent": entry.minutes_spent,
+                "performed_at": entry.performed_at.isoformat(),
+            },
+        )
+        return entry
+
+    @classmethod
+    def update_labour_entry(
+        cls,
+        entry: WorkOrderLabourEntry,
+        actor: User,
+        description: str | None = None,
+        minutes_spent: int | None = None,
+        performed_at=None,
+        notes: str | None = None,
+    ) -> WorkOrderLabourEntry:
+        """
+        Updates an existing labour entry. Non-manager technicians may only edit their own records.
+        """
+        from apps.workshops.permissions import (
+            can_access_workshop_work_order,
+            is_workshop_manager,
+        )
+
+        if not actor or not getattr(actor, 'is_authenticated', False):
+            raise PermissionDenied("Authentication is required to update a labour entry.")
+
+        with transaction.atomic():
+            locked_entry = (
+                WorkOrderLabourEntry.objects.select_for_update()
+                .select_related('work_order', 'work_order__workshop', 'task')
+                .get(id=entry.id)
+            )
+            work_order = locked_entry.work_order
+            is_manager = is_workshop_manager(actor, work_order.workshop)
+            if not is_manager:
+                if not can_access_workshop_work_order(actor, work_order):
+                    raise PermissionDenied("You are not authorized to modify labour entries on this work order.")
+                if locked_entry.technician_id != actor.id:
+                    raise PermissionDenied("You can only modify your own labour entries.")
+
+            if work_order.status in (WorkOrderStatusChoices.COMPLETED, WorkOrderStatusChoices.CANCELLED):
+                raise DjangoValidationError("Cannot modify labour records on a completed or cancelled work order.")
+
+            old_minutes = locked_entry.minutes_spent
+            update_fields = ['updated_at']
+            if description is not None:
+                cleaned = description.strip()
+                if not cleaned:
+                    raise DjangoValidationError("Labour description cannot be empty.")
+                locked_entry.description = cleaned
+                update_fields.append('description')
+            if minutes_spent is not None:
+                new_mins = int(minutes_spent)
+                if new_mins <= 0:
+                    raise DjangoValidationError("Time spent must be greater than zero minutes.")
+                locked_entry.minutes_spent = new_mins
+                update_fields.append('minutes_spent')
+            if performed_at is not None:
+                locked_entry.performed_at = performed_at
+                update_fields.append('performed_at')
+            if notes is not None:
+                locked_entry.notes = notes.strip()
+                update_fields.append('notes')
+
+            locked_entry.save(update_fields=update_fields)
+
+            delta = locked_entry.minutes_spent - old_minutes
+            if delta != 0 and locked_entry.task_id:
+                locked_task = WorkOrderTask.objects.select_for_update().get(id=locked_entry.task_id)
+                locked_task.actual_labour_minutes = max(0, (locked_task.actual_labour_minutes or 0) + delta)
+                locked_task.save(update_fields=['actual_labour_minutes', 'updated_at'])
+
+        record_audit_entry(
+            event_type="workshop.workorder.labour_updated",
+            action="workshop:workorder.labour.update",
+            resource_type="WorkOrderLabourEntry",
+            resource_id=str(locked_entry.id),
+            actor_id=actor.id,
+            operating_org_id=work_order.workshop.organisation_id,
+            metadata={
+                "work_order_id": str(work_order.id),
+                "work_order_number": work_order.work_order_number,
+                "minutes_spent": locked_entry.minutes_spent,
+            },
+        )
+        return locked_entry
+
+    @classmethod
+    def delete_labour_entry(cls, entry: WorkOrderLabourEntry, actor: User) -> None:
+        """
+        Deletes a labour entry. Non-manager technicians may only delete their own records.
+        """
+        from apps.workshops.permissions import (
+            can_access_workshop_work_order,
+            is_workshop_manager,
+        )
+
+        if not actor or not getattr(actor, 'is_authenticated', False):
+            raise PermissionDenied("Authentication is required to delete a labour entry.")
+
+        with transaction.atomic():
+            locked_entry = (
+                WorkOrderLabourEntry.objects.select_for_update()
+                .select_related('work_order', 'work_order__workshop')
+                .get(id=entry.id)
+            )
+            work_order = locked_entry.work_order
+            is_manager = is_workshop_manager(actor, work_order.workshop)
+            if not is_manager:
+                if not can_access_workshop_work_order(actor, work_order):
+                    raise PermissionDenied("You are not authorized to remove labour entries on this work order.")
+                if locked_entry.technician_id != actor.id:
+                    raise PermissionDenied("You can only remove your own labour entries.")
+
+            if work_order.status in (WorkOrderStatusChoices.COMPLETED, WorkOrderStatusChoices.CANCELLED):
+                raise DjangoValidationError("Cannot remove labour records from a completed or cancelled work order.")
+
+            minutes_to_subtract = locked_entry.minutes_spent
+            task_id = locked_entry.task_id
+            entry_id = str(locked_entry.id)
+            desc = locked_entry.description
+            locked_entry.delete()
+
+            if task_id:
+                locked_task = WorkOrderTask.objects.select_for_update().get(id=task_id)
+                locked_task.actual_labour_minutes = max(0, (locked_task.actual_labour_minutes or 0) - minutes_to_subtract)
+                locked_task.save(update_fields=['actual_labour_minutes', 'updated_at'])
+
+        record_audit_entry(
+            event_type="workshop.workorder.labour_deleted",
+            action="workshop:workorder.labour.delete",
+            resource_type="WorkOrderLabourEntry",
+            resource_id=entry_id,
+            actor_id=actor.id,
+            operating_org_id=work_order.workshop.organisation_id,
+            metadata={
+                "work_order_id": str(work_order.id),
+                "work_order_number": work_order.work_order_number,
+                "description": desc,
+                "minutes_removed": minutes_to_subtract,
+            },
+        )
+
+    @classmethod
+    def get_technician_dashboard_summary(cls, workshop: WorkshopProfile, actor: User) -> dict:
+        """
+        Computes technician-scoped dashboard KPI metrics for assigned work orders and tasks.
+        """
+        assigned_qs = (
+            WorkOrder.objects.filter(workshop=workshop)
+            .filter(models.Q(lead_technician=actor) | models.Q(tasks__assigned_technician=actor))
+            .distinct()
+        )
+        wo_statuses = list(assigned_qs.values_list('status', flat=True))
+
+        tasks_qs = WorkOrderTask.objects.filter(work_order__workshop=workshop).filter(
+            models.Q(assigned_technician=actor) | models.Q(work_order__lead_technician=actor)
+        ).distinct()
+        task_statuses = list(tasks_qs.values_list('status', flat=True))
+
+        labour_total = (
+            WorkOrderLabourEntry.objects.filter(work_order__workshop=workshop, technician=actor)
+            .aggregate(total=models.Sum('minutes_spent'))
+            .get('total')
+            or 0
+        )
+
+        return {
+            'total_assigned_work_orders': len(wo_statuses),
+            'assigned_count': sum(1 for s in wo_statuses if s == WorkOrderStatusChoices.ASSIGNED),
+            'in_progress_count': sum(1 for s in wo_statuses if s == WorkOrderStatusChoices.IN_PROGRESS),
+            'awaiting_parts_count': sum(1 for s in wo_statuses if s == WorkOrderStatusChoices.AWAITING_PARTS),
+            'quality_check_count': sum(1 for s in wo_statuses if s == WorkOrderStatusChoices.QUALITY_CHECK),
+            'completed_count': sum(1 for s in wo_statuses if s == WorkOrderStatusChoices.COMPLETED),
+            'pending_tasks_count': sum(1 for s in task_statuses if s == WorkOrderTaskStatusChoices.PENDING),
+            'in_progress_tasks_count': sum(1 for s in task_statuses if s == WorkOrderTaskStatusChoices.IN_PROGRESS),
+            'blocked_tasks_count': sum(1 for s in task_statuses if s == WorkOrderTaskStatusChoices.BLOCKED),
+            'completed_tasks_count': sum(1 for s in task_statuses if s == WorkOrderTaskStatusChoices.COMPLETED),
+            'total_labour_minutes_logged': int(labour_total),
+        }
 
     @classmethod
     def delete_task(cls, task: WorkOrderTask, actor: User) -> None:
@@ -1274,11 +1953,8 @@ class ChangeOrderService:
 
     @classmethod
     def _validate_workshop_actor(cls, work_order: WorkOrder, actor: User):
-        if actor.is_staff or actor.is_superuser:
-            return
-        org = work_order.workshop.organisation
-        is_member = org.memberships.filter(user=actor, is_active=True).exists()
-        if not is_member:
+        from apps.workshops.permissions import is_workshop_manager
+        if not is_workshop_manager(actor, work_order.workshop):
             raise DjangoValidationError("You do not have permission to manage change orders for this workshop.")
 
     @classmethod
@@ -1390,13 +2066,14 @@ class ChangeOrderService:
         )
 
         try:
-            if audit:
+            actor_id = actor.id if actor else None
+            if audit and work_order.buyer and work_order.buyer_id != actor_id:
                 create_notification(
                     recipient=work_order.buyer,
                     audit_entry=audit,
                     title=f"Additional Authorization Required #{change_order.change_order_number}",
                     message=f"{work_order.workshop.display_name} requested authorization for additional work ({change_order.currency} {change_order.additional_amount}) on {work_order.vehicle_registration_plate}. Reason: {change_order.reason[:100]}",
-                    link="/platform?tab=my_orders",
+                    link=buyer_workshop_booking_link(work_order.booking_id, work_order_id=work_order.id),
                     resource_type="ChangeOrder",
                     resource_id=str(change_order.id),
                     event_type="workshop.changeorder.submitted",
@@ -1440,7 +2117,8 @@ class ChangeOrderService:
             work_order = WorkOrder.objects.select_for_update().get(id=change_order.work_order_id)
             change_order = ChangeOrder.objects.select_for_update().get(id=change_order.id)
 
-            if work_order.buyer_id != buyer.id and not (buyer.is_staff or buyer.is_superuser):
+            from apps.workshops.permissions import is_platform_admin_or_staff
+            if work_order.buyer_id != buyer.id and not is_platform_admin_or_staff(buyer):
                 raise DjangoValidationError("Only the vehicle owner who placed this booking can authorize additional work.")
 
             if change_order.status != ChangeOrderStatusChoices.SUBMITTED:
@@ -1500,21 +2178,53 @@ class ChangeOrderService:
                 },
             )
 
-            try:
-                org_owner = work_order.workshop.organisation.created_by
-                if org_owner and audit:
-                    create_notification(
-                        recipient=org_owner,
-                        audit_entry=audit,
-                        title=f"Change Order Approved #{change_order.change_order_number}",
-                        message=f"Customer {buyer.full_name or buyer.email} approved Change Order #{change_order.change_order_number} (+{change_order.currency} {change_order.additional_amount}) for {work_order.vehicle_registration_plate}.",
-                        link="/platform?tab=workshop_landing",
-                        resource_type="ChangeOrder",
-                        resource_id=str(change_order.id),
-                        event_type="workshop.changeorder.approved",
+            managers = get_workshop_manager_recipients(work_order.workshop, exclude_user_id=buyer.id)
+            dispatch_notifications(
+                managers,
+                audit_entry=audit,
+                title=f"Change Order Approved #{change_order.change_order_number}",
+                message=f"Customer {buyer.full_name or buyer.email} approved Change Order #{change_order.change_order_number} (+{change_order.currency} {change_order.additional_amount}) for {work_order.vehicle_registration_plate}.",
+                link=workshop_manager_work_order_link(work_order.id),
+                resource_type="ChangeOrder",
+                resource_id=str(change_order.id),
+                event_type="workshop.changeorder.approved",
+            )
+
+            # Notify active technicians assigned to the newly approved tasks
+            if tasks_to_create:
+                techs_map = {}
+                for t in tasks_to_create:
+                    valid_tech = get_active_workshop_technician(
+                        t.assigned_technician, work_order.workshop, exclude_user_id=buyer.id
                     )
-            except Exception as e:
-                logger.warning("Failed to dispatch change order approved notification: %s", e)
+                    if valid_tech and valid_tech.id not in techs_map:
+                        techs_map[valid_tech.id] = valid_tech
+                if techs_map:
+                    task_audit = record_audit_entry(
+                        event_type="workshop.workorder.task_assigned",
+                        action="workshop:workorder.task.assign",
+                        resource_type="WorkOrder",
+                        resource_id=str(work_order.id),
+                        actor_id=buyer.id,
+                        metadata={
+                            "change_order_number": change_order.change_order_number,
+                            "work_order_number": work_order.work_order_number,
+                            "tasks_added": len(tasks_to_create),
+                        },
+                    )
+                    dispatch_notifications(
+                        list(techs_map.values()),
+                        audit_entry=task_audit,
+                        title=f"New Approved Tasks #{work_order.work_order_number}",
+                        message=(
+                            f"Change Order #{change_order.change_order_number} approved: "
+                            f"{len(tasks_to_create)} new task(s) assigned on Work Order #{work_order.work_order_number}."
+                        ),
+                        link=technician_work_order_link(work_order.id),
+                        resource_type="WorkOrder",
+                        resource_id=str(work_order.id),
+                        event_type="workshop.workorder.task_assigned",
+                    )
 
             return change_order
 
@@ -1532,7 +2242,8 @@ class ChangeOrderService:
             work_order = WorkOrder.objects.select_for_update().get(id=change_order.work_order_id)
             change_order = ChangeOrder.objects.select_for_update().get(id=change_order.id)
 
-            if work_order.buyer_id != buyer.id and not (buyer.is_staff or buyer.is_superuser):
+            from apps.workshops.permissions import is_platform_admin_or_staff
+            if work_order.buyer_id != buyer.id and not is_platform_admin_or_staff(buyer):
                 raise DjangoValidationError("Only the vehicle owner who placed this booking can reject this change order.")
 
             if change_order.status != ChangeOrderStatusChoices.SUBMITTED:
@@ -1559,21 +2270,17 @@ class ChangeOrderService:
                 },
             )
 
-            try:
-                org_owner = work_order.workshop.organisation.created_by
-                if org_owner and audit:
-                    create_notification(
-                        recipient=org_owner,
-                        audit_entry=audit,
-                        title=f"Change Order Declined #{change_order.change_order_number}",
-                        message=f"Customer declined Change Order #{change_order.change_order_number} for {work_order.vehicle_registration_plate}. Reason: {reason or 'No reason provided'}",
-                        link="/platform?tab=workshop_landing",
-                        resource_type="ChangeOrder",
-                        resource_id=str(change_order.id),
-                        event_type="workshop.changeorder.rejected",
-                    )
-            except Exception as e:
-                logger.warning("Failed to dispatch change order rejected notification: %s", e)
+            managers = get_workshop_manager_recipients(work_order.workshop, exclude_user_id=buyer.id)
+            dispatch_notifications(
+                managers,
+                audit_entry=audit,
+                title=f"Change Order Declined #{change_order.change_order_number}",
+                message=f"Customer declined Change Order #{change_order.change_order_number} for {work_order.vehicle_registration_plate}. Reason: {reason or 'No reason provided'}",
+                link=workshop_manager_work_order_link(work_order.id),
+                resource_type="ChangeOrder",
+                resource_id=str(change_order.id),
+                event_type="workshop.changeorder.rejected",
+            )
 
             return change_order
 
@@ -1625,7 +2332,7 @@ class WorkshopTaxAuthorizationService:
         actor: User,
         reason: str = "",
     ) -> WorkshopProfile:
-        from apps.workshops.permissions import can_manage_workshop_tax
+        from apps.workshops.permissions import can_manage_workshop_tax, is_effective_platform_admin
 
         if not (actor and can_manage_workshop_tax(actor)):
             raise PermissionDenied("Only authorized platform administrators and staff with 'workshop.tax.manage' can modify workshop tax collection permissions.")
@@ -1648,7 +2355,7 @@ class WorkshopTaxAuthorizationService:
                 resource_type="WorkshopProfile",
                 resource_id=str(workshop.id),
                 actor_id=actor.id,
-                actor_kind="STAFF" if getattr(actor, 'is_staff', False) else "ADMIN",
+                actor_kind="ADMIN" if is_effective_platform_admin(actor) else "STAFF",
                 operating_org_id=workshop.organisation_id,
                 reason_code=reason or ("TAX_AUTHORIZED" if authorized else "TAX_REVOKED"),
                 metadata={
@@ -1810,22 +2517,18 @@ class WorkshopReviewService:
                 },
             )
 
-            # Send in-app notification to workshop owner/admin
-            try:
-                org_owner = workshop.organisation.created_by if workshop.organisation else None
-                if org_owner and audit:
-                    create_notification(
-                        recipient=org_owner,
-                        audit_entry=audit,
-                        title=f"New Customer Review for {workshop.display_name}",
-                        message=f"{buyer.full_name or buyer.email} left a {rating}★ review for service on {locked_booking.vehicle_make} {locked_booking.vehicle_model}.",
-                        link="/platform?tab=workshop_landing",
-                        resource_type="WorkshopReview",
-                        resource_id=str(review.id),
-                        event_type="workshop.review.created",
-                    )
-            except Exception as e:
-                logger.warning("Failed to dispatch workshop review notification: %s", e)
+            # Send in-app notification to active workshop managers (OWNER + ADMIN)
+            managers = get_workshop_manager_recipients(workshop, exclude_user_id=buyer.id)
+            dispatch_notifications(
+                managers,
+                audit_entry=audit,
+                title=f"New Customer Review for {workshop.display_name}",
+                message=f"{buyer.full_name or buyer.email} left a {rating}★ review for service on {locked_booking.vehicle_make} {locked_booking.vehicle_model}.",
+                link=workshop_manager_booking_link(locked_booking.id),
+                resource_type="WorkshopReview",
+                resource_id=str(review.id),
+                event_type="workshop.review.created",
+            )
 
         return review
 
@@ -1834,20 +2537,18 @@ class WorkshopReviewService:
         """
         Allows authorized workshop staff or organisation members to post a public response.
         """
-        from apps.workshops.permissions import is_effective_platform_admin
-        from apps.organisations.models import OrganisationMembership
         workshop = review.workshop
-        is_org_member = False
-        if workshop.organisation_id:
-            is_org_member = OrganisationMembership.objects.filter(
-                organisation_id=workshop.organisation_id,
-                user=user,
-                is_active=True,
-            ).exists()
-        if not is_org_member and workshop.organisation and workshop.organisation.created_by_id == user.id:
-            is_org_member = True
+        from apps.workshops.permissions import (
+            WORKSHOP_OPERATIONAL_ROLES,
+            get_workshop_org_role,
+            is_effective_platform_admin,
+            is_workshop_context_active,
+        )
+        is_operational_member = get_workshop_org_role(user, workshop) in WORKSHOP_OPERATIONAL_ROLES
+        if not is_operational_member and workshop.organisation and workshop.organisation.created_by_id == user.id:
+            is_operational_member = is_workshop_context_active(user)
 
-        if not (is_org_member or is_effective_platform_admin(user)):
+        if not (is_operational_member or is_effective_platform_admin(user)):
             raise PermissionDenied("You do not have permission to reply on behalf of this workshop.")
 
         text = (reply_text or '').strip()
@@ -1881,13 +2582,13 @@ class WorkshopReviewService:
 
             # Notify the customer
             try:
-                if review.buyer and audit:
+                if review.buyer and review.buyer_id != user.id and audit:
                     create_notification(
                         recipient=review.buyer,
                         audit_entry=audit,
                         title=f"{workshop.display_name} replied to your review",
                         message=f"{workshop.display_name} has posted an official response to your service review.",
-                        link="/platform?tab=workshops",
+                        link=buyer_workshop_booking_link(review.booking_id),
                         resource_type="WorkshopReview",
                         resource_id=str(review.id),
                         event_type="workshop.review.replied",
@@ -1989,5 +2690,379 @@ class WorkshopReviewService:
             "distribution": distribution,
             "sub_ratings": sub_ratings,
         }
+
+
+class WorkshopTeamService:
+    """
+    Authoritative service-layer management for workshop organisation team memberships
+    and technician lifecycle (list, eligible-user lookup, add, activate, deactivate).
+    """
+
+    @classmethod
+    def _require_team_manager(cls, workshop: WorkshopProfile, actor: User):
+        from apps.workshops.permissions import is_workshop_manager
+        if not (actor and is_workshop_manager(actor, workshop)):
+            raise PermissionDenied(
+                "Only workshop Owners, Admins, or authorized platform oversight may manage workshop team members."
+            )
+
+    @classmethod
+    def _compute_work_order_counts(cls, workshop: WorkshopProfile) -> dict:
+        """Compute active, completed, and total distinct work order counts per user in this workshop."""
+        terminal = {WorkOrderStatusChoices.COMPLETED, WorkOrderStatusChoices.CANCELLED}
+        user_orders: dict = {}
+
+        for wo_id, status_val, lead_id in WorkOrder.objects.filter(
+            workshop=workshop, lead_technician_id__isnull=False
+        ).values_list('id', 'status', 'lead_technician_id'):
+            entry = user_orders.setdefault(lead_id, {'active': set(), 'completed': set(), 'total': set()})
+            entry['total'].add(wo_id)
+            if status_val == WorkOrderStatusChoices.COMPLETED:
+                entry['completed'].add(wo_id)
+            elif status_val not in terminal:
+                entry['active'].add(wo_id)
+
+        for wo_id, status_val, tech_id in WorkOrderTask.objects.filter(
+            work_order__workshop=workshop, assigned_technician_id__isnull=False
+        ).values_list('work_order_id', 'work_order__status', 'assigned_technician_id'):
+            entry = user_orders.setdefault(tech_id, {'active': set(), 'completed': set(), 'total': set()})
+            entry['total'].add(wo_id)
+            if status_val == WorkOrderStatusChoices.COMPLETED:
+                entry['completed'].add(wo_id)
+            elif status_val not in terminal:
+                entry['active'].add(wo_id)
+
+        return {
+            uid: {
+                'active': len(sets['active']),
+                'completed': len(sets['completed']),
+                'total': len(sets['total']),
+            }
+            for uid, sets in user_orders.items()
+        }
+
+    @classmethod
+    def _attach_counts(cls, membership, counts_map: dict):
+        counts = counts_map.get(membership.user_id, {'active': 0, 'completed': 0, 'total': 0})
+        membership._active_wo_count = counts['active']
+        membership._completed_wo_count = counts['completed']
+        membership._total_wo_count = counts['total']
+        return membership
+
+    @classmethod
+    def list_team_members(
+        cls,
+        workshop: WorkshopProfile,
+        actor: User,
+        status_filter: str | None = None,
+        role_filter: str | None = None,
+        search: str | None = None,
+    ) -> tuple[list, dict]:
+        from apps.organisations.models import OrganisationMembership, OrganisationRoleChoices
+        cls._require_team_manager(workshop, actor)
+
+        org = workshop.organisation
+        base_qs = OrganisationMembership.objects.filter(organisation=org).select_related('user')
+
+        # Unfiltered summary counts across this workshop organisation
+        all_rows = list(base_qs.values_list('role', 'is_active'))
+        summary = {
+            'total_count': len(all_rows),
+            'active_technicians_count': sum(
+                1 for role_val, active in all_rows if active and role_val == OrganisationRoleChoices.TECHNICIAN
+            ),
+            'inactive_technicians_count': sum(
+                1 for role_val, active in all_rows if (not active) and role_val == OrganisationRoleChoices.TECHNICIAN
+            ),
+            'managers_count': sum(
+                1
+                for role_val, active in all_rows
+                if active and role_val in (OrganisationRoleChoices.OWNER, OrganisationRoleChoices.ADMIN)
+            ),
+        }
+
+        filtered_qs = base_qs
+        norm_status = (status_filter or '').strip().upper()
+        if norm_status == 'ACTIVE':
+            filtered_qs = filtered_qs.filter(is_active=True)
+        elif norm_status == 'INACTIVE':
+            filtered_qs = filtered_qs.filter(is_active=False)
+
+        norm_role = (role_filter or '').strip().upper()
+        if norm_role and norm_role != 'ALL':
+            filtered_qs = filtered_qs.filter(role=norm_role)
+
+        q = (search or '').strip()
+        if q:
+            filtered_qs = filtered_qs.filter(
+                models.Q(user__email__icontains=q)
+                | models.Q(user__first_name__icontains=q)
+                | models.Q(user__last_name__icontains=q)
+            )
+
+        memberships = list(filtered_qs.order_by('-is_active', 'role', '-joined_at', 'user__email'))
+        counts_map = cls._compute_work_order_counts(workshop)
+        for m in memberships:
+            cls._attach_counts(m, counts_map)
+
+        return memberships, summary
+
+    @classmethod
+    def get_team_member_detail(cls, workshop: WorkshopProfile, membership_id, actor: User):
+        from apps.organisations.models import OrganisationMembership
+        cls._require_team_manager(workshop, actor)
+
+        membership = (
+            OrganisationMembership.objects.filter(id=membership_id, organisation=workshop.organisation)
+            .select_related('user')
+            .first()
+        )
+        if not membership:
+            return None
+        counts_map = cls._compute_work_order_counts(workshop)
+        return cls._attach_counts(membership, counts_map)
+
+    @classmethod
+    def search_eligible_user(cls, workshop: WorkshopProfile, email: str, actor: User) -> dict | None:
+        from apps.identity.models import AccountStatusChoices
+        from apps.organisations.models import OrganisationMembership, OrganisationRoleChoices
+        cls._require_team_manager(workshop, actor)
+
+        normalized_email = (email or '').strip().lower()
+        if not normalized_email:
+            raise DjangoValidationError("An email address is required to search for a user.")
+
+        target_user = User.objects.filter(email__iexact=normalized_email).first()
+        if not target_user:
+            return None
+
+        account_active = bool(target_user.is_active and target_user.status == AccountStatusChoices.ACTIVE)
+        existing_membership = OrganisationMembership.objects.filter(
+            organisation=workshop.organisation,
+            user=target_user,
+        ).first()
+
+        if existing_membership and existing_membership.is_active:
+            current_status = "ACTIVE"
+            eligible = False
+        elif existing_membership and not existing_membership.is_active:
+            current_status = "INACTIVE"
+            eligible = account_active and existing_membership.role != OrganisationRoleChoices.OWNER
+        else:
+            current_status = "NONE"
+            eligible = account_active
+
+        return {
+            'user_id': str(target_user.id),
+            'email': target_user.email,
+            'full_name': target_user.full_name or target_user.email,
+            'account_active': account_active,
+            'membership_id': str(existing_membership.id) if existing_membership else None,
+            'current_workshop_role': existing_membership.role if existing_membership else None,
+            'current_workshop_status': current_status,
+            'eligible_to_add': eligible,
+        }
+
+    @classmethod
+    def add_technician(cls, workshop: WorkshopProfile, email: str, actor: User):
+        from apps.identity.models import AccountStatusChoices, RoleChoices
+        from apps.organisations.models import OrganisationMembership, OrganisationRoleChoices
+        cls._require_team_manager(workshop, actor)
+
+        normalized_email = (email or '').strip().lower()
+        if not normalized_email:
+            raise DjangoValidationError("User email is required.")
+
+        with transaction.atomic():
+            target_user = User.objects.select_for_update().filter(email__iexact=normalized_email).first()
+            if not target_user:
+                raise DjangoValidationError(
+                    "No registered DriverXtra user exists with this email address. Users must register an account first."
+                )
+
+            if not target_user.is_active or target_user.status != AccountStatusChoices.ACTIVE:
+                raise DjangoValidationError(
+                    "This user account is inactive or suspended and cannot be added to the workshop team."
+                )
+
+            org = workshop.organisation
+            membership = OrganisationMembership.objects.select_for_update().filter(
+                organisation=org,
+                user=target_user,
+            ).first()
+
+            if membership and membership.is_active:
+                raise DjangoValidationError(
+                    f"User {target_user.email} is already an active member of this workshop team (role: {membership.get_role_display()})."
+                )
+
+            had_workshop_role = target_user.has_role(RoleChoices.WORKSHOP)
+            reactivated = False
+            if membership and not membership.is_active:
+                if membership.role == OrganisationRoleChoices.OWNER:
+                    raise DjangoValidationError("Ownership memberships cannot be modified via technician assignment.")
+                previous_role = membership.role
+                membership.is_active = True
+                membership.role = OrganisationRoleChoices.TECHNICIAN
+                membership._sync_actor_id = actor.id
+                membership.save(update_fields=['is_active', 'role', 'updated_at'])
+                reactivated = True
+            else:
+                previous_role = None
+                membership = OrganisationMembership(
+                    organisation=org,
+                    user=target_user,
+                    role=OrganisationRoleChoices.TECHNICIAN,
+                    is_active=True,
+                )
+                membership._sync_actor_id = actor.id
+                membership.save()
+
+            target_user.add_role(RoleChoices.WORKSHOP, actor_id=actor.id)
+
+            record_audit_entry(
+                event_type=(
+                    "workshop.team.technician_reactivated" if reactivated else "workshop.team.technician_added"
+                ),
+                action="workshop:team.reactivate" if reactivated else "workshop:team.add_technician",
+                resource_type="OrganisationMembership",
+                resource_id=str(membership.id),
+                actor_id=actor.id,
+                operating_org_id=org.id,
+                metadata={
+                    "workshop_id": str(workshop.id),
+                    "organisation_id": str(org.id),
+                    "target_user_id": str(target_user.id),
+                    "target_email": target_user.email,
+                    "role": OrganisationRoleChoices.TECHNICIAN,
+                    "previous_role": previous_role,
+                    "reactivated": reactivated,
+                    "workshop_role_granted": not had_workshop_role,
+                },
+            )
+
+            counts_map = cls._compute_work_order_counts(workshop)
+            return cls._attach_counts(membership, counts_map), not reactivated
+
+    @classmethod
+    def activate_technician(cls, workshop: WorkshopProfile, membership_id, actor: User):
+        from apps.identity.models import AccountStatusChoices, RoleChoices
+        from apps.organisations.models import OrganisationMembership, OrganisationRoleChoices
+        cls._require_team_manager(workshop, actor)
+
+        with transaction.atomic():
+            membership = (
+                OrganisationMembership.objects.select_for_update()
+                .select_related('user')
+                .filter(id=membership_id, organisation=workshop.organisation)
+                .first()
+            )
+            if not membership:
+                return None
+
+            if membership.role != OrganisationRoleChoices.TECHNICIAN:
+                raise DjangoValidationError(
+                    "Only technician memberships can be activated or deactivated from Workshop Team management."
+                )
+
+            target_user = membership.user
+            if not target_user.is_active or target_user.status != AccountStatusChoices.ACTIVE:
+                raise DjangoValidationError(
+                    "Cannot activate technician because the underlying platform user account is not active."
+                )
+
+            if membership.is_active:
+                raise DjangoValidationError("Technician membership is already active.")
+
+            had_workshop_role = target_user.has_role(RoleChoices.WORKSHOP)
+            membership.is_active = True
+            membership._sync_actor_id = actor.id
+            membership.save(update_fields=['is_active', 'updated_at'])
+
+            target_user.add_role(RoleChoices.WORKSHOP, actor_id=actor.id)
+
+            record_audit_entry(
+                event_type="workshop.team.technician_activated",
+                action="workshop:team.activate",
+                resource_type="OrganisationMembership",
+                resource_id=str(membership.id),
+                actor_id=actor.id,
+                operating_org_id=workshop.organisation_id,
+                metadata={
+                    "workshop_id": str(workshop.id),
+                    "organisation_id": str(workshop.organisation_id),
+                    "target_user_id": str(target_user.id),
+                    "target_email": target_user.email,
+                    "role": membership.role,
+                    "workshop_role_granted": not had_workshop_role,
+                },
+            )
+
+            counts_map = cls._compute_work_order_counts(workshop)
+            return cls._attach_counts(membership, counts_map)
+
+    @classmethod
+    def deactivate_technician(cls, workshop: WorkshopProfile, membership_id, actor: User, reason: str = ""):
+        from apps.organisations.models import OrganisationMembership, OrganisationRoleChoices
+        cls._require_team_manager(workshop, actor)
+
+        with transaction.atomic():
+            membership = (
+                OrganisationMembership.objects.select_for_update()
+                .select_related('user')
+                .filter(id=membership_id, organisation=workshop.organisation)
+                .first()
+            )
+            if not membership:
+                return None
+
+            if membership.user_id == actor.id:
+                raise DjangoValidationError("You cannot deactivate your own workshop membership.")
+
+            if membership.role != OrganisationRoleChoices.TECHNICIAN:
+                raise DjangoValidationError(
+                    "Only technician memberships can be activated or deactivated from Workshop Team management."
+                )
+
+            if not membership.is_active:
+                raise DjangoValidationError("Technician membership is already inactive.")
+
+            membership.is_active = False
+            membership._sync_actor_id = actor.id
+            membership.save(update_fields=['is_active', 'updated_at'])
+
+            open_wo_count = (
+                WorkOrder.objects.filter(workshop=workshop)
+                .filter(
+                    models.Q(lead_technician=membership.user)
+                    | models.Q(tasks__assigned_technician=membership.user)
+                )
+                .exclude(status__in=[WorkOrderStatusChoices.COMPLETED, WorkOrderStatusChoices.CANCELLED])
+                .distinct()
+                .count()
+            )
+
+            record_audit_entry(
+                event_type="workshop.team.technician_deactivated",
+                action="workshop:team.deactivate",
+                resource_type="OrganisationMembership",
+                resource_id=str(membership.id),
+                actor_id=actor.id,
+                operating_org_id=workshop.organisation_id,
+                reason_code=(reason or "TECHNICIAN_DEACTIVATED")[:100],
+                metadata={
+                    "workshop_id": str(workshop.id),
+                    "organisation_id": str(workshop.organisation_id),
+                    "target_user_id": str(membership.user_id),
+                    "target_email": membership.user.email,
+                    "role": membership.role,
+                    "open_assigned_work_orders_count": open_wo_count,
+                    "reason": (reason or "").strip(),
+                },
+            )
+
+            counts_map = cls._compute_work_order_counts(workshop)
+            return cls._attach_counts(membership, counts_map)
+
 
 

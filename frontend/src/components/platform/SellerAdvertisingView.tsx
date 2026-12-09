@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import {
   api,
   AdvertisingCampaign,
@@ -79,10 +79,16 @@ function loadRazorpayScript(): Promise<boolean> {
   });
 }
 
-export default function SellerAdvertisingView() {
+export default function SellerAdvertisingView({
+  initialCampaignId,
+}: {
+  initialCampaignId?: string;
+} = {}) {
   const [campaigns, setCampaigns] = useState<AdvertisingCampaign[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [focusedCampaignId, setFocusedCampaignId] = useState<string | null>(initialCampaignId || null);
+  const lastHandledCampaignIdRef = useRef<string | null>(null);
 
   // Filters
   const [statusFilter, setStatusFilter] = useState<string>("ALL");
@@ -125,8 +131,29 @@ export default function SellerAdvertisingView() {
   }, [statusFilter, typeFilter]);
 
   useEffect(() => {
-    fetchCampaigns();
+    let ignore = false;
+    Promise.resolve().then(() => {
+      if (!ignore) void fetchCampaigns();
+    });
+    return () => {
+      ignore = true;
+    };
   }, [fetchCampaigns]);
+
+  useEffect(() => {
+    if (!initialCampaignId || lastHandledCampaignIdRef.current === initialCampaignId) return;
+    queueMicrotask(() => {
+      if (statusFilter !== "ALL") setStatusFilter("ALL");
+      if (typeFilter !== "ALL") setTypeFilter("ALL");
+      setFocusedCampaignId(initialCampaignId);
+    });
+    if (!loading) {
+      const match = campaigns.find((c) => c.id === initialCampaignId);
+      if (match) {
+        lastHandledCampaignIdRef.current = initialCampaignId;
+      }
+    }
+  }, [initialCampaignId, campaigns, loading, statusFilter, typeFilter]);
 
   // Aggregate Metrics
   const totalSpendMinor = campaigns.reduce((acc, c) => acc + (c.spent_amount_minor || 0), 0);
@@ -467,6 +494,21 @@ export default function SellerAdvertisingView() {
         </div>
       )}
 
+      {errorMsg && (
+        <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center justify-between gap-3 animate-in fade-in">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span className="font-medium">{errorMsg}</span>
+          </div>
+          <button
+            onClick={() => fetchCampaigns()}
+            className="px-3 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 font-bold transition shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 sm:gap-4">
         <div className="p-3.5 sm:p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
@@ -628,7 +670,12 @@ export default function SellerAdvertisingView() {
                   const isPaying = payingCampaignId === c.id;
 
                   return (
-                    <tr key={c.id} className="hover:bg-slate-800/40 transition">
+                    <tr
+                      key={c.id}
+                      className={`hover:bg-slate-800/40 transition ${
+                        focusedCampaignId === c.id ? "bg-amber-400/10 ring-1 ring-inset ring-amber-400/40" : ""
+                      }`}
+                    >
                       <td className="py-3.5 px-4">
                         <div className="flex items-center gap-2.5">
                           <div className="w-8 h-8 rounded-lg bg-amber-400/10 border border-amber-400/20 flex items-center justify-center text-amber-400 shrink-0">
@@ -750,10 +797,15 @@ export default function SellerAdvertisingView() {
                           {/* View Analytics */}
                           <button
                             onClick={() => handleOpenAnalytics(c.id)}
-                            className="p-1.5 rounded-lg bg-slate-800 text-slate-300 hover:text-white hover:bg-slate-700 transition"
+                            disabled={loadingAnalytics}
+                            className="p-1.5 rounded-lg bg-slate-800 text-slate-300 hover:text-white hover:bg-slate-700 disabled:opacity-50 transition"
                             title="Detailed Analytics"
                           >
-                            <BarChart3 className="w-4 h-4" />
+                            {loadingAnalytics ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <BarChart3 className="w-4 h-4" />
+                            )}
                           </button>
                         </div>
                       </td>
