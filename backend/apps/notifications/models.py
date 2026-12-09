@@ -36,6 +36,11 @@ class Notification(BaseUUIDModel):
 
     is_read = models.BooleanField(default=False)
     read_at = models.DateTimeField(null=True, blank=True)
+    in_app_suppressed = models.BooleanField(
+        default=False,
+        db_index=True,
+        help_text="True when muted from in-app inbox by user preference (email-only delivery).",
+    )
 
     email_status = models.CharField(
         max_length=20,
@@ -64,3 +69,25 @@ class Notification(BaseUUIDModel):
 
     def __str__(self):
         return f"{self.recipient.email} - {self.event_type} ({'read' if self.is_read else 'unread'})"
+
+
+class NotificationPreference(BaseUUIDModel):
+    """Per-user category and delivery-channel notification preferences."""
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='notification_preference',
+    )
+    category_settings = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Mapping of category_key -> {'in_app': bool, 'email': bool}.",
+    )
+
+    class Meta:
+        verbose_name = 'Notification Preference'
+        verbose_name_plural = 'Notification Preferences'
+
+    def __str__(self):
+        return f"Preferences for {self.user.email}"

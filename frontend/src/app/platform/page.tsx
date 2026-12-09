@@ -13,6 +13,7 @@ import Phase2SellerOnboardingView from "@/components/platform/Phase2SellerOnboar
 import MarketplaceBrowseView from "@/components/platform/MarketplaceBrowseView";
 import SellerInventoryView from "@/components/platform/SellerInventoryView";
 import WorkshopLandingView from "@/components/platform/WorkshopLandingView";
+import TechnicianDashboardView from "@/components/platform/TechnicianDashboardView";
 import BuyerWorkshopsView from "@/components/platform/BuyerWorkshopsView";
 import AdminMarketplaceReviewView from "@/components/platform/AdminMarketplaceReviewView";
 import AdminOverviewView from "@/components/platform/AdminOverviewView";
@@ -42,22 +43,23 @@ import PartnerHistoryView from "@/components/platform/PartnerHistoryView";
 import PartnerProfileView from "@/components/platform/PartnerProfileView";
 import PartnerTeamView from "@/components/platform/PartnerTeamView";
 import NotificationDrawer, { useNotificationUnreadCount } from "@/components/platform/NotificationDrawer";
-import { getDefaultTabForRole, isTabAllowedForRole, getTabLabel, normalizeTabAlias, isPartnerOrgAdmin } from "@/lib/navigation";
+import { getDefaultTabForRole, isTabAllowedForRole, getTabLabel, normalizeTabAlias, isPartnerOrgAdmin, isWorkshopTechnicianOnly } from "@/lib/navigation";
+import { extractDeepLinkItemData, PlatformItemData } from "@/lib/notification-navigation";
 
 export default function PlatformDashboardPage() {
   const router = useRouter();
-  const { user, isAuthenticated, isInitialized } = useAuth();
+  const { user, isAuthenticated, isInitialized, switchRole } = useAuth();
 
   const [collapsed, setCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [selectedTab, setSelectedTab] = useState<{
     role: string;
     tab: string;
-    itemData?: { type: string; id: string; raw?: unknown };
+    itemData?: PlatformItemData;
   } | null>(null);
   const [notificationDrawerOpen, setNotificationDrawerOpen] = useState(false);
   const [mfaReminderDismissed, setMfaReminderDismissed] = useState(false);
-  const { unreadCount, refreshUnreadCount } = useNotificationUnreadCount(isAuthenticated);
+  const { unreadCount, refreshUnreadCount, latestNotification, liveStatus } = useNotificationUnreadCount(isAuthenticated);
 
   const activeRole = user?.activeRole || (user?.rawRoles && user?.rawRoles[0]) || "BUYER";
 
@@ -69,10 +71,11 @@ export default function PlatformDashboardPage() {
       if (tabParam) {
         queueMicrotask(() => {
           if (tabParam === "seller_disputes") {
-            setSelectedTab({ role: activeRole, tab: "seller_orders", itemData: { type: "tab", id: "disputes" } });
+            setSelectedTab({ role: activeRole, tab: "seller_orders", itemData: { type: "tab", id: "disputes", subtab: "disputes" } });
           } else {
             const normalizedTab = normalizeTabAlias(tabParam);
-            setSelectedTab({ role: activeRole, tab: normalizedTab });
+            const itemData = extractDeepLinkItemData(normalizedTab, params);
+            setSelectedTab({ role: activeRole, tab: normalizedTab, itemData });
           }
         });
       }
@@ -168,8 +171,8 @@ export default function PlatformDashboardPage() {
   const canAccessOrganisations = Boolean(
     !isFiPartner &&
     (activeRole !== "STAFF" ||
-    isPlatformAdmin ||
-    hasPerm("seller.verify"))
+      isPlatformAdmin ||
+      hasPerm("seller.verify"))
   );
 
   const activeItemData = selectedTab?.role === activeRole && selectedTab.tab === currentTab ? selectedTab.itemData : undefined;
@@ -250,7 +253,7 @@ export default function PlatformDashboardPage() {
               initialOrderId={activeItemData?.type === "order" ? activeItemData.id : undefined}
               initialMainTab={
                 currentTab === "seller_disputes" ||
-                (activeItemData?.type === "tab" && activeItemData.id === "disputes")
+                  (activeItemData?.type === "tab" && activeItemData.id === "disputes")
                   ? "disputes"
                   : "orders"
               }
@@ -281,7 +284,9 @@ export default function PlatformDashboardPage() {
             )
           ) : currentTab === "admin_orders_monitoring" ? (
             isPlatformAdmin ? (
-              <AdminOrdersMonitoringView />
+              <AdminOrdersMonitoringView
+                initialOrderId={activeItemData?.type === "admin_order" ? activeItemData.orderId : undefined}
+              />
             ) : (
               <MarketplaceBrowseView />
             )
@@ -299,12 +304,17 @@ export default function PlatformDashboardPage() {
             )
           ) : currentTab === "support_overview" ? (
             canAccessSupport ? (
-              <SupportAgentLandingView onNavigateTab={(tab) => setSelectedTab({ role: activeRole, tab })} />
+              <SupportAgentLandingView
+                onNavigateTab={(tab) => setSelectedTab({ role: activeRole, tab })}
+                initialTicketId={activeItemData?.type === "support_ticket" ? activeItemData.ticketId : undefined}
+              />
             ) : (
               <MarketplaceBrowseView />
             )
           ) : currentTab === "my_tickets" ? (
-            <CustomerSupportTicketsView />
+            <CustomerSupportTicketsView
+              initialTicketId={activeItemData?.type === "support_ticket" ? activeItemData.ticketId : undefined}
+            />
           ) : currentTab === "favourites" ? (
             <BuyerFavouritesView
               onNavigateToBrowse={() => setSelectedTab({ role: activeRole, tab: "marketplace_browse" })}
@@ -322,17 +332,98 @@ export default function PlatformDashboardPage() {
               initialVehicleId={activeItemData?.type === "marketplace_vehicle" ? activeItemData.id : undefined}
               initialPartId={activeItemData?.type === "marketplace_part" ? activeItemData.id : undefined}
             />
+          ) : currentTab === "technician_dashboard" ? (
+            <TechnicianDashboardView
+              initialWorkOrderId={
+                activeItemData?.type === "technician_work_order" ? activeItemData.workOrderId : undefined
+              }
+              initialTaskId={
+                activeItemData?.type === "technician_work_order" ? activeItemData.taskId : undefined
+              }
+              initialBookingId={
+                activeItemData?.type === "technician_work_order" ? activeItemData.bookingId : undefined
+              }
+              initialOpenChat={
+                activeItemData?.type === "technician_work_order" ? activeItemData.openChat : undefined
+              }
+            />
           ) : currentTab === "workshop_landing" ? (
-            <WorkshopLandingView />
+            isWorkshopTechnicianOnly(user) ? (
+              <TechnicianDashboardView
+                initialWorkOrderId={
+                  activeItemData?.type === "technician_work_order" || activeItemData?.type === "workshop_record"
+                    ? activeItemData.workOrderId
+                    : undefined
+                }
+                initialTaskId={
+                  activeItemData?.type === "technician_work_order" || activeItemData?.type === "workshop_record"
+                    ? activeItemData.taskId
+                    : undefined
+                }
+                initialBookingId={
+                  activeItemData?.type === "technician_work_order" || activeItemData?.type === "workshop_record"
+                    ? activeItemData.bookingId
+                    : undefined
+                }
+                initialOpenChat={
+                  activeItemData?.type === "technician_work_order" || activeItemData?.type === "workshop_record"
+                    ? activeItemData.openChat
+                    : undefined
+                }
+              />
+            ) : (
+              <WorkshopLandingView
+                initialTab={
+                  activeItemData?.type === "workshop_record" &&
+                    (activeItemData.subtab === "bookings" || activeItemData.subtab === "work_orders")
+                    ? activeItemData.subtab
+                    : undefined
+                }
+                initialBookingId={
+                  activeItemData?.type === "workshop_record" ? activeItemData.bookingId : undefined
+                }
+                initialWorkOrderId={
+                  activeItemData?.type === "workshop_record" ? activeItemData.workOrderId : undefined
+                }
+                initialOpenChat={
+                  activeItemData?.type === "workshop_record" ? activeItemData.openChat : undefined
+                }
+              />
+            )
           ) : currentTab === "workshop_settlements" ? (
-            <WorkshopLandingView initialTab="settlements" />
+            isWorkshopTechnicianOnly(user) ? <TechnicianDashboardView /> : <WorkshopLandingView initialTab="settlements" />
           ) : currentTab === "workshops_browse" ? (
             <BuyerWorkshopsView
               onNavigateToGarage={() => setSelectedTab({ role: activeRole, tab: "garage" })}
+              initialTab={
+                activeItemData?.type === "buyer_workshop_record" && activeItemData.subtab === "my_bookings"
+                  ? "my_bookings"
+                  : undefined
+              }
+              initialBookingId={
+                activeItemData?.type === "buyer_workshop_record" ? activeItemData.bookingId : undefined
+              }
+              initialWorkOrderId={
+                activeItemData?.type === "buyer_workshop_record" ? activeItemData.workOrderId : undefined
+              }
+              initialQuotationId={
+                activeItemData?.type === "buyer_workshop_record" ? activeItemData.quotationId : undefined
+              }
+              initialChangeOrderId={
+                activeItemData?.type === "buyer_workshop_record" ? activeItemData.changeOrderId : undefined
+              }
+              initialOpenChat={
+                activeItemData?.type === "buyer_workshop_record" ? activeItemData.openChat : undefined
+              }
             />
           ) : currentTab === "seller_inventory" ? (
             isSellerOrWorkshop ? (
-              <SellerInventoryView />
+              <SellerInventoryView
+                initialSubtab={activeItemData?.subtab}
+                initialBulkUploadJobId={
+                  activeItemData?.type === "bulk_upload_job" ? activeItemData.jobId : undefined
+                }
+              />
             ) : (
               <Phase2SellerOnboardingView initialTab="my_application" />
             )
@@ -378,13 +469,21 @@ export default function PlatformDashboardPage() {
             <PartnerApplicationView />
           ) : currentTab === "seller_advertising" ? (
             isSellerOrWorkshop ? (
-              <SellerAdvertisingView />
+              <SellerAdvertisingView
+                initialCampaignId={
+                  activeItemData?.type === "advertising_campaign" ? activeItemData.campaignId : undefined
+                }
+              />
             ) : (
               <Phase2SellerOnboardingView initialTab="my_application" />
             )
           ) : currentTab === "admin_advertising" ? (
             canAccessAdvertising ? (
-              <AdminAdvertisingView />
+              <AdminAdvertisingView
+                initialCampaignId={
+                  activeItemData?.type === "advertising_campaign" ? activeItemData.campaignId : undefined
+                }
+              />
             ) : (
               <Phase1ProfileView />
             )
@@ -399,7 +498,11 @@ export default function PlatformDashboardPage() {
             )
           ) : currentTab === "admin_workshop_oversight" ? (
             canAccessWorkshopOversight ? (
-              <AdminWorkshopOversightView />
+              <AdminWorkshopOversightView
+                initialBookingId={
+                  activeItemData?.type === "admin_workshop_booking" ? activeItemData.bookingId : undefined
+                }
+              />
             ) : (
               <Phase1ProfileView />
             )
@@ -432,10 +535,20 @@ export default function PlatformDashboardPage() {
               initialPartId={activeItemData?.type === "catalogue_part" ? activeItemData.id : undefined}
             />
           ) : currentTab === "seller_onboarding" ? (
-            <Phase2SellerOnboardingView initialTab="my_application" />
+            <Phase2SellerOnboardingView
+              initialTab="my_application"
+              initialApplicationId={
+                activeItemData?.type === "seller_application" ? activeItemData.applicationId : undefined
+              }
+            />
           ) : currentTab === "seller_reviews" ? (
             canAccessSellerReview ? (
-              <Phase2SellerOnboardingView initialTab="admin_queue" />
+              <Phase2SellerOnboardingView
+                initialTab="admin_queue"
+                initialApplicationId={
+                  activeItemData?.type === "seller_application" ? activeItemData.applicationId : undefined
+                }
+              />
             ) : (
               <Phase2SellerOnboardingView initialTab="my_application" />
             )
@@ -450,7 +563,16 @@ export default function PlatformDashboardPage() {
         open={notificationDrawerOpen}
         onClose={() => setNotificationDrawerOpen(false)}
         onUnreadCountChange={refreshUnreadCount}
-        onNavigateTab={(tab) => setSelectedTab({ role: activeRole, tab })}
+        onNavigateTab={(tab, itemData) => setSelectedTab({ role: activeRole, tab, itemData })}
+        onSwitchRoleAndNavigate={async (targetRole, tab, itemData) => {
+          const ok = await switchRole(targetRole);
+          if (ok) {
+            setSelectedTab({ role: targetRole, tab, itemData });
+          }
+          return ok;
+        }}
+        latestNotification={latestNotification}
+        liveStatus={liveStatus}
       />
     </div>
   );

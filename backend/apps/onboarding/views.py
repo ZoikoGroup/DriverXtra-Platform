@@ -206,22 +206,15 @@ class AdminSellerApplicationReviewView(views.APIView):
                             "granted_roles": granted_roles,
                         },
                     )
-                    message = f"Seller application for '{application.business_name}' approved. Seller privileges granted."
-
-                    # Post-commit notification dispatch
-                    def send_approval_notification():
-                        try:
-                            from apps.notifications.services import create_notification
-                            create_notification(
-                                recipient=application.user,
-                                title="Workshop Application Approved",
-                                message=f"Your application for '{application.business_name}' has been approved.",
-                                link="/platform?tab=workshop_landing",
-                            )
-                        except Exception as exc:
-                            logger.warning(f"Post-commit notification delivery failed: {exc}")
-
-                    transaction.on_commit(send_approval_notification)
+                    is_workshop_only = (
+                        application.business_type == 'WORKSHOP'
+                        or ('WORKSHOP' in granted_roles and 'SELLER' not in granted_roles)
+                    )
+                    message = (
+                        f"Workshop application for '{application.business_name}' approved. Workshop privileges granted."
+                        if is_workshop_only
+                        else f"Seller application for '{application.business_name}' approved. Seller privileges granted."
+                    )
                 else:
                     application.reject(reviewer=request.user, reason=reason, notes=admin_notes)
                     record_audit_entry(

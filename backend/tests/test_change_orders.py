@@ -487,12 +487,12 @@ class TestChangeOrderWorkOrderCompletionBlocking:
         wo.status = WorkOrderStatusChoices.QUALITY_CHECK
         wo.save(update_fields=['status'])
 
-        # Attempt to mark COMPLETED while change order is SUBMITTED
+        # Attempt to mark COMPLETED while change order is SUBMITTED (by authorized Owner)
         with pytest.raises(DjangoValidationError, match="Cannot complete Work Order while unresolved Change Orders are pending"):
             WorkOrderService.update_status(
                 work_order=wo,
                 new_status=WorkOrderStatusChoices.COMPLETED,
-                actor=tech_user,
+                actor=owner_user,
                 quality_notes="Tested fine",
             )
 
@@ -501,11 +501,11 @@ class TestChangeOrderWorkOrderCompletionBlocking:
         wo.refresh_from_db()
         assert wo.has_pending_change_orders is False
 
-        # Now completion succeeds!
+        # Now completion succeeds for authorized Owner!
         completed_wo = WorkOrderService.update_status(
             work_order=wo,
             new_status=WorkOrderStatusChoices.COMPLETED,
-            actor=tech_user,
+            actor=owner_user,
             quality_notes="All verified",
         )
         assert completed_wo.status == WorkOrderStatusChoices.COMPLETED
@@ -537,10 +537,10 @@ class TestChangeOrderVehicleServiceHistoryIntegration:
         wo.refresh_from_db()
         assert wo.authorized_total_amount == Decimal('162.00')
 
-        # Advance to QUALITY_CHECK then COMPLETED
+        # Advance to QUALITY_CHECK then COMPLETED (authorized Owner)
         wo.status = WorkOrderStatusChoices.QUALITY_CHECK
         wo.save(update_fields=['status'])
-        WorkOrderService.update_status(work_order=wo, new_status=WorkOrderStatusChoices.COMPLETED, actor=tech_user)
+        WorkOrderService.update_status(work_order=wo, new_status=WorkOrderStatusChoices.COMPLETED, actor=owner_user)
 
         # Inspect generated VehicleServiceRecord
         record = VehicleServiceRecord.objects.get(work_order=wo)

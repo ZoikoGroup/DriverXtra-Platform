@@ -1,5 +1,5 @@
 import uuid
-from django.db import models
+from django.db import IntegrityError, models, transaction
 from django.utils import timezone
 from django.utils.text import slugify
 from django.core.exceptions import ValidationError
@@ -153,16 +153,52 @@ class Organisation(BaseUUIDModel):
         membership = self.memberships.filter(user=user, is_active=True).first()
         return membership.role if membership else None
 
-    def add_member(self, user: User, role: str = OrganisationRoleChoices.MEMBER) -> 'OrganisationMembership':
-        membership, created = OrganisationMembership.objects.get_or_create(
-            organisation=self,
-            user=user,
-            defaults={'role': role, 'is_active': True},
-        )
-        if not created and not membership.is_active:
+    def add_member(
+        self,
+        user: User,
+        role: str = OrganisationRoleChoices.MEMBER,
+        actor_id=None,
+    ) -> 'OrganisationMembership':
+        membership = OrganisationMembership.objects.filter(organisation=self, user=user).first()
+        if membership is None:
+            membership = OrganisationMembership(
+                organisation=self,
+                user=user,
+                role=role,
+                is_active=True,
+            )
+            if actor_id is not None:
+                membership._sync_actor_id = actor_id
+            try:
+                with transaction.atomic():
+                    membership.save()
+                return membership
+            except IntegrityError:
+                membership = OrganisationMembership.objects.get(organisation=self, user=user)
+
+        updated_fields = []
+        if not membership.is_active:
             membership.is_active = True
+            updated_fields.append('is_active')
+        if (
+            membership.role != role
+            and membership.role != OrganisationRoleChoices.OWNER
+            and role != OrganisationRoleChoices.OWNER
+        ):
             membership.role = role
-            membership.save(update_fields=['is_active', 'role'])
+            updated_fields.append('role')
+
+        if updated_fields:
+            if actor_id is not None:
+                membership._sync_actor_id = actor_id
+            membership.save(update_fields=updated_fields + ['updated_at'])
+        elif self.type == OrganisationTypeChoices.WORKSHOP:
+            from .role_sync import sync_workshop_role_for_user
+            sync_workshop_role_for_user(
+                user,
+                actor_id=actor_id,
+                revoke_if_ineligible=False,
+            )
         return membership
 
 

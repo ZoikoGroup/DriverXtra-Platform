@@ -6795,7 +6795,7 @@ class BulkUploadListCreateView(generics.ListCreateAPIView):
                 status=BulkUploadStatusChoices.PENDING,
             )
 
-            record_audit_entry(
+            submit_audit = record_audit_entry(
                 event_type="bulk_upload.submitted",
                 action="bulk_upload:submit",
                 resource_type="BulkUploadJob",
@@ -6812,6 +6812,21 @@ class BulkUploadListCreateView(generics.ListCreateAPIView):
                     "duplicate_policy": duplicate_policy,
                 },
             )
+            try:
+                from apps.notifications.services import create_notification
+
+                create_notification(
+                    recipient=user,
+                    audit_entry=submit_audit,
+                    title=f"Bulk Upload Submitted ({job.get_upload_type_display()})",
+                    message=f"Bulk upload '{uploaded_file.name}' has been queued for processing.",
+                    link=f"/platform?tab=seller_inventory&subtab=bulk_upload&job_id={job.id}",
+                    resource_type="BulkUploadJob",
+                    resource_id=str(job.id),
+                    event_type="marketplace.bulk_upload.submitted",
+                )
+            except Exception as notify_exc:
+                logger.warning("Could not dispatch bulk upload submit notification for job %s: %s", job.id, notify_exc)
 
         # Dispatch Celery task reliably on transaction commit
         dispatch_bulk_upload_job(job.id)

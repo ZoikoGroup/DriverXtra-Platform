@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
+import Image from "next/image";
 import {
   api,
   AdvertisingCampaign,
@@ -453,7 +454,14 @@ export default function CreateCampaignModal({
 
                           <div className="w-10 h-10 rounded-lg bg-slate-800 border border-slate-700 overflow-hidden shrink-0 flex items-center justify-center text-slate-500">
                             {imgUrl ? (
-                              <img src={imgUrl} alt={titleStr} className="w-full h-full object-cover" />
+                              <Image
+                                src={imgUrl}
+                                alt={titleStr}
+                                width={40}
+                                height={40}
+                                unoptimized
+                                className="w-full h-full object-cover"
+                              />
                             ) : campaignType === "VEHICLES" ? (
                               <Car className="w-5 h-5" />
                             ) : (

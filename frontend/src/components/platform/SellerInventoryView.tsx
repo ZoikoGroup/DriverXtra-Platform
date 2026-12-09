@@ -59,7 +59,13 @@ import {
   Megaphone,
 } from "lucide-react";
 
-export default function SellerInventoryView() {
+export default function SellerInventoryView({
+  initialSubtab,
+  initialBulkUploadJobId,
+}: {
+  initialSubtab?: string;
+  initialBulkUploadJobId?: string;
+} = {}) {
   const { user } = useAuth();
   const [activeSection, setActiveSection] = useState<"vehicles" | "parts" | "applications" | "enquiries">("vehicles");
   const [statusFilter, setStatusFilter] = useState<string>("ALL");
@@ -87,8 +93,18 @@ export default function SellerInventoryView() {
   const [addPartOpen, setAddPartOpen] = useState(false);
 
   // Phase 7.1: Bulk Upload State
-  const [bulkUploadOpen, setBulkUploadOpen] = useState(false);
+  const [bulkUploadOpen, setBulkUploadOpen] = useState(
+    Boolean(initialSubtab === "bulk_upload" || initialBulkUploadJobId),
+  );
   const [bulkUploadInitialType, setBulkUploadInitialType] = useState<"VEHICLES" | "SPARE_PARTS">("VEHICLES");
+
+  useEffect(() => {
+    if (initialSubtab === "bulk_upload" || initialBulkUploadJobId) {
+      queueMicrotask(() => {
+        setBulkUploadOpen(true);
+      });
+    }
+  }, [initialSubtab, initialBulkUploadJobId]);
 
   // Phase 7.2: Sponsored Ad Campaign State
   const [adCampaignModalOpen, setAdCampaignModalOpen] = useState(false);
@@ -4615,6 +4631,7 @@ export default function SellerInventoryView() {
         isOpen={bulkUploadOpen}
         onClose={() => setBulkUploadOpen(false)}
         initialUploadType={bulkUploadInitialType}
+        initialJobId={initialBulkUploadJobId}
         userOrgs={userOrgs}
         onUploadComplete={() => {
           const statusParam = statusFilter === "ALL" ? undefined : statusFilter;

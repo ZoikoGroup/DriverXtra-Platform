@@ -30,7 +30,7 @@ export default function AdminSellerManagementView() {
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [verificationFilter, setVerificationFilter] = useState<string>("ALL");
   const [statusFilter, setStatusFilter] = useState<string>("ALL");
-  const [ordering, setOrdering] = useState<string>("-created_at");
+  const ordering = "-created_at";
 
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
@@ -75,7 +75,13 @@ export default function AdminSellerManagementView() {
   }, [currentPage, pageSize, searchQuery, verificationFilter, statusFilter, ordering]);
 
   useEffect(() => {
-    fetchSellers();
+    let ignore = false;
+    Promise.resolve().then(() => {
+      if (!ignore) void fetchSellers();
+    });
+    return () => {
+      ignore = true;
+    };
   }, [fetchSellers]);
 
   const openDetailDrawer = async (id: string) => {

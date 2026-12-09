@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import {
   api,
   AdminOrderItem,
@@ -26,7 +26,11 @@ import {
   Wrench,
 } from "lucide-react";
 
-export default function AdminOrdersMonitoringView() {
+export default function AdminOrdersMonitoringView({
+  initialOrderId,
+}: {
+  initialOrderId?: string;
+} = {}) {
   const [orders, setOrders] = useState<AdminOrderItem[]>([]);
   const [totalCount, setTotalCount] = useState<number>(0);
   const [totalPages, setTotalPages] = useState<number>(1);
@@ -44,6 +48,7 @@ export default function AdminOrdersMonitoringView() {
 
   // Detail Drawer state
   const [selectedOrder, setSelectedOrder] = useState<AdminOrderItem | null>(null);
+  const lastHandledOrderIdRef = useRef<string | null>(null);
 
   const fetchOrders = useCallback(async (isRefresh = false) => {
     if (isRefresh) setRefreshing(true);
@@ -73,8 +78,46 @@ export default function AdminOrdersMonitoringView() {
   }, [currentPage, pageSize, searchQuery, statusFilter, orderTypeFilter, ordering]);
 
   useEffect(() => {
-    fetchOrders();
+    let ignore = false;
+    Promise.resolve().then(() => {
+      if (!ignore) void fetchOrders();
+    });
+    return () => {
+      ignore = true;
+    };
   }, [fetchOrders]);
+
+  useEffect(() => {
+    if (!initialOrderId || lastHandledOrderIdRef.current === initialOrderId) return;
+    let ignore = false;
+    const match = orders.find((o) => o.id === initialOrderId);
+    if (match) {
+      lastHandledOrderIdRef.current = initialOrderId;
+      queueMicrotask(() => {
+        if (!ignore) setSelectedOrder(match);
+      });
+      return () => {
+        ignore = true;
+      };
+    }
+    if (loading) {
+      return () => {
+        ignore = true;
+      };
+    }
+    lastHandledOrderIdRef.current = initialOrderId;
+    api.admin.orders
+      .list({ page: 1, page_size: 20, q: initialOrderId })
+      .then((res) => {
+        if (ignore) return;
+        const found = (res.results || []).find((o) => o.id === initialOrderId) || res.results?.[0];
+        if (found) setSelectedOrder(found);
+      })
+      .catch(() => {});
+    return () => {
+      ignore = true;
+    };
+  }, [initialOrderId, orders, loading]);
 
   const getOrderStatusBadge = (status: string) => {
     const s = (status || "").toUpperCase();
@@ -390,7 +433,9 @@ export default function AdminOrdersMonitoringView() {
                 orders.map((ord) => (
                   <tr
                     key={ord.id}
-                    className="hover:bg-slate-50 transition-colors"
+                    className={`hover:bg-slate-50 transition-colors ${
+                      initialOrderId === ord.id ? "bg-amber-50/70 ring-1 ring-inset ring-amber-300" : ""
+                    }`}
                   >
                     {/* Order Number & Type */}
                     <td className="px-5 py-4">

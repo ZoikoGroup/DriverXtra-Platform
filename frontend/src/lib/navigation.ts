@@ -69,6 +69,14 @@ export const WORKSHOP_NAV_ITEMS: NavItem[] = [
   { id: "profile", label: "My Profile", icon: User },
 ];
 
+export const TECHNICIAN_NAV_ITEMS: NavItem[] = [
+  { id: "technician_dashboard", label: "Technician Dashboard", icon: Wrench, badge: "My Jobs" },
+  { id: "workshops_browse", label: "Workshops Directory", icon: Wrench, badge: "Directory" },
+  { id: "organisations", label: "Workshop & Teams", icon: Building2, badge: "Organisation" },
+  { id: "my_tickets", label: "Help & Support", icon: Headphones, badge: "Help" },
+  { id: "profile", label: "My Profile", icon: User },
+];
+
 export const FI_PARTNER_NAV_ITEMS: NavItem[] = [
   { id: "partner_dashboard", label: "Partner Dashboard", icon: LayoutDashboard, badge: "Live" },
   { id: "partner_enquiries", label: "Assigned Enquiries", icon: Landmark, badge: "Referrals" },
@@ -163,6 +171,27 @@ export function getPartnerNavItems(user?: PrototypeUser | null): NavItem[] {
   return FI_PARTNER_NAV_ITEMS.filter((item) => item.id !== "partner_team");
 }
 
+export function isWorkshopTechnicianOnly(user?: PrototypeUser | null): boolean {
+  const orgs = Array.isArray(user?.organisations) ? user.organisations : [];
+  const workshopOrgs = orgs.filter(
+    (org) => String(org.organisation_type || "").toUpperCase() === "WORKSHOP"
+  );
+  if (workshopOrgs.length === 0) return false;
+  const hasManagerRole = workshopOrgs.some((org) => {
+    const r = String(org.role || "").toUpperCase();
+    return r === "OWNER" || r === "ADMIN";
+  });
+  if (hasManagerRole) return false;
+  return workshopOrgs.some((org) => String(org.role || "").toUpperCase() === "TECHNICIAN");
+}
+
+export function getWorkshopNavItems(user?: PrototypeUser | null): NavItem[] {
+  if (isWorkshopTechnicianOnly(user)) {
+    return TECHNICIAN_NAV_ITEMS;
+  }
+  return WORKSHOP_NAV_ITEMS;
+}
+
 export function getNavItemsForRole(activeRole: string, user?: PrototypeUser | null): NavItem[] {
   const normRole = (activeRole || "").toUpperCase();
   switch (normRole) {
@@ -173,7 +202,7 @@ export function getNavItemsForRole(activeRole: string, user?: PrototypeUser | nu
     case "SELLER":
       return SELLER_NAV_ITEMS;
     case "WORKSHOP":
-      return WORKSHOP_NAV_ITEMS;
+      return getWorkshopNavItems(user);
     case "FI_PARTNER":
       return getPartnerNavItems(user);
     case "BUYER":
@@ -210,7 +239,7 @@ export function getDefaultTabForRole(activeRole: string, user?: PrototypeUser | 
     case "SELLER":
       return "seller_inventory";
     case "WORKSHOP":
-      return "workshop_landing";
+      return isWorkshopTechnicianOnly(user) ? "technician_dashboard" : "workshop_landing";
     case "FI_PARTNER":
       return "partner_dashboard";
     case "BUYER":
@@ -272,7 +301,10 @@ export function isTabAllowedForRole(tabId: string, activeRole: string, user?: Pr
 
   // Workshop tabs
   if (normRole === "WORKSHOP") {
-    return WORKSHOP_NAV_ITEMS.some((i) => i.id === effectiveTab);
+    if (isWorkshopTechnicianOnly(user)) {
+      return TECHNICIAN_NAV_ITEMS.some((i) => i.id === effectiveTab);
+    }
+    return WORKSHOP_NAV_ITEMS.some((i) => i.id === effectiveTab) || effectiveTab === "technician_dashboard";
   }
 
   // Buyer tabs (default)
@@ -320,6 +352,7 @@ export const TAB_LABELS: Record<string, string> = {
   seller_onboarding: "Apply to sell / Apply as workshop",
   seller_reviews: "Seller Applications Compliance Queue",
   workshop_landing: "Workshop Services — Workshop Partner Hub",
+  technician_dashboard: "Workshop Technician Dashboard — Assigned Work Orders",
   workshop_settlements: "Workshop Settlements & Invoices",
   workshops_browse: "Workshop Services & Bookings",
   workshops: "Workshop Services & Bookings",

@@ -446,13 +446,13 @@ class StripePaymentProvider(BasePaymentProvider):
                             "stripe_response": stripe_data,
                         }
                 except urllib.error.HTTPError as e:
-                    if self.test_mode and (e.code == 404 or getattr(settings, 'IS_TESTING', False)):
+                    if self.test_mode and getattr(settings, 'IS_TESTING', False):
                         logger.warning("Stripe API returned %s for session %s; falling back to test mode verification.", e.code, target_session_id)
                     else:
                         err_body = e.read().decode('utf-8', errors='ignore')
                         return False, f"Stripe API error ({e.code}): {err_body}", {}
                 except Exception as e:
-                    if self.test_mode or getattr(settings, 'IS_TESTING', False):
+                    if self.test_mode and getattr(settings, 'IS_TESTING', False):
                         logger.warning("Failed to communicate with Stripe API (%s); falling back to test mode verification.", e)
                     else:
                         return False, f"Failed to communicate with Stripe API: {str(e)}", {}
@@ -514,13 +514,13 @@ class StripePaymentProvider(BasePaymentProvider):
                             "stripe_response": stripe_data,
                         }
                 except urllib.error.HTTPError as e:
-                    if self.test_mode and (e.code == 404 or getattr(settings, 'IS_TESTING', False)):
-                        logger.warning("Stripe API returned %s for session %s; falling back to test mode verification.", e.code, target_session_id)
+                    if self.test_mode and getattr(settings, 'IS_TESTING', False):
+                        logger.warning("Stripe API returned %s for PaymentIntent %s; falling back to test mode verification.", e.code, payment_intent_id)
                     else:
                         err_body = e.read().decode('utf-8', errors='ignore')
                         return False, f"Stripe API error ({e.code}): {err_body}", {}
                 except Exception as e:
-                    if self.test_mode or getattr(settings, 'IS_TESTING', False):
+                    if self.test_mode and getattr(settings, 'IS_TESTING', False):
                         logger.warning("Failed to communicate with Stripe API (%s); falling back to test mode verification.", e)
                     else:
                         return False, f"Failed to communicate with Stripe API: {str(e)}", {}
@@ -558,6 +558,16 @@ class StripePaymentProvider(BasePaymentProvider):
             or ''
         ).strip()
 
+        clean_wh_secret = (self.webhook_secret or '').strip()
+        is_placeholder_wh = (
+            not clean_wh_secret
+            or clean_wh_secret.lower() in ('whsec_test_placeholder_secret', 'whsec_test_stripe_secret', 'placeholder')
+            or 'placeholder' in clean_wh_secret.lower()
+            or 'replace' in clean_wh_secret.lower()
+        )
+        if is_placeholder_wh and not self.test_mode and not getattr(settings, 'IS_TESTING', False):
+            return False, None, None, {"error": "Stripe webhook secret is not configured securely."}
+
         if not signature_header:
             return False, None, None, {"error": "Missing Stripe-Signature header."}
 
@@ -572,9 +582,19 @@ class StripePaymentProvider(BasePaymentProvider):
 
         is_valid = False
         if timestamp and v1_sig:
+            if not self.test_mode and not getattr(settings, 'IS_TESTING', False):
+                import time
+                try:
+                    ts_int = int(timestamp)
+                except ValueError:
+                    return False, None, None, {"error": "Invalid Stripe webhook timestamp."}
+                tolerance = int(getattr(settings, 'STRIPE_WEBHOOK_TOLERANCE_SECONDS', 300))
+                if abs(int(time.time()) - ts_int) > tolerance:
+                    return False, None, None, {"error": "Stripe webhook timestamp outside allowed tolerance."}
+
             signed_payload = f"{timestamp}.{request_body.decode('utf-8')}".encode('utf-8')
             expected = hmac.new(
-                self.webhook_secret.encode('utf-8'),
+                clean_wh_secret.encode('utf-8'),
                 signed_payload,
                 hashlib.sha256,
             ).hexdigest()

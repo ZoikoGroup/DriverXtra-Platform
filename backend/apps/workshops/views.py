@@ -26,6 +26,7 @@ from apps.workshops.models import (
     WorkOrder,
     WorkOrderTask,
     WorkOrderPartUsage,
+    WorkOrderLabourEntry,
     WorkOrderStatusChoices,
     WorkOrderTaskStatusChoices,
     WorkOrderSettlementStatusChoices,
@@ -63,6 +64,9 @@ from apps.workshops.serializers import (
     WorkOrderTaskCreateUpdateSerializer,
     WorkOrderPartUsageCreateSerializer,
     WorkshopTechnicianMemberSerializer,
+    WorkshopTeamMemberSerializer,
+    WorkshopAddTechnicianSerializer,
+    WorkshopDeactivateTechnicianSerializer,
     BuyerWorkOrderSerializer,
     WorkOrderPaymentSerializer,
     WorkOrderInvoiceSerializer,
@@ -79,6 +83,14 @@ from apps.workshops.serializers import (
     WorkshopConversationSerializer,
     WorkshopMessageSerializer,
     CreateWorkshopMessageSerializer,
+    TechnicianWorkOrderTaskSerializer,
+    TechnicianWorkOrderPartUsageSerializer,
+    TechnicianWorkOrderLabourEntrySerializer,
+    TechnicianWorkOrderLabourCreateSerializer,
+    TechnicianWorkOrderLabourUpdateSerializer,
+    TechnicianWorkshopPartInventorySerializer,
+    TechnicianWorkOrderListSerializer,
+    TechnicianWorkOrderDetailSerializer,
 )
 from apps.workshops.services import (
     BookingService,
@@ -88,16 +100,26 @@ from apps.workshops.services import (
     CapacityExceededError,
     WorkshopTaxAuthorizationService,
     WorkshopReviewService,
+    WorkshopTeamService,
 )
 from apps.workshops.deposit_service import WorkshopDepositPaymentService
 from apps.workshops.settlement_service import WorkOrderSettlementService
 from apps.workshops.permissions import (
+    WORKSHOP_MANAGER_ROLES,
+    WORKSHOP_OPERATIONAL_ROLES,
+    WORKSHOP_READ_ROLES,
     IsWorkshopOwnerOrAdmin,
     IsWorkshopStaffOrMember,
     IsBookingBuyerOrWorkshopStaff,
     is_platform_admin_or_staff,
     is_effective_platform_admin,
     can_manage_workshop_tax,
+    is_workshop_context_active,
+    get_workshop_org_role,
+    is_workshop_manager,
+    is_workshop_assigned_technician,
+    can_access_workshop_work_order,
+    can_transition_work_order_status,
 )
 from apps.organisations.models import Organisation, OrganisationTypeChoices, OrganisationRoleChoices
 
@@ -119,7 +141,7 @@ def get_user_workshop_profile(user_or_request, organisation_id=None) -> Workshop
         if not organisation_id:
             organisation_id = getattr(user, '_target_organisation_id', None)
 
-    if is_platform_admin_or_staff(user):
+    if is_platform_admin_or_staff(user) or can_manage_workshop_tax(user):
         if organisation_id:
             profile = WorkshopProfile.objects.filter(organisation_id=organisation_id, is_verified=True).first()
             if profile:
@@ -128,6 +150,9 @@ def get_user_workshop_profile(user_or_request, organisation_id=None) -> Workshop
         profile = WorkshopProfile.objects.filter(is_verified=True).first()
         if profile:
             return profile
+
+    if not is_workshop_context_active(user):
+        raise PermissionDenied("Active role context does not permit workshop operations.")
 
     # Look for active membership in a WORKSHOP organisation
     memberships = user.organisation_memberships.filter(
@@ -151,6 +176,20 @@ def get_user_workshop_profile(user_or_request, organisation_id=None) -> Workshop
         return org.workshop_profile
     except (WorkshopProfile.DoesNotExist, AttributeError):
         raise PermissionDenied("No workshop profile exists for your organisation. Please contact support.")
+
+
+def _enforce_task_update_permissions(user, work_order, task, raw_data):
+    """Ensure non-manager technicians only update execution fields on their assigned or lead tasks."""
+    if is_workshop_manager(user, work_order.workshop):
+        return
+    if not (work_order.lead_technician_id == user.id or task.assigned_technician_id == user.id):
+        raise PermissionDenied("You can only update tasks assigned to you.")
+    restricted_fields = {'assigned_technician_id', 'description', 'estimated_labour_minutes'}
+    attempted = restricted_fields.intersection(set(raw_data.keys())) if raw_data else set()
+    if attempted:
+        raise PermissionDenied(
+            "Only workshop Owners and Admins can modify task assignments, descriptions, or estimated labour."
+        )
 
 
 # =========================================================
@@ -216,17 +255,14 @@ class WorkshopDetailPublicView(views.APIView):
     permission_classes = [permissions.AllowAny]
 
     def get(self, request, id_or_slug):
+        public_qs = WorkshopProfile.objects.filter(
+            is_verified=True,
+            organisation__is_active=True,
+        ).select_related('organisation').prefetch_related('services', 'operating_hours')
         try:
-            profile = WorkshopProfile.objects.select_related('organisation').prefetch_related(
-                'services', 'operating_hours'
-            ).get(id=id_or_slug)
+            profile = public_qs.get(id=id_or_slug)
         except (WorkshopProfile.DoesNotExist, ValueError, DjangoValidationError):
-            profile = get_object_or_404(
-                WorkshopProfile.objects.select_related('organisation').prefetch_related(
-                    'services', 'operating_hours'
-                ),
-                slug=id_or_slug,
-            )
+            profile = get_object_or_404(public_qs, slug=id_or_slug)
 
         serializer = WorkshopProfilePublicSerializer(profile)
         return Response(serializer.data)
@@ -514,9 +550,7 @@ class QuotationDepositDetailView(views.APIView):
             id=id,
         )
         is_buyer = quotation.booking.buyer_id == request.user.id
-        from apps.workshops.permissions import is_platform_admin_or_staff, is_workshop_staff_or_admin
-        is_staff = is_platform_admin_or_staff(request.user) or is_workshop_staff_or_admin(request.user, quotation.booking.workshop)
-        if not (is_buyer or is_staff):
+        if not (is_buyer or is_workshop_manager(request.user, quotation.booking.workshop)):
             raise PermissionDenied("You do not have permission to view deposit details for this quotation.")
 
         return Response({
@@ -582,8 +616,8 @@ class WorkshopProfileManageView(views.APIView):
         is_admin = is_effective_platform_admin(request.user)
         can_tax = can_manage_workshop_tax(request.user)
         if not is_admin:
-            role = profile.organisation.get_member_role(request.user)
-            is_org_manager = role in (OrganisationRoleChoices.OWNER, OrganisationRoleChoices.ADMIN)
+            role = get_workshop_org_role(request.user, profile)
+            is_org_manager = is_workshop_manager(request.user, profile) or role in WORKSHOP_MANAGER_ROLES
             tax_only_keys = set(request.data.keys()) <= {'can_collect_tax'} if request.data else False
             if 'can_collect_tax' in request.data and not can_tax:
                 raise PermissionDenied(
@@ -629,10 +663,8 @@ class WorkshopOperatingHoursManageView(views.APIView):
 
     def put(self, request):
         profile = get_user_workshop_profile(request.user)
-        if not is_effective_platform_admin(request.user):
-            role = profile.organisation.get_member_role(request.user)
-            if role not in (OrganisationRoleChoices.OWNER, OrganisationRoleChoices.ADMIN):
-                raise PermissionDenied("Only workshop Owners and Admins can update operating hours.")
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can update operating hours.")
 
         items = request.data if isinstance(request.data, list) else request.data.get('hours', [])
         saved = []
@@ -680,10 +712,8 @@ class WorkshopServiceListCreateView(views.APIView):
 
     def post(self, request):
         profile = get_user_workshop_profile(request.user)
-        if not is_effective_platform_admin(request.user):
-            role = profile.organisation.get_member_role(request.user)
-            if role not in (OrganisationRoleChoices.OWNER, OrganisationRoleChoices.ADMIN):
-                raise PermissionDenied("Only workshop Owners and Admins can create services.")
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can create services.")
 
         serializer = WorkshopServiceSerializer(data=request.data, context={'request': request, 'workshop': profile})
         serializer.is_valid(raise_exception=True)
@@ -711,10 +741,8 @@ class WorkshopServiceDetailView(views.APIView):
     def patch(self, request, id):
         service = self.get_service(request, id)
         profile = service.workshop
-        if not is_effective_platform_admin(request.user):
-            role = profile.organisation.get_member_role(request.user)
-            if role not in (OrganisationRoleChoices.OWNER, OrganisationRoleChoices.ADMIN):
-                raise PermissionDenied("Only workshop Owners and Admins can update services.")
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can update services.")
 
         serializer = WorkshopServiceSerializer(service, data=request.data, partial=True, context={'request': request, 'workshop': profile})
         serializer.is_valid(raise_exception=True)
@@ -723,10 +751,8 @@ class WorkshopServiceDetailView(views.APIView):
 
     def delete(self, request, id):
         service = self.get_service(request, id)
-        if not is_effective_platform_admin(request.user):
-            role = service.workshop.organisation.get_member_role(request.user)
-            if role not in (OrganisationRoleChoices.OWNER, OrganisationRoleChoices.ADMIN):
-                raise PermissionDenied("Only workshop Owners and Admins can delete services.")
+        if not is_workshop_manager(request.user, service.workshop):
+            raise PermissionDenied("Only workshop Owners and Admins can delete services.")
 
         service.is_active = False
         service.save(update_fields=['is_active', 'updated_at'])
@@ -742,6 +768,10 @@ class WorkshopBookingManageListView(views.APIView):
 
     def get(self, request):
         profile = get_user_workshop_profile(request.user)
+        if not is_platform_admin_or_staff(request.user):
+            role = get_workshop_org_role(request.user, profile)
+            if role not in WORKSHOP_OPERATIONAL_ROLES and role != OrganisationRoleChoices.ANALYST:
+                raise PermissionDenied("Your workshop role does not permit viewing bookings.")
         status_filter = request.query_params.get('status')
         date_filter = request.query_params.get('date')
 
@@ -774,6 +804,10 @@ class WorkshopBookingManageDetailView(views.APIView):
 
     def get(self, request, id):
         profile = get_user_workshop_profile(request.user)
+        if not is_platform_admin_or_staff(request.user):
+            role = get_workshop_org_role(request.user, profile)
+            if role not in WORKSHOP_OPERATIONAL_ROLES and role != OrganisationRoleChoices.ANALYST:
+                raise PermissionDenied("Your workshop role does not permit viewing bookings.")
         booking = get_object_or_404(
             WorkshopBooking.objects.select_related(
                 'workshop', 'workshop__organisation', 'buyer', 'vehicle', 'assigned_technician'
@@ -794,6 +828,8 @@ class WorkshopBookingStatusUpdateView(views.APIView):
 
     def post(self, request, id):
         profile = get_user_workshop_profile(request.user)
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can accept, reject, or schedule bookings.")
         booking = get_object_or_404(WorkshopBooking, id=id, workshop=profile)
 
         serializer = BookingStatusUpdateSerializer(data=request.data)
@@ -844,6 +880,8 @@ class WorkshopQuotationCreateReviseView(views.APIView):
 
     def post(self, request, id):
         profile = get_user_workshop_profile(request.user)
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can create or revise quotations.")
         booking = get_object_or_404(WorkshopBooking, id=id, workshop=profile)
 
         serializer = QuotationCreateUpdateSerializer(data=request.data, context={'request': request, 'booking': booking})
@@ -870,6 +908,8 @@ class WorkshopQuotationIssueView(views.APIView):
 
     def post(self, request, id):
         profile = get_user_workshop_profile(request.user)
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can issue quotations.")
         quotation = get_object_or_404(
             WorkshopQuotation.objects.select_related('booking', 'booking__workshop'),
             id=id,
@@ -896,11 +936,9 @@ class WorkshopQuotationDetailView(views.APIView):
             WorkshopQuotation.objects.select_related('booking', 'booking__buyer', 'booking__workshop__organisation').prefetch_related('line_items'),
             id=id,
         )
-        # Check permission: buyer, workshop staff, or platform admin
+        # Check permission: buyer, workshop Owner/Admin, or platform oversight
         is_buyer = quotation.booking.buyer_id == request.user.id
-        is_staff = is_platform_admin_or_staff(request.user) or quotation.booking.workshop.organisation.is_member(request.user)
-
-        if not (is_buyer or is_staff):
+        if not (is_buyer or is_workshop_manager(request.user, quotation.booking.workshop)):
             raise PermissionDenied("You do not have access to this quotation.")
 
         return Response(WorkshopQuotationSerializer(quotation).data)
@@ -1007,9 +1045,22 @@ class WorkOrderManageListView(views.APIView):
 
     def get(self, request):
         profile = get_user_workshop_profile(request.user)
+        if not is_platform_admin_or_staff(request.user):
+            role = get_workshop_org_role(request.user, profile)
+            if role not in WORKSHOP_OPERATIONAL_ROLES and role != OrganisationRoleChoices.ANALYST:
+                raise PermissionDenied("Your workshop role does not permit viewing work orders.")
         queryset = WorkOrder.objects.filter(workshop=profile).select_related(
             'booking', 'quotation', 'buyer', 'lead_technician', 'workshop'
         ).prefetch_related('tasks', 'parts_used')
+
+        is_tech_only = (
+            not is_workshop_manager(request.user, profile)
+            and get_workshop_org_role(request.user, profile) == OrganisationRoleChoices.TECHNICIAN
+        )
+        if is_tech_only:
+            queryset = queryset.filter(
+                Q(lead_technician=request.user) | Q(tasks__assigned_technician=request.user)
+            ).distinct()
 
         status_param = request.query_params.get('status')
         if status_param and status_param != 'ALL':
@@ -1022,17 +1073,22 @@ class WorkOrderManageListView(views.APIView):
         search_query = request.query_params.get('q')
         if search_query:
             q = search_query.strip()
-            queryset = queryset.filter(
+            search_q = (
                 Q(work_order_number__icontains=q)
                 | Q(booking__booking_number__icontains=q)
                 | Q(vehicle_registration_plate__icontains=q)
                 | Q(vehicle_vin__icontains=q)
                 | Q(buyer__first_name__icontains=q)
                 | Q(buyer__last_name__icontains=q)
-                | Q(buyer__email__icontains=q)
             )
+            if not is_tech_only:
+                search_q |= Q(buyer__email__icontains=q)
+            queryset = queryset.filter(search_q)
 
-        serializer = WorkOrderListSerializer(queryset, many=True)
+        if is_tech_only:
+            serializer = TechnicianWorkOrderListSerializer(queryset, many=True, context={'request': request})
+        else:
+            serializer = WorkOrderListSerializer(queryset, many=True)
         return Response({
             'status': 'success',
             'count': queryset.count(),
@@ -1049,6 +1105,10 @@ class WorkOrderManageDetailView(views.APIView):
 
     def get(self, request, id):
         profile = get_user_workshop_profile(request.user)
+        if not is_platform_admin_or_staff(request.user):
+            role = get_workshop_org_role(request.user, profile)
+            if role not in WORKSHOP_OPERATIONAL_ROLES and role != OrganisationRoleChoices.ANALYST:
+                raise PermissionDenied("Your workshop role does not permit viewing work orders.")
         work_order = get_object_or_404(
             WorkOrder.objects.select_related(
                 'booking', 'quotation', 'buyer', 'lead_technician', 'assigned_by', 'quality_inspected_by', 'workshop'
@@ -1056,6 +1116,15 @@ class WorkOrderManageDetailView(views.APIView):
             id=id,
             workshop=profile,
         )
+        is_tech_only = (
+            not is_workshop_manager(request.user, profile)
+            and get_workshop_org_role(request.user, profile) == OrganisationRoleChoices.TECHNICIAN
+        )
+        if is_tech_only:
+            if not can_access_workshop_work_order(request.user, work_order):
+                raise PermissionDenied("You are only authorized to view work orders assigned to you.")
+            serializer = TechnicianWorkOrderDetailSerializer(work_order, context={'request': request})
+            return Response(serializer.data)
         serializer = WorkOrderSerializer(work_order)
         return Response(serializer.data)
 
@@ -1069,6 +1138,8 @@ class WorkOrderAssignTechnicianView(views.APIView):
 
     def post(self, request, id):
         profile = get_user_workshop_profile(request.user)
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can assign lead technicians.")
         work_order = get_object_or_404(WorkOrder, id=id, workshop=profile)
 
         serializer = WorkOrderAssignTechnicianSerializer(data=request.data)
@@ -1101,10 +1172,17 @@ class WorkOrderStatusUpdateView(views.APIView):
     def post(self, request, id):
         profile = get_user_workshop_profile(request.user)
         work_order = get_object_or_404(WorkOrder, id=id, workshop=profile)
+        if not can_access_workshop_work_order(request.user, work_order):
+            raise PermissionDenied("You are not authorized to update this work order.")
 
         serializer = WorkOrderStatusUpdateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+
+        if not can_transition_work_order_status(request.user, work_order, work_order.status, data['status']):
+            raise PermissionDenied(
+                "Only workshop Owners and Admins can complete quality inspection, reopen for rework, or cancel work orders."
+            )
 
         try:
             updated = WorkOrderService.update_status(
@@ -1114,11 +1192,17 @@ class WorkOrderStatusUpdateView(views.APIView):
                 internal_notes=data.get('internal_notes', ''),
                 quality_notes=data.get('quality_notes', ''),
                 cancellation_reason=data.get('cancellation_reason', ''),
+                progress_notes=data.get('progress_notes', '') or data.get('notes', ''),
+            )
+            resp_serializer = (
+                WorkOrderSerializer(updated)
+                if is_workshop_manager(request.user, work_order.workshop)
+                else TechnicianWorkOrderDetailSerializer(updated, context={'request': request})
             )
             resp_data = {
                 'status': 'success',
                 'message': f"Work order transitioned to {updated.get_status_display()}.",
-                'work_order': WorkOrderSerializer(updated).data,
+                'work_order': resp_serializer.data,
             }
             warnings = getattr(updated, '_status_update_warnings', [])
             if warnings:
@@ -1137,6 +1221,8 @@ class WorkOrderTaskCreateView(views.APIView):
 
     def post(self, request, id):
         profile = get_user_workshop_profile(request.user)
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can create work order tasks.")
         work_order = get_object_or_404(WorkOrder, id=id, workshop=profile)
 
         serializer = WorkOrderTaskCreateUpdateSerializer(data=request.data)
@@ -1171,7 +1257,10 @@ class WorkOrderTaskDetailView(views.APIView):
     def patch(self, request, id, task_id):
         profile = get_user_workshop_profile(request.user)
         work_order = get_object_or_404(WorkOrder, id=id, workshop=profile)
+        if not can_access_workshop_work_order(request.user, work_order):
+            raise PermissionDenied("You are not authorized to update tasks on this work order.")
         task = get_object_or_404(WorkOrderTask, id=task_id, work_order=work_order)
+        _enforce_task_update_permissions(request.user, work_order, task, request.data)
 
         serializer = WorkOrderTaskCreateUpdateSerializer(data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
@@ -1197,6 +1286,8 @@ class WorkOrderTaskDetailView(views.APIView):
 
     def delete(self, request, id, task_id):
         profile = get_user_workshop_profile(request.user)
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can delete work order tasks.")
         work_order = get_object_or_404(WorkOrder, id=id, workshop=profile)
         task = get_object_or_404(WorkOrderTask, id=task_id, work_order=work_order)
 
@@ -1217,7 +1308,16 @@ class WorkOrderPartUsageListCreateView(views.APIView):
     def get(self, request, id):
         profile = get_user_workshop_profile(request.user)
         work_order = get_object_or_404(WorkOrder, id=id, workshop=profile)
+        is_manager = is_workshop_manager(request.user, profile)
+        is_analyst = get_workshop_org_role(request.user, profile) == OrganisationRoleChoices.ANALYST
+        if not (is_analyst or can_access_workshop_work_order(request.user, work_order)):
+            raise PermissionDenied("You are not authorized to view parts for this work order.")
         parts = work_order.parts_used.all().select_related('added_by', 'catalogue_part')
+        if not is_manager and not is_analyst:
+            return Response({
+                'status': 'success',
+                'results': TechnicianWorkOrderPartUsageSerializer(parts, many=True).data,
+            })
         return Response({
             'status': 'success',
             'results': WorkOrderPartUsageSerializer(parts, many=True).data,
@@ -1227,6 +1327,8 @@ class WorkOrderPartUsageListCreateView(views.APIView):
     def post(self, request, id):
         profile = get_user_workshop_profile(request.user)
         work_order = get_object_or_404(WorkOrder, id=id, workshop=profile)
+        if not can_access_workshop_work_order(request.user, work_order):
+            raise PermissionDenied("You are not authorized to record parts on this work order.")
 
         serializer = WorkOrderPartUsageCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -1245,6 +1347,12 @@ class WorkOrderPartUsageListCreateView(views.APIView):
                 organisation=work_order.workshop.organisation,
             )
 
+        idem_key = (
+            data.get('idempotency_key')
+            or request.headers.get('Idempotency-Key')
+            or request.headers.get('X-Idempotency-Key')
+        )
+
         try:
             part_usage = WorkOrderService.record_part_usage(
                 work_order=work_order,
@@ -1256,8 +1364,19 @@ class WorkOrderPartUsageListCreateView(views.APIView):
                 catalogue_part=catalogue_part,
                 inventory_item=inventory_item,
                 actor=request.user,
+                idempotency_key=idem_key,
             )
-            return Response(WorkOrderPartUsageSerializer(part_usage).data, status=status.HTTP_201_CREATED)
+            http_status = (
+                status.HTTP_200_OK
+                if getattr(part_usage, '_idempotent_replay', False)
+                else status.HTTP_201_CREATED
+            )
+            out_serializer = (
+                WorkOrderPartUsageSerializer(part_usage)
+                if is_workshop_manager(request.user, profile)
+                else TechnicianWorkOrderPartUsageSerializer(part_usage)
+            )
+            return Response(out_serializer.data, status=http_status)
         except DjangoValidationError as e:
             return Response({'status': 'error', 'message': str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1271,6 +1390,8 @@ class WorkOrderPartUsageDetailView(views.APIView):
 
     def delete(self, request, id, part_id):
         profile = get_user_workshop_profile(request.user)
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can remove recorded parts.")
         work_order = get_object_or_404(WorkOrder, id=id, workshop=profile)
         part = get_object_or_404(WorkOrderPartUsage, id=part_id, work_order=work_order)
 
@@ -1283,21 +1404,203 @@ class WorkOrderPartUsageDetailView(views.APIView):
 
 class WorkshopTechnicianListView(views.APIView):
     """
-    List active technicians and staff members of the caller's workshop organisation.
+    List active operational technicians (OWNER, ADMIN, TECHNICIAN) eligible for work-order assignment
+    in the caller's workshop organisation.
     GET /api/v1/workshops/manage/technicians/
     """
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        profile = get_user_workshop_profile(request.user)
+        profile = get_user_workshop_profile(request)
+        if not (is_workshop_manager(request.user, profile) or get_workshop_org_role(request.user, profile) == OrganisationRoleChoices.ANALYST):
+            raise PermissionDenied("Only workshop Owners, Admins, and Analysts can view the workshop technician directory.")
         memberships = profile.organisation.memberships.filter(
-            is_active=True
-        ).select_related('user')
+            is_active=True,
+            role__in=WORKSHOP_OPERATIONAL_ROLES,
+        ).select_related('user').order_by('user__first_name', 'user__email')
 
         serializer = WorkshopTechnicianMemberSerializer(memberships, many=True)
         return Response({
             'status': 'success',
             'results': serializer.data,
+        })
+
+
+class WorkshopTeamListCreateView(views.APIView):
+    """
+    List all workshop team memberships (active and inactive) or add an existing user as a technician.
+    GET  /api/v1/workshops/manage/team/
+    POST /api/v1/workshops/manage/team/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        profile = get_user_workshop_profile(request)
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can manage workshop team members.")
+
+        memberships, summary = WorkshopTeamService.list_team_members(
+            workshop=profile,
+            actor=request.user,
+            status_filter=request.query_params.get('status'),
+            role_filter=request.query_params.get('role'),
+            search=request.query_params.get('q'),
+        )
+        return Response({
+            'status': 'success',
+            'summary': summary,
+            'results': WorkshopTeamMemberSerializer(memberships, many=True).data,
+        })
+
+    def post(self, request):
+        profile = get_user_workshop_profile(request)
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can add workshop technicians.")
+
+        serializer = WorkshopAddTechnicianSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            membership, created = WorkshopTeamService.add_technician(
+                workshop=profile,
+                email=serializer.validated_data['email'],
+                actor=request.user,
+            )
+            return Response(
+                {
+                    'status': 'success',
+                    'message': (
+                        f"Technician {membership.user.email} added to workshop team."
+                        if created
+                        else f"Technician {membership.user.email} reactivated on workshop team."
+                    ),
+                    'member': WorkshopTeamMemberSerializer(membership).data,
+                },
+                status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+            )
+        except DjangoValidationError as exc:
+            msg = exc.message if hasattr(exc, 'message') else str(exc)
+            return Response({'status': 'error', 'message': msg}, status=status.HTTP_400_BAD_REQUEST)
+
+
+class WorkshopTeamUserSearchView(views.APIView):
+    """
+    Look up an existing registered DriverXtra user by exact email for adding as a technician.
+    GET /api/v1/workshops/manage/team/search-user/?email=...
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        profile = get_user_workshop_profile(request)
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can search eligible technician accounts.")
+
+        email = request.query_params.get('email', '').strip()
+        try:
+            candidate = WorkshopTeamService.search_eligible_user(
+                workshop=profile,
+                email=email,
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
+            msg = exc.message if hasattr(exc, 'message') else str(exc)
+            return Response({'status': 'error', 'message': msg}, status=status.HTTP_400_BAD_REQUEST)
+
+        if not candidate:
+            return Response(
+                {'status': 'error', 'message': 'No registered DriverXtra user found with this email address.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        return Response({'status': 'success', 'user': candidate})
+
+
+class WorkshopTeamMemberDetailView(views.APIView):
+    """
+    Retrieve a workshop team membership detail scoped to the caller's workshop organisation.
+    GET /api/v1/workshops/manage/team/<uuid:id>/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, id):
+        profile = get_user_workshop_profile(request)
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can view team member details.")
+
+        membership = WorkshopTeamService.get_team_member_detail(
+            workshop=profile,
+            membership_id=id,
+            actor=request.user,
+        )
+        if not membership:
+            return Response({'status': 'error', 'message': 'Team member not found.'}, status=status.HTTP_404_NOT_FOUND)
+        return Response(WorkshopTeamMemberSerializer(membership).data)
+
+
+class WorkshopTeamMemberActivateView(views.APIView):
+    """
+    Activate an inactive technician membership in the caller's workshop organisation.
+    POST /api/v1/workshops/manage/team/<uuid:id>/activate/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, id):
+        profile = get_user_workshop_profile(request)
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can activate workshop technicians.")
+
+        try:
+            membership = WorkshopTeamService.activate_technician(
+                workshop=profile,
+                membership_id=id,
+                actor=request.user,
+            )
+        except DjangoValidationError as exc:
+            msg = exc.message if hasattr(exc, 'message') else str(exc)
+            return Response({'status': 'error', 'message': msg}, status=status.HTTP_400_BAD_REQUEST)
+
+        if not membership:
+            return Response({'status': 'error', 'message': 'Team member not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        return Response({
+            'status': 'success',
+            'message': f"Technician {membership.user.email} has been activated.",
+            'member': WorkshopTeamMemberSerializer(membership).data,
+        })
+
+
+class WorkshopTeamMemberDeactivateView(views.APIView):
+    """
+    Deactivate an active technician membership in the caller's workshop organisation.
+    POST /api/v1/workshops/manage/team/<uuid:id>/deactivate/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, id):
+        profile = get_user_workshop_profile(request)
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can deactivate workshop technicians.")
+
+        serializer = WorkshopDeactivateTechnicianSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            membership = WorkshopTeamService.deactivate_technician(
+                workshop=profile,
+                membership_id=id,
+                actor=request.user,
+                reason=serializer.validated_data.get('reason', ''),
+            )
+        except DjangoValidationError as exc:
+            msg = exc.message if hasattr(exc, 'message') else str(exc)
+            return Response({'status': 'error', 'message': msg}, status=status.HTTP_400_BAD_REQUEST)
+
+        if not membership:
+            return Response({'status': 'error', 'message': 'Team member not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        return Response({
+            'status': 'success',
+            'message': f"Technician {membership.user.email} has been deactivated.",
+            'member': WorkshopTeamMemberSerializer(membership).data,
         })
 
 
@@ -1335,9 +1638,7 @@ class WorkOrderSettlementDetailView(views.APIView):
             id=id,
         )
         is_buyer = work_order.buyer_id == request.user.id
-        from apps.workshops.permissions import is_platform_admin_or_staff, is_workshop_staff_or_admin
-        is_staff = is_platform_admin_or_staff(request.user) or is_workshop_staff_or_admin(request.user, work_order.workshop)
-        if not (is_buyer or is_staff):
+        if not (is_buyer or is_workshop_manager(request.user, work_order.workshop)):
             raise PermissionDenied("You do not have permission to view settlement details for this work order.")
 
         balance_info = WorkOrderSettlementService.calculate_outstanding_balance(work_order)
@@ -1464,9 +1765,7 @@ class WorkOrderInvoiceDetailView(views.APIView):
             id=id,
         )
         is_buyer = work_order.buyer_id == request.user.id
-        from apps.workshops.permissions import is_platform_admin_or_staff, is_workshop_staff_or_admin
-        is_staff = is_platform_admin_or_staff(request.user) or is_workshop_staff_or_admin(request.user, work_order.workshop)
-        if not (is_buyer or is_staff):
+        if not (is_buyer or is_workshop_manager(request.user, work_order.workshop)):
             raise PermissionDenied("You do not have permission to view the invoice for this work order.")
 
         invoice = getattr(work_order, 'invoice', None)
@@ -1507,6 +1806,8 @@ class WorkshopSettlementManageListView(views.APIView):
 
     def get(self, request):
         profile = get_user_workshop_profile(request.user)
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can view workshop settlements.")
 
         # Base queryset for this workshop
         base_queryset = WorkOrder.objects.filter(workshop=profile).select_related(
@@ -1687,6 +1988,8 @@ class WorkshopInvoiceManageListView(views.APIView):
 
     def get(self, request):
         profile = get_user_workshop_profile(request.user)
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can view workshop invoices.")
         queryset = WorkOrderInvoice.objects.filter(
             work_order__workshop=profile
         ).select_related(
@@ -1752,6 +2055,9 @@ class WorkOrderChangeOrderListCreateView(views.APIView):
     def get(self, request, id):
         profile = get_user_workshop_profile(request.user)
         work_order = get_object_or_404(WorkOrder, id=id, workshop=profile)
+        is_analyst = get_workshop_org_role(request.user, profile) == OrganisationRoleChoices.ANALYST
+        if not (is_analyst or can_access_workshop_work_order(request.user, work_order)):
+            raise PermissionDenied("You are not authorized to view change orders for this work order.")
         orders = work_order.change_orders.all().select_related('created_by', 'reviewed_by').prefetch_related('line_items')
         return Response({
             'status': 'success',
@@ -1763,6 +2069,8 @@ class WorkOrderChangeOrderListCreateView(views.APIView):
 
     def post(self, request, id):
         profile = get_user_workshop_profile(request.user)
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can create change orders.")
         work_order = get_object_or_404(WorkOrder, id=id, workshop=profile)
 
         serializer = ChangeOrderCreateSerializer(data=request.data, context={'request': request, 'work_order': work_order})
@@ -1789,6 +2097,9 @@ class ChangeOrderDetailView(views.APIView):
     def get(self, request, id):
         profile = get_user_workshop_profile(request.user)
         change_order = get_object_or_404(ChangeOrder, id=id, work_order__workshop=profile)
+        is_analyst = get_workshop_org_role(request.user, profile) == OrganisationRoleChoices.ANALYST
+        if not (is_analyst or can_access_workshop_work_order(request.user, change_order.work_order)):
+            raise PermissionDenied("You are not authorized to view this change order.")
         return Response(ChangeOrderSerializer(change_order).data)
 
 
@@ -1801,6 +2112,8 @@ class ChangeOrderSubmitView(views.APIView):
 
     def post(self, request, id):
         profile = get_user_workshop_profile(request.user)
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can submit change orders.")
         change_order = get_object_or_404(ChangeOrder, id=id, work_order__workshop=profile)
 
         try:
@@ -1822,6 +2135,8 @@ class ChangeOrderCancelView(views.APIView):
 
     def post(self, request, id):
         profile = get_user_workshop_profile(request.user)
+        if not is_workshop_manager(request.user, profile):
+            raise PermissionDenied("Only workshop Owners and Admins can cancel change orders.")
         change_order = get_object_or_404(ChangeOrder, id=id, work_order__workshop=profile)
         reason = request.data.get('reason', '')
 
@@ -2226,47 +2541,99 @@ class ConversationMarkReadView(views.APIView):
 def check_technician_work_order_access(user, work_order) -> bool:
     """
     Validates that user is authorized to view or work on this work order.
-    Authorized if:
-    - User is staff / superuser
-    - User is the lead technician on the work order
-    - User is assigned to at least one task on the work order
-    - User is the owner or active member of the workshop organisation
+    Authorized only if:
+    - User has active workshop oversight / platform admin access,
+    - User is an active OWNER/ADMIN of the workshop organisation in WORKSHOP context, or
+    - User is an active TECHNICIAN assigned as lead_technician or to a task on this work order.
     """
-    if is_platform_admin_or_staff(user):
-        return True
-    if work_order.lead_technician_id == user.id:
-        return True
-    if work_order.tasks.filter(assigned_technician=user).exists():
-        return True
-    org = work_order.workshop.organisation
-    if org.created_by_id == user.id:
-        return True
-    try:
-        from apps.organisations.models import OrganisationMembership
-        return OrganisationMembership.objects.filter(
-            user=user,
-            organisation=org,
+    return can_access_workshop_work_order(user, work_order)
+
+
+class TechnicianDashboardSummaryView(views.APIView):
+    """
+    Dashboard summary metrics for active workshop technicians.
+    GET /api/v1/workshops/technician/dashboard/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        profile = get_user_workshop_profile(request)
+        if not is_platform_admin_or_staff(request.user):
+            role = get_workshop_org_role(request.user, profile)
+            if role not in WORKSHOP_OPERATIONAL_ROLES:
+                raise PermissionDenied("Your workshop role does not permit technician dashboard access.")
+        summary = WorkOrderService.get_technician_dashboard_summary(profile, request.user)
+        return Response({
+            'status': 'success',
+            'workshop': {
+                'id': str(profile.id),
+                'business_name': profile.display_name,
+                'city': profile.city,
+            },
+            'summary': summary,
+        })
+
+
+class TechnicianInventoryListView(views.APIView):
+    """
+    Read-only non-financial inventory lookup for workshop technicians to select parts for work orders.
+    GET /api/v1/workshops/technician/inventory/?q=...
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from apps.marketplace.models import SparePartListing
+
+        profile = get_user_workshop_profile(request)
+        if not is_platform_admin_or_staff(request.user):
+            role = get_workshop_org_role(request.user, profile)
+            if role not in WORKSHOP_OPERATIONAL_ROLES:
+                raise PermissionDenied("Your workshop role does not permit viewing workshop parts inventory.")
+
+        qs = SparePartListing.objects.filter(
+            organisation=profile.organisation,
             is_active=True,
-        ).exists()
-    except Exception:
-        return False
+        ).select_related('category').order_by('name', 'created_at')
+
+        search_q = (request.query_params.get('q') or '').strip()
+        if search_q:
+            qs = qs.filter(
+                Q(name__icontains=search_q)
+                | Q(brand__icontains=search_q)
+                | Q(mpn__icontains=search_q)
+            )
+
+        in_stock_only = request.query_params.get('in_stock', '').lower() in ('true', '1')
+        if in_stock_only:
+            qs = qs.filter(stock_quantity__gt=0)
+
+        serializer = TechnicianWorkshopPartInventorySerializer(qs[:100], many=True)
+        return Response({
+            'status': 'success',
+            'count': len(serializer.data),
+            'results': serializer.data,
+        })
 
 
 class TechnicianWorkOrderListView(views.APIView):
     """
-    Mobile-friendly assigned work order list for technicians.
+    Mobile and dashboard assigned work order list for technicians.
     GET /api/v1/workshops/technician/work-orders/
     """
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        profile = get_user_workshop_profile(request.user)
-        is_owner_or_staff = (profile.organisation.created_by_id == request.user.id) or is_platform_admin_or_staff(request.user)
-        show_all = request.query_params.get('all', '').lower() in ('true', '1') and is_owner_or_staff
+        profile = get_user_workshop_profile(request)
+        if not is_platform_admin_or_staff(request.user):
+            role = get_workshop_org_role(request.user, profile)
+            if role not in WORKSHOP_OPERATIONAL_ROLES:
+                raise PermissionDenied("Your workshop role does not permit technician work order access.")
+        is_manager = is_workshop_manager(request.user, profile)
+        show_all = request.query_params.get('all', '').lower() in ('true', '1') and is_manager
 
         base_qs = WorkOrder.objects.filter(workshop=profile).select_related(
             'booking', 'quotation', 'buyer', 'lead_technician', 'workshop'
-        ).prefetch_related('tasks', 'parts_used')
+        ).prefetch_related('tasks', 'parts_used', 'labour_entries', 'booking__service_items')
 
         if not show_all:
             base_qs = base_qs.filter(
@@ -2285,12 +2652,13 @@ class TechnicianWorkOrderListView(views.APIView):
                 | Q(booking__booking_number__icontains=q)
                 | Q(vehicle_registration_plate__icontains=q)
                 | Q(vehicle_vin__icontains=q)
+                | Q(vehicle_make__icontains=q)
+                | Q(vehicle_model__icontains=q)
                 | Q(buyer__first_name__icontains=q)
                 | Q(buyer__last_name__icontains=q)
-                | Q(buyer__email__icontains=q)
             )
 
-        serializer = WorkOrderListSerializer(base_qs, many=True)
+        serializer = TechnicianWorkOrderListSerializer(base_qs, many=True, context={'request': request})
         return Response({
             'status': 'success',
             'count': base_qs.count(),
@@ -2300,8 +2668,9 @@ class TechnicianWorkOrderListView(views.APIView):
 
 class TechnicianWorkOrderDetailView(views.APIView):
     """
-    Retrieve mobile technician work order details including vehicle, customer,
-    quotation planned parts, tasks, and parts used.
+    Retrieve technician work order details (strictly non-financial and without internal notes)
+    including vehicle, customer notes, approved repair scope, tasks, labour logs, parts used,
+    and authorized non-financial vehicle service history.
     GET /api/v1/workshops/technician/work-orders/<id>/
     """
     permission_classes = [permissions.IsAuthenticated]
@@ -2309,21 +2678,26 @@ class TechnicianWorkOrderDetailView(views.APIView):
     def get(self, request, id):
         work_order = get_object_or_404(
             WorkOrder.objects.select_related(
-                'booking', 'quotation', 'buyer', 'lead_technician', 'assigned_by', 'quality_inspected_by', 'workshop'
-            ).prefetch_related('tasks', 'parts_used', 'change_orders'),
+                'booking', 'quotation', 'buyer', 'vehicle', 'lead_technician', 'assigned_by', 'quality_inspected_by', 'workshop'
+            ).prefetch_related(
+                'tasks',
+                'tasks__assigned_technician',
+                'parts_used',
+                'parts_used__added_by',
+                'labour_entries',
+                'labour_entries__technician',
+                'labour_entries__task',
+                'change_orders',
+                'booking__service_items',
+            ),
             id=id,
         )
 
         if not check_technician_work_order_access(request.user, work_order):
             raise PermissionDenied("You are not authorized to view this work order.")
 
-        serializer = WorkOrderSerializer(work_order)
+        serializer = TechnicianWorkOrderDetailSerializer(work_order, context={'request': request})
         data = serializer.data
-
-        # Add customer notes & reported faults from booking
-        booking = work_order.booking
-        data['customer_notes'] = booking.customer_notes if booking else ''
-        data['reported_faults'] = booking.reported_faults if booking else ''
 
         # Add available transitions
         valid_transitions = {
@@ -2334,14 +2708,21 @@ class TechnicianWorkOrderDetailView(views.APIView):
             WorkOrderStatusChoices.COMPLETED: [],
             WorkOrderStatusChoices.CANCELLED: [],
         }
-        data['available_transitions'] = valid_transitions.get(work_order.status, [])
+        candidate_transitions = valid_transitions.get(work_order.status, [])
+        if is_workshop_manager(request.user, work_order.workshop):
+            data['available_transitions'] = candidate_transitions
+        else:
+            data['available_transitions'] = [
+                t for t in candidate_transitions
+                if can_transition_work_order_status(request.user, work_order, work_order.status, t)
+            ]
 
         return Response(data)
 
 
 class TechnicianWorkOrderStatusUpdateView(views.APIView):
     """
-    Update work order progress status from technician mobile interface.
+    Update work order progress status from technician interface.
     POST /api/v1/workshops/technician/work-orders/<id>/status/
     """
     permission_classes = [permissions.IsAuthenticated]
@@ -2355,6 +2736,11 @@ class TechnicianWorkOrderStatusUpdateView(views.APIView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
+        if not can_transition_work_order_status(request.user, work_order, work_order.status, data['status']):
+            raise PermissionDenied(
+                "Only workshop Owners and Admins can complete quality inspection, reopen for rework, or cancel work orders."
+            )
+
         try:
             updated = WorkOrderService.update_status(
                 work_order=work_order,
@@ -2363,11 +2749,12 @@ class TechnicianWorkOrderStatusUpdateView(views.APIView):
                 internal_notes=data.get('internal_notes', ''),
                 quality_notes=data.get('quality_notes', ''),
                 cancellation_reason=data.get('cancellation_reason', ''),
+                progress_notes=data.get('progress_notes', '') or data.get('notes', ''),
             )
             resp_data = {
                 'status': 'success',
                 'message': f"Work order transitioned to {updated.get_status_display()}.",
-                'work_order': WorkOrderSerializer(updated).data,
+                'work_order': TechnicianWorkOrderDetailSerializer(updated, context={'request': request}).data,
             }
             warnings = getattr(updated, '_status_update_warnings', [])
             if warnings:
@@ -2391,6 +2778,7 @@ class TechnicianWorkOrderTaskUpdateView(views.APIView):
             raise PermissionDenied("You are not authorized to update tasks on this work order.")
 
         task = get_object_or_404(WorkOrderTask, id=task_id, work_order=work_order)
+        _enforce_task_update_permissions(request.user, work_order, task, request.data)
         serializer = WorkOrderTaskCreateUpdateSerializer(data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
@@ -2403,7 +2791,105 @@ class TechnicianWorkOrderTaskUpdateView(views.APIView):
                 notes=data.get('notes'),
                 actor=request.user,
             )
-            return Response(WorkOrderTaskSerializer(updated).data)
+            return Response(TechnicianWorkOrderTaskSerializer(updated, context={'request': request}).data)
+        except DjangoValidationError as e:
+            msg = e.message if hasattr(e, 'message') else str(e)
+            return Response({'status': 'error', 'message': msg}, status=status.HTTP_400_BAD_REQUEST)
+
+
+class TechnicianWorkOrderLabourListCreateView(views.APIView):
+    """
+    List or record historical labour entries on an assigned work order.
+    GET/POST /api/v1/workshops/technician/work-orders/<id>/labour/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, id):
+        work_order = get_object_or_404(WorkOrder, id=id)
+        if not check_technician_work_order_access(request.user, work_order):
+            raise PermissionDenied("You are not authorized to view labour logs for this work order.")
+        entries = work_order.labour_entries.select_related('technician', 'task').order_by('-performed_at', '-created_at')
+        return Response({
+            'status': 'success',
+            'count': entries.count(),
+            'results': TechnicianWorkOrderLabourEntrySerializer(entries, many=True, context={'request': request}).data,
+        })
+
+    def post(self, request, id):
+        work_order = get_object_or_404(WorkOrder, id=id)
+        if not check_technician_work_order_access(request.user, work_order):
+            raise PermissionDenied("You are not authorized to record labour on this work order.")
+
+        serializer = TechnicianWorkOrderLabourCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        task = None
+        if data.get('task_id'):
+            task = get_object_or_404(WorkOrderTask, id=data['task_id'], work_order=work_order)
+
+        try:
+            entry = WorkOrderService.log_labour(
+                work_order=work_order,
+                actor=request.user,
+                description=data['description'],
+                minutes_spent=data['minutes_spent'],
+                task=task,
+                performed_at=data.get('performed_at'),
+                notes=data.get('notes', ''),
+            )
+            return Response(
+                TechnicianWorkOrderLabourEntrySerializer(entry, context={'request': request}).data,
+                status=status.HTTP_201_CREATED,
+            )
+        except DjangoValidationError as e:
+            msg = e.message if hasattr(e, 'message') else str(e)
+            return Response({'status': 'error', 'message': msg}, status=status.HTTP_400_BAD_REQUEST)
+
+
+class TechnicianWorkOrderLabourDetailView(views.APIView):
+    """
+    Update or delete a technician's own historical labour entry.
+    PATCH/DELETE /api/v1/workshops/technician/work-orders/<id>/labour/<entry_id>/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def patch(self, request, id, entry_id):
+        work_order = get_object_or_404(WorkOrder, id=id)
+        if not check_technician_work_order_access(request.user, work_order):
+            raise PermissionDenied("You are not authorized to update labour entries on this work order.")
+        entry = get_object_or_404(WorkOrderLabourEntry, id=entry_id, work_order=work_order)
+
+        serializer = TechnicianWorkOrderLabourUpdateSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        try:
+            updated = WorkOrderService.update_labour_entry(
+                entry=entry,
+                actor=request.user,
+                description=data.get('description'),
+                minutes_spent=data.get('minutes_spent'),
+                performed_at=data.get('performed_at'),
+                notes=data.get('notes'),
+            )
+            return Response(
+                TechnicianWorkOrderLabourEntrySerializer(updated, context={'request': request}).data,
+                status=status.HTTP_200_OK,
+            )
+        except DjangoValidationError as e:
+            msg = e.message if hasattr(e, 'message') else str(e)
+            return Response({'status': 'error', 'message': msg}, status=status.HTTP_400_BAD_REQUEST)
+
+    def delete(self, request, id, entry_id):
+        work_order = get_object_or_404(WorkOrder, id=id)
+        if not check_technician_work_order_access(request.user, work_order):
+            raise PermissionDenied("You are not authorized to delete labour entries on this work order.")
+        entry = get_object_or_404(WorkOrderLabourEntry, id=entry_id, work_order=work_order)
+
+        try:
+            WorkOrderService.delete_labour_entry(entry=entry, actor=request.user)
+            return Response({'status': 'success', 'message': 'Labour entry removed.'}, status=status.HTTP_204_NO_CONTENT)
         except DjangoValidationError as e:
             msg = e.message if hasattr(e, 'message') else str(e)
             return Response({'status': 'error', 'message': msg}, status=status.HTTP_400_BAD_REQUEST)
@@ -2411,8 +2897,8 @@ class TechnicianWorkOrderTaskUpdateView(views.APIView):
 
 class TechnicianWorkOrderPartUsageView(views.APIView):
     """
-    Record spare part consumption from technician mobile interface, automatically
-    validating and decrementing workshop inventory.
+    Record spare part consumption from technician interface, automatically
+    validating and decrementing workshop inventory with idempotent deduplication.
     POST /api/v1/workshops/technician/work-orders/<id>/parts/
     """
     permission_classes = [permissions.IsAuthenticated]
@@ -2435,7 +2921,17 @@ class TechnicianWorkOrderPartUsageView(views.APIView):
 
         inventory_item = None
         if data.get('inventory_item_id'):
-            inventory_item = get_object_or_404(SparePartListing, id=data['inventory_item_id'])
+            inventory_item = get_object_or_404(
+                SparePartListing,
+                id=data['inventory_item_id'],
+                organisation=work_order.workshop.organisation,
+            )
+
+        idem_key = (
+            data.get('idempotency_key')
+            or request.headers.get('Idempotency-Key')
+            or request.headers.get('X-Idempotency-Key')
+        )
 
         try:
             part_usage = WorkOrderService.record_part_usage(
@@ -2448,8 +2944,14 @@ class TechnicianWorkOrderPartUsageView(views.APIView):
                 catalogue_part=catalogue_part,
                 inventory_item=inventory_item,
                 actor=request.user,
+                idempotency_key=idem_key,
             )
-            return Response(WorkOrderPartUsageSerializer(part_usage).data, status=status.HTTP_201_CREATED)
+            http_status = (
+                status.HTTP_200_OK
+                if getattr(part_usage, '_idempotent_replay', False)
+                else status.HTTP_201_CREATED
+            )
+            return Response(TechnicianWorkOrderPartUsageSerializer(part_usage).data, status=http_status)
         except DjangoValidationError as e:
             msg = e.message if hasattr(e, 'message') else str(e)
             return Response({'status': 'error', 'message': msg}, status=status.HTTP_400_BAD_REQUEST)

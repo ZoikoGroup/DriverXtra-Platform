@@ -330,13 +330,18 @@ export default function BuyerOrdersView({
     const orderIdHint = searchParams.get("order_id");
 
     if (stripeCheckout === "cancelled") {
+      let ignore = false;
       cleanStripeReturnUrl();
-      setError("Stripe payment was cancelled or abandoned. You can complete payment for your order below.");
+      Promise.resolve().then(() => {
+        if (!ignore) {
+          setError("Stripe payment was cancelled or abandoned. You can complete payment for your order below.");
+        }
+      });
       if (orderIdHint) {
         api.marketplace
           .listOrders()
           .then((allOrders) => {
-            if (Array.isArray(allOrders)) {
+            if (!ignore && Array.isArray(allOrders)) {
               setOrders(allOrders);
               const found = allOrders.find(
                 (o) => o.id === orderIdHint || o.order_number === orderIdHint
@@ -348,7 +353,9 @@ export default function BuyerOrdersView({
           })
           .catch((e) => console.warn("Could not load order for cancelled checkout:", e));
       }
-      return;
+      return () => {
+        ignore = true;
+      };
     }
 
     if (stripeCheckout === "true" && sessionId) {

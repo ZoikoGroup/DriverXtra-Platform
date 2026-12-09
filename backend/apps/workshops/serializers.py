@@ -21,6 +21,7 @@ from apps.workshops.models import (
     WorkOrder,
     WorkOrderTask,
     WorkOrderPartUsage,
+    WorkOrderLabourEntry,
     WorkOrderStatusChoices,
     WorkOrderTaskStatusChoices,
     WorkOrderSettlementStatusChoices,
@@ -736,6 +737,8 @@ class WorkOrderListSerializer(serializers.ModelSerializer):
     total_actual_labour_minutes = serializers.IntegerField(read_only=True)
     total_estimated_labour_minutes = serializers.IntegerField(read_only=True)
     task_count = serializers.SerializerMethodField()
+    assigned_technician_ids = serializers.SerializerMethodField()
+    lead_technician_is_active = serializers.SerializerMethodField()
     authorized_total_amount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
     approved_change_orders_amount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
     has_pending_change_orders = serializers.BooleanField(read_only=True)
@@ -776,6 +779,7 @@ class WorkOrderListSerializer(serializers.ModelSerializer):
             'vehicle_registration_plate',
             'lead_technician',
             'lead_technician_name',
+            'lead_technician_is_active',
             'status',
             'status_display',
             'started_at',
@@ -784,6 +788,7 @@ class WorkOrderListSerializer(serializers.ModelSerializer):
             'total_actual_labour_minutes',
             'total_estimated_labour_minutes',
             'task_count',
+            'assigned_technician_ids',
             'authorized_total_amount',
             'approved_change_orders_amount',
             'has_pending_change_orders',
@@ -805,6 +810,15 @@ class WorkOrderListSerializer(serializers.ModelSerializer):
             return obj.lead_technician.full_name or obj.lead_technician.email
         return None
 
+    def get_lead_technician_is_active(self, obj):
+        if not obj.lead_technician_id:
+            return True
+        from apps.workshops.permissions import is_workshop_assignable_technician
+        return is_workshop_assignable_technician(obj.lead_technician, obj.workshop)
+
+    def get_assigned_technician_ids(self, obj):
+        return sorted({str(t.assigned_technician_id) for t in obj.tasks.all() if t.assigned_technician_id})
+
     def get_task_count(self, obj):
         return obj.tasks.count()
 
@@ -825,6 +839,7 @@ class WorkOrderSerializer(serializers.ModelSerializer):
     reported_faults = serializers.CharField(source='booking.reported_faults', read_only=True, default='')
     lead_technician_name = serializers.SerializerMethodField()
     lead_technician_email = serializers.CharField(source='lead_technician.email', read_only=True)
+    lead_technician_is_active = serializers.SerializerMethodField()
     assigned_by_name = serializers.SerializerMethodField()
     quality_inspected_by_name = serializers.SerializerMethodField()
     status_display = serializers.CharField(source='get_status_display', read_only=True)
@@ -893,6 +908,7 @@ class WorkOrderSerializer(serializers.ModelSerializer):
             'lead_technician',
             'lead_technician_name',
             'lead_technician_email',
+            'lead_technician_is_active',
             'assigned_by',
             'assigned_by_name',
             'assigned_at',
@@ -939,6 +955,15 @@ class WorkOrderSerializer(serializers.ModelSerializer):
             return obj.lead_technician.full_name or obj.lead_technician.email
         return None
 
+    def get_lead_technician_is_active(self, obj):
+        if not obj.lead_technician_id:
+            return True
+        from apps.workshops.permissions import is_workshop_assignable_technician
+        return is_workshop_assignable_technician(obj.lead_technician, obj.workshop)
+
+    def get_assigned_technician_ids(self, obj):
+        return sorted({str(t.assigned_technician_id) for t in obj.tasks.all() if t.assigned_technician_id})
+
     def get_assigned_by_name(self, obj):
         if obj.assigned_by:
             return obj.assigned_by.full_name or obj.assigned_by.email
@@ -961,6 +986,8 @@ class WorkOrderAssignTechnicianSerializer(serializers.Serializer):
 class WorkOrderStatusUpdateSerializer(serializers.Serializer):
     status = serializers.ChoiceField(choices=WorkOrderStatusChoices.choices, required=True)
     internal_notes = serializers.CharField(required=False, allow_blank=True, default='')
+    progress_notes = serializers.CharField(required=False, allow_blank=True, default='')
+    notes = serializers.CharField(required=False, allow_blank=True, default='')
     quality_notes = serializers.CharField(required=False, allow_blank=True, default='')
     cancellation_reason = serializers.CharField(required=False, allow_blank=True, default='')
 
@@ -982,17 +1009,56 @@ class WorkOrderPartUsageCreateSerializer(serializers.Serializer):
     inventory_item_id = serializers.UUIDField(required=False, allow_null=True)
     quantity = serializers.DecimalField(max_digits=10, decimal_places=2, default=Decimal('1.00'), min_value=Decimal('0.01'))
     unit_cost = serializers.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'), min_value=Decimal('0.00'))
+    idempotency_key = serializers.CharField(max_length=128, required=False, allow_blank=True, allow_null=True, default=None)
 
 
 class WorkshopTechnicianMemberSerializer(serializers.Serializer):
     id = serializers.UUIDField(source='user.id')
+    membership_id = serializers.UUIDField(source='id', read_only=True)
     email = serializers.EmailField(source='user.email')
     full_name = serializers.SerializerMethodField()
     role = serializers.CharField()
+    role_display = serializers.CharField(source='get_role_display', read_only=True)
+    is_active = serializers.BooleanField()
     joined_at = serializers.DateTimeField()
 
     def get_full_name(self, obj):
         return obj.user.full_name or obj.user.email
+
+
+class WorkshopTeamMemberSerializer(serializers.Serializer):
+    id = serializers.UUIDField(read_only=True)
+    user_id = serializers.UUIDField(source='user.id', read_only=True)
+    email = serializers.EmailField(source='user.email', read_only=True)
+    full_name = serializers.SerializerMethodField()
+    role = serializers.CharField(read_only=True)
+    role_display = serializers.CharField(source='get_role_display', read_only=True)
+    is_active = serializers.BooleanField(read_only=True)
+    joined_at = serializers.DateTimeField(read_only=True)
+    updated_at = serializers.DateTimeField(read_only=True)
+    active_work_orders_count = serializers.SerializerMethodField()
+    completed_work_orders_count = serializers.SerializerMethodField()
+    total_work_orders_count = serializers.SerializerMethodField()
+
+    def get_full_name(self, obj):
+        return obj.user.full_name or obj.user.email
+
+    def get_active_work_orders_count(self, obj):
+        return getattr(obj, '_active_wo_count', 0)
+
+    def get_completed_work_orders_count(self, obj):
+        return getattr(obj, '_completed_wo_count', 0)
+
+    def get_total_work_orders_count(self, obj):
+        return getattr(obj, '_total_wo_count', 0)
+
+
+class WorkshopAddTechnicianSerializer(serializers.Serializer):
+    email = serializers.EmailField(required=True)
+
+
+class WorkshopDeactivateTechnicianSerializer(serializers.Serializer):
+    reason = serializers.CharField(required=False, allow_blank=True, default='', max_length=300)
 
 # ==========================================
 # Buyer-Facing Sanitized Work Order Serializers
@@ -1499,6 +1565,12 @@ class WorkshopMessageSerializer(serializers.ModelSerializer):
 class WorkshopConversationSerializer(serializers.ModelSerializer):
     booking_number = serializers.CharField(source='booking.booking_number', read_only=True)
     workshop_name = serializers.CharField(source='workshop.business_name', read_only=True)
+    vehicle_make = serializers.CharField(source='booking.vehicle_make', read_only=True, default='')
+    vehicle_model = serializers.CharField(source='booking.vehicle_model', read_only=True, default='')
+    vehicle_year = serializers.IntegerField(source='booking.vehicle_year', read_only=True, allow_null=True)
+    vehicle_registration_plate = serializers.CharField(
+        source='booking.vehicle_registration_plate', read_only=True, default=''
+    )
     buyer_name = serializers.SerializerMethodField()
     last_message = serializers.SerializerMethodField()
     unread_count = serializers.SerializerMethodField()
@@ -1511,6 +1583,10 @@ class WorkshopConversationSerializer(serializers.ModelSerializer):
             'booking_number',
             'workshop_id',
             'workshop_name',
+            'vehicle_make',
+            'vehicle_model',
+            'vehicle_year',
+            'vehicle_registration_plate',
             'buyer_id',
             'buyer_name',
             'last_message',
@@ -1558,5 +1634,477 @@ class CreateWorkshopMessageSerializer(serializers.Serializer):
         attrs['content'] = content
         attrs['attachment_url'] = attachment_url
         return attrs
+
+
+class TechnicianWorkOrderTaskSerializer(serializers.ModelSerializer):
+    assigned_technician_name = serializers.SerializerMethodField()
+    status_display = serializers.CharField(source='get_status_display', read_only=True)
+    can_current_user_edit = serializers.SerializerMethodField()
+
+    class Meta:
+        model = WorkOrderTask
+        fields = [
+            'id',
+            'work_order',
+            'description',
+            'assigned_technician',
+            'assigned_technician_name',
+            'estimated_labour_minutes',
+            'actual_labour_minutes',
+            'status',
+            'status_display',
+            'started_at',
+            'completed_at',
+            'notes',
+            'order_index',
+            'can_current_user_edit',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = fields
+
+    def get_assigned_technician_name(self, obj):
+        if obj.assigned_technician:
+            return obj.assigned_technician.full_name or obj.assigned_technician.email
+        return None
+
+    def get_can_current_user_edit(self, obj) -> bool:
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if not user or not user.is_authenticated:
+            return False
+        from apps.workshops.permissions import is_workshop_manager
+        if is_workshop_manager(user, obj.work_order.workshop):
+            return True
+        return obj.work_order.lead_technician_id == user.id or obj.assigned_technician_id == user.id
+
+
+class TechnicianWorkOrderPartUsageSerializer(serializers.ModelSerializer):
+    """Non-financial spare parts usage serializer for workshop technicians."""
+    added_by_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = WorkOrderPartUsage
+        fields = [
+            'id',
+            'work_order',
+            'part_name',
+            'part_number',
+            'description',
+            'catalogue_part',
+            'inventory_item',
+            'is_stock_deducted',
+            'quantity',
+            'usage_date',
+            'added_by',
+            'added_by_name',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = fields
+
+    def get_added_by_name(self, obj):
+        if obj.added_by:
+            return obj.added_by.full_name or obj.added_by.email
+        return None
+
+
+class TechnicianWorkOrderLabourEntrySerializer(serializers.ModelSerializer):
+    technician_name = serializers.SerializerMethodField()
+    task_description = serializers.CharField(source='task.description', read_only=True, default=None)
+    can_edit = serializers.SerializerMethodField()
+
+    class Meta:
+        model = WorkOrderLabourEntry
+        fields = [
+            'id',
+            'work_order',
+            'task',
+            'task_description',
+            'technician',
+            'technician_name',
+            'description',
+            'minutes_spent',
+            'performed_at',
+            'notes',
+            'can_edit',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = fields
+
+    def get_technician_name(self, obj):
+        if obj.technician:
+            return obj.technician.full_name or obj.technician.email
+        return None
+
+    def get_can_edit(self, obj) -> bool:
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if not user or not user.is_authenticated:
+            return False
+        if obj.work_order.status in (WorkOrderStatusChoices.COMPLETED, WorkOrderStatusChoices.CANCELLED):
+            return False
+        from apps.workshops.permissions import is_workshop_manager
+        if is_workshop_manager(user, obj.work_order.workshop):
+            return True
+        return obj.technician_id == user.id
+
+
+class TechnicianWorkOrderLabourCreateSerializer(serializers.Serializer):
+    description = serializers.CharField(required=True, max_length=255)
+    minutes_spent = serializers.IntegerField(required=True, min_value=1, max_value=1440)
+    task_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    performed_at = serializers.DateTimeField(required=False, allow_null=True, default=None)
+    notes = serializers.CharField(required=False, allow_blank=True, default='')
+
+    def validate_description(self, value):
+        cleaned = (value or '').strip()
+        if not cleaned:
+            raise serializers.ValidationError("Labour description is required.")
+        return cleaned
+
+
+class TechnicianWorkOrderLabourUpdateSerializer(serializers.Serializer):
+    description = serializers.CharField(required=False, max_length=255)
+    minutes_spent = serializers.IntegerField(required=False, min_value=1, max_value=1440)
+    performed_at = serializers.DateTimeField(required=False, allow_null=True)
+    notes = serializers.CharField(required=False, allow_blank=True)
+
+    def validate_description(self, value):
+        cleaned = (value or '').strip()
+        if not cleaned:
+            raise serializers.ValidationError("Labour description cannot be empty.")
+        return cleaned
+
+
+class TechnicianApprovedQuotationItemSerializer(serializers.Serializer):
+    """Non-financial repair scope line item from the approved quotation."""
+    id = serializers.UUIDField(read_only=True)
+    item_type = serializers.CharField(read_only=True)
+    description = serializers.CharField(read_only=True)
+    part_number = serializers.CharField(read_only=True)
+    quantity = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+
+
+class TechnicianWorkshopPartInventorySerializer(serializers.Serializer):
+    """Non-financial workshop inventory part item for technician selection."""
+    id = serializers.UUIDField(read_only=True)
+    name = serializers.CharField(read_only=True)
+    brand = serializers.CharField(read_only=True)
+    mpn = serializers.CharField(read_only=True)
+    category_name = serializers.CharField(source='category.name', read_only=True, default='')
+    stock_quantity = serializers.IntegerField(read_only=True)
+    status = serializers.CharField(read_only=True)
+    is_in_stock = serializers.SerializerMethodField()
+
+    def get_is_in_stock(self, obj) -> bool:
+        return bool(obj.stock_quantity and obj.stock_quantity > 0)
+
+
+def _compute_schedule_urgency(work_order: WorkOrder) -> str:
+    if work_order.status in (WorkOrderStatusChoices.COMPLETED, WorkOrderStatusChoices.CANCELLED):
+        return 'NORMAL'
+    booking = getattr(work_order, 'booking', None)
+    if not booking:
+        return 'NORMAL'
+    now = timezone.now()
+    if booking.scheduled_appointment_end and booking.scheduled_appointment_end < now:
+        return 'OVERDUE'
+    if booking.scheduled_appointment_start:
+        hours_until = (booking.scheduled_appointment_start - now).total_seconds() / 3600.0
+        if hours_until <= 24:
+            return 'DUE_SOON'
+    elif booking.preferred_date:
+        today = timezone.localdate()
+        if booking.preferred_date < today:
+            return 'OVERDUE'
+        if booking.preferred_date == today:
+            return 'DUE_TODAY'
+    return 'NORMAL'
+
+
+class TechnicianWorkOrderListSerializer(serializers.ModelSerializer):
+    """Technician-safe work order summary excluding financials and manager internal notes."""
+    workshop_name = serializers.CharField(source='workshop.display_name', read_only=True)
+    workshop_city = serializers.CharField(source='workshop.city', read_only=True)
+    booking_number = serializers.CharField(source='booking.booking_number', read_only=True)
+    quotation_number = serializers.CharField(source='quotation.quotation_number', read_only=True)
+    buyer_name = serializers.SerializerMethodField()
+    lead_technician_name = serializers.SerializerMethodField()
+    lead_technician_is_active = serializers.SerializerMethodField()
+    is_lead_technician = serializers.SerializerMethodField()
+    assigned_technician_ids = serializers.SerializerMethodField()
+    my_assigned_tasks_count = serializers.SerializerMethodField()
+    status_display = serializers.CharField(source='get_status_display', read_only=True)
+    total_actual_labour_minutes = serializers.IntegerField(read_only=True)
+    total_estimated_labour_minutes = serializers.IntegerField(read_only=True)
+    task_count = serializers.SerializerMethodField()
+    completed_task_count = serializers.SerializerMethodField()
+    preferred_date = serializers.DateField(source='booking.preferred_date', read_only=True, default=None)
+    preferred_time_slot = serializers.CharField(source='booking.preferred_time_slot', read_only=True, default='')
+    scheduled_appointment_start = serializers.DateTimeField(source='booking.scheduled_appointment_start', read_only=True, default=None)
+    scheduled_appointment_end = serializers.DateTimeField(source='booking.scheduled_appointment_end', read_only=True, default=None)
+    schedule_urgency = serializers.SerializerMethodField()
+    service_summary = serializers.SerializerMethodField()
+    vehicle_odometer_unit = serializers.SerializerMethodField()
+    odometer_unit_mismatch = serializers.SerializerMethodField()
+
+    class Meta:
+        model = WorkOrder
+        fields = [
+            'id',
+            'work_order_number',
+            'booking',
+            'booking_number',
+            'quotation_number',
+            'workshop',
+            'workshop_name',
+            'workshop_city',
+            'buyer_name',
+            'vehicle',
+            'vehicle_make',
+            'vehicle_model',
+            'vehicle_year',
+            'vehicle_registration_plate',
+            'vehicle_vin',
+            'current_odometer',
+            'odometer_unit',
+            'vehicle_odometer_unit',
+            'odometer_unit_mismatch',
+            'lead_technician',
+            'lead_technician_name',
+            'lead_technician_is_active',
+            'is_lead_technician',
+            'assigned_technician_ids',
+            'my_assigned_tasks_count',
+            'status',
+            'status_display',
+            'preferred_date',
+            'preferred_time_slot',
+            'scheduled_appointment_start',
+            'scheduled_appointment_end',
+            'schedule_urgency',
+            'service_summary',
+            'started_at',
+            'completed_at',
+            'total_actual_labour_minutes',
+            'total_estimated_labour_minutes',
+            'task_count',
+            'completed_task_count',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = fields
+
+    def get_buyer_name(self, obj):
+        return obj.buyer.full_name or obj.buyer.first_name or "Customer"
+
+    def get_lead_technician_name(self, obj):
+        if obj.lead_technician:
+            return obj.lead_technician.full_name or obj.lead_technician.email
+        return None
+
+    def get_lead_technician_is_active(self, obj):
+        if not obj.lead_technician_id:
+            return True
+        from apps.workshops.permissions import is_workshop_assignable_technician
+        return is_workshop_assignable_technician(obj.lead_technician, obj.workshop)
+
+    def get_is_lead_technician(self, obj) -> bool:
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        return bool(user and user.is_authenticated and obj.lead_technician_id == user.id)
+
+    def get_assigned_technician_ids(self, obj):
+        return sorted({str(t.assigned_technician_id) for t in obj.tasks.all() if t.assigned_technician_id})
+
+    def get_my_assigned_tasks_count(self, obj) -> int:
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if not user or not user.is_authenticated:
+            return 0
+        return sum(1 for t in obj.tasks.all() if t.assigned_technician_id == user.id)
+
+    def get_task_count(self, obj) -> int:
+        return len(obj.tasks.all())
+
+    def get_completed_task_count(self, obj) -> int:
+        return sum(1 for t in obj.tasks.all() if t.status == WorkOrderTaskStatusChoices.COMPLETED)
+
+    def get_schedule_urgency(self, obj) -> str:
+        return _compute_schedule_urgency(obj)
+
+    def get_service_summary(self, obj) -> str:
+        booking = getattr(obj, 'booking', None)
+        if not booking:
+            return ''
+        names = [item.service_name for item in booking.service_items.all() if item.service_name]
+        return ', '.join(names)
+
+    def get_vehicle_odometer_unit(self, obj):
+        if obj.vehicle and getattr(obj.vehicle, 'odometer_unit', None):
+            return obj.vehicle.odometer_unit
+        return None
+
+    def get_odometer_unit_mismatch(self, obj):
+        if obj.vehicle and getattr(obj.vehicle, 'odometer_unit', None) and obj.odometer_unit:
+            return obj.vehicle.odometer_unit.strip().lower() != obj.odometer_unit.strip().lower()
+        return False
+
+
+class TechnicianWorkOrderDetailSerializer(TechnicianWorkOrderListSerializer):
+    """Detailed technician work order payload omitting financials, buyer email, and internal notes."""
+    buyer_phone = serializers.CharField(source='buyer.phone_number', read_only=True, default='')
+    customer_notes = serializers.CharField(source='booking.customer_notes', read_only=True, default='')
+    reported_faults = serializers.CharField(source='booking.reported_faults', read_only=True, default='')
+    assigned_by_name = serializers.SerializerMethodField()
+    quality_inspected_by_name = serializers.SerializerMethodField()
+    requested_services = serializers.SerializerMethodField()
+    approved_scope_items = serializers.SerializerMethodField()
+    planned_parts = serializers.SerializerMethodField()
+    approved_additional_work = serializers.SerializerMethodField()
+    tasks = TechnicianWorkOrderTaskSerializer(many=True, read_only=True)
+    parts_used = TechnicianWorkOrderPartUsageSerializer(many=True, read_only=True)
+    labour_entries = TechnicianWorkOrderLabourEntrySerializer(many=True, read_only=True)
+    repair_activity = serializers.SerializerMethodField()
+    vehicle_service_history = serializers.SerializerMethodField()
+
+    class Meta(TechnicianWorkOrderListSerializer.Meta):
+        fields = TechnicianWorkOrderListSerializer.Meta.fields + [
+            'buyer_phone',
+            'customer_notes',
+            'reported_faults',
+            'assigned_by_name',
+            'assigned_at',
+            'quality_inspected_at',
+            'quality_inspected_by_name',
+            'quality_notes',
+            'requested_services',
+            'approved_scope_items',
+            'planned_parts',
+            'approved_additional_work',
+            'tasks',
+            'parts_used',
+            'labour_entries',
+            'repair_activity',
+            'vehicle_service_history',
+        ]
+        read_only_fields = fields
+
+    def get_assigned_by_name(self, obj):
+        if obj.assigned_by:
+            return obj.assigned_by.full_name or obj.assigned_by.email
+        return None
+
+    def get_quality_inspected_by_name(self, obj):
+        if obj.quality_inspected_by:
+            return obj.quality_inspected_by.full_name or obj.quality_inspected_by.email
+        return None
+
+    def get_requested_services(self, obj):
+        booking = getattr(obj, 'booking', None)
+        if not booking:
+            return []
+        return [
+            {
+                'id': str(item.id),
+                'service_name': item.service_name,
+                'estimated_duration_minutes': (
+                    item.service.estimated_duration_minutes if item.service_id and item.service else None
+                ),
+            }
+            for item in booking.service_items.all()
+        ]
+
+    def get_approved_scope_items(self, obj):
+        if not obj.quotation_id or not obj.quotation:
+            return []
+        items = obj.quotation.line_items.filter(
+            item_type__in=[
+                LineItemTypeChoices.LABOUR,
+                LineItemTypeChoices.PART,
+                LineItemTypeChoices.DIAGNOSTIC,
+            ]
+        )
+        return TechnicianApprovedQuotationItemSerializer(items, many=True).data
+
+    def get_planned_parts(self, obj):
+        if not obj.quotation_id or not obj.quotation:
+            return []
+        parts = obj.quotation.line_items.filter(item_type=LineItemTypeChoices.PART)
+        return TechnicianApprovedQuotationItemSerializer(parts, many=True).data
+
+    def get_approved_additional_work(self, obj):
+        approved_cos = obj.change_orders.filter(status=ChangeOrderStatusChoices.APPROVED).prefetch_related('line_items')
+        results = []
+        for co in approved_cos:
+            results.append({
+                'id': str(co.id),
+                'change_order_number': co.change_order_number,
+                'reason': co.reason,
+                'items': [
+                    {
+                        'id': str(li.id),
+                        'item_type': li.item_type,
+                        'description': li.description,
+                        'part_number': li.part_number,
+                        'quantity': str(li.quantity),
+                    }
+                    for li in co.line_items.all()
+                    if li.item_type in (LineItemTypeChoices.LABOUR, LineItemTypeChoices.PART, LineItemTypeChoices.DIAGNOSTIC)
+                ],
+            })
+        return results
+
+    def get_repair_activity(self, obj):
+        try:
+            from platform_core.audit.models import AuditLog
+            logs = (
+                AuditLog.objects.filter(resource_id=str(obj.id))
+                .order_by('-created_at')[:20]
+            )
+            activity = []
+            for entry in logs:
+                meta = dict(entry.metadata or {})
+                # Strip any financial keys from metadata before surfacing to technicians
+                for sensitive_key in ('total_cost', 'unit_cost', 'amount', 'authorized_total_amount', 'internal_notes'):
+                    meta.pop(sensitive_key, None)
+                activity.append({
+                    'id': str(entry.id),
+                    'event_type': entry.event_type,
+                    'action': entry.action,
+                    'created_at': entry.created_at.isoformat() if entry.created_at else None,
+                    'metadata': meta,
+                })
+            return activity
+        except Exception:
+            return []
+
+    def get_vehicle_service_history(self, obj):
+        if not obj.vehicle_id:
+            return []
+        try:
+            from apps.garage.models import VehicleServiceRecord
+            records = (
+                VehicleServiceRecord.objects.filter(vehicle_id=obj.vehicle_id)
+                .exclude(work_order_id=obj.id)
+                .order_by('-service_date', '-created_at')[:10]
+            )
+            return [
+                {
+                    'id': str(r.id),
+                    'service_title': r.service_title,
+                    'description': r.description,
+                    'service_date': r.service_date.isoformat() if r.service_date else None,
+                    'odometer_reading': r.odometer_reading,
+                    'odometer_unit': r.odometer_unit,
+                    'service_centre_name': r.service_centre_name,
+                    'source': r.record_source,
+                }
+                for r in records
+            ]
+        except Exception:
+            return []
 
 

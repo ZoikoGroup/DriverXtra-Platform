@@ -190,6 +190,21 @@ class SellerApplication(BaseUUIDModel):
         self.submitted_at = timezone.now()
         self.save(update_fields=['status', 'submitted_at', 'updated_at'])
 
+        from platform_core.audit.writer import record_audit_entry
+        record_audit_entry(
+            event_type='seller.application.submitted',
+            action='seller:application.submit',
+            resource_type='SellerApplication',
+            resource_id=str(self.id),
+            actor_id=self.user_id,
+            operating_org_id=self.organisation_id,
+            metadata={
+                'business_name': self.business_name,
+                'business_type': self.business_type,
+                'requested_roles': list(self.requested_roles or []),
+            },
+        )
+
     def approve(self, reviewer: User, notes: str = ''):
         """Approves the application, records reviewer, and grants requested roles to applicant."""
         if reviewer == self.user:

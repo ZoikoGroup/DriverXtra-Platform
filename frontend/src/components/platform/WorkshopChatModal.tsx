@@ -21,21 +21,66 @@ import {
   Paperclip,
 } from "lucide-react";
 
+export interface WorkshopBookingChatSummary {
+  bookingId?: string;
+  bookingNumber?: string;
+  workshopName?: string;
+  vehicleYear?: number | null;
+  vehicleMake?: string;
+  vehicleModel?: string;
+  vehicleRegistrationPlate?: string;
+}
+
 interface WorkshopChatModalProps {
-  booking: WorkshopBooking;
+  booking?: WorkshopBooking;
+  bookingId?: string;
+  bookingSummary?: WorkshopBookingChatSummary;
+  initialConversation?: WorkshopConversation | null;
   onClose: () => void;
   currentUserId?: string;
 }
 
 export function WorkshopChatModal({
   booking,
+  bookingId,
+  bookingSummary,
+  initialConversation,
   onClose,
   currentUserId,
 }: WorkshopChatModalProps) {
-  const [conversation, setConversation] = useState<WorkshopConversation | null>(null);
+  const [conversation, setConversation] = useState<WorkshopConversation | null>(initialConversation || null);
   const [messages, setMessages] = useState<WorkshopMessage[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const targetBookingIdentifier =
+    booking?.booking_number ||
+    booking?.id ||
+    bookingId ||
+    initialConversation?.booking_id ||
+    "";
+
+  const displayBookingNumber =
+    booking?.booking_number ||
+    conversation?.booking_number ||
+    bookingSummary?.bookingNumber ||
+    "Booking";
+  const displayWorkshopName =
+    booking?.workshop_name ||
+    conversation?.workshop_name ||
+    bookingSummary?.workshopName ||
+    "Workshop";
+  const displayVehicleYear =
+    booking?.vehicle_year ?? conversation?.vehicle_year ?? bookingSummary?.vehicleYear ?? null;
+  const displayVehicleMake =
+    booking?.vehicle_make || conversation?.vehicle_make || bookingSummary?.vehicleMake || "";
+  const displayVehicleModel =
+    booking?.vehicle_model || conversation?.vehicle_model || bookingSummary?.vehicleModel || "";
+  const displayVehiclePlate =
+    booking?.vehicle_registration_plate ||
+    conversation?.vehicle_registration_plate ||
+    bookingSummary?.vehicleRegistrationPlate ||
+    "";
 
   // Message composer
   const [newMessage, setNewMessage] = useState("");
@@ -58,7 +103,13 @@ export function WorkshopChatModal({
     setLoading(true);
     setError(null);
     try {
-      const conv = await api.workshops.messaging.getBookingConversation(booking.booking_number || booking.id);
+      const conv =
+        initialConversation &&
+        (initialConversation.booking_id === targetBookingIdentifier ||
+          initialConversation.booking_number === targetBookingIdentifier ||
+          !targetBookingIdentifier)
+          ? initialConversation
+          : await api.workshops.messaging.getBookingConversation(targetBookingIdentifier);
       setConversation(conv);
 
       const msgs = await api.workshops.messaging.getMessages(conv.id);
@@ -73,14 +124,20 @@ export function WorkshopChatModal({
       setLoading(false);
       setTimeout(() => scrollToBottom(false), 100);
     }
-  }, [booking.booking_number, booking.id, scrollToBottom]);
+  }, [initialConversation, targetBookingIdentifier, scrollToBottom]);
 
   useEffect(() => {
     let isCancelled = false;
 
     async function initialize() {
       try {
-        const conv = await api.workshops.messaging.getBookingConversation(booking.booking_number || booking.id);
+        const conv =
+          initialConversation &&
+          (initialConversation.booking_id === targetBookingIdentifier ||
+            initialConversation.booking_number === targetBookingIdentifier ||
+            !targetBookingIdentifier)
+            ? initialConversation
+            : await api.workshops.messaging.getBookingConversation(targetBookingIdentifier);
         if (isCancelled) return;
         setConversation(conv);
 
@@ -103,11 +160,20 @@ export function WorkshopChatModal({
       }
     }
 
-    void initialize();
+    if (targetBookingIdentifier || initialConversation) {
+      void initialize();
+    } else {
+      queueMicrotask(() => {
+        if (!isCancelled) {
+          setError("Booking identifier is missing for this conversation.");
+          setLoading(false);
+        }
+      });
+    }
     return () => {
       isCancelled = true;
     };
-  }, [booking.booking_number, booking.id, scrollToBottom]);
+  }, [initialConversation, targetBookingIdentifier, scrollToBottom]);
 
   // Establish real-time WebSocket connection
   useEffect(() => {
@@ -275,17 +341,22 @@ export function WorkshopChatModal({
                   Workshop Communication
                 </h3>
                 <span className="text-[10px] font-black uppercase tracking-wider text-indigo-700 bg-indigo-50 border border-indigo-100 px-2 py-0.5 rounded-full shrink-0">
-                  {booking.booking_number}
+                  {displayBookingNumber}
                 </span>
               </div>
               <div className="flex items-center gap-2 text-xs text-slate-500 mt-0.5 truncate">
-                <span className="font-semibold text-slate-700">{booking.workshop_name}</span>
-                <span>•</span>
-                <span className="flex items-center gap-1 truncate">
-                  <Car className="w-3 h-3 text-slate-400" />
-                  {booking.vehicle_year} {booking.vehicle_make} {booking.vehicle_model}
-                  {booking.vehicle_registration_plate && ` (${booking.vehicle_registration_plate})`}
-                </span>
+                <span className="font-semibold text-slate-700">{displayWorkshopName}</span>
+                {(displayVehicleMake || displayVehicleModel || displayVehiclePlate) && (
+                  <>
+                    <span>•</span>
+                    <span className="flex items-center gap-1 truncate">
+                      <Car className="w-3 h-3 text-slate-400" />
+                      {displayVehicleYear ? `${displayVehicleYear} ` : ""}
+                      {displayVehicleMake} {displayVehicleModel}
+                      {displayVehiclePlate && ` (${displayVehiclePlate})`}
+                    </span>
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -349,7 +420,7 @@ export function WorkshopChatModal({
               <div className="max-w-xs space-y-1">
                 <h4 className="text-sm font-bold text-slate-800">No messages yet</h4>
                 <p className="text-xs text-slate-500">
-                  Ask {booking.workshop_name} questions about service progress, estimated collection time, or quotes.
+                  Ask {displayWorkshopName} questions about service progress, estimated collection time, or quotes.
                 </p>
               </div>
               <div className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-400 bg-white border border-slate-200 px-3 py-1 rounded-full">

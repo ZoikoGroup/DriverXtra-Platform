@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useId } from "react";
+import React, { useState, useEffect, useCallback, useId, useRef } from "react";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
 import {
   api,
@@ -40,10 +40,15 @@ import {
 
 interface SupportAgentLandingViewProps {
   onNavigateTab: (tabId: string) => void;
+  initialTicketId?: string;
 }
 
-export default function SupportAgentLandingView({ onNavigateTab }: SupportAgentLandingViewProps) {
+export default function SupportAgentLandingView({
+  onNavigateTab,
+  initialTicketId,
+}: SupportAgentLandingViewProps) {
   const { user } = useAuth();
+  const lastHandledTicketIdRef = useRef<string | null>(null);
 
   // Metrics & Queues state
   const [metrics, setMetrics] = useState<SupportMetrics | null>(null);
@@ -134,7 +139,7 @@ export default function SupportAgentLandingView({ onNavigateTab }: SupportAgentL
   }, [loadData]);
 
   // 2. Load Ticket Detail
-  const openTicketDetail = async (identifier: string) => {
+  const openTicketDetail = useCallback(async (identifier: string) => {
     setSelectedTicketId(identifier);
     setIsDetailLoading(true);
     setActionError(null);
@@ -146,7 +151,15 @@ export default function SupportAgentLandingView({ onNavigateTab }: SupportAgentL
     } finally {
       setIsDetailLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!initialTicketId || lastHandledTicketIdRef.current === initialTicketId) return;
+    lastHandledTicketIdRef.current = initialTicketId;
+    queueMicrotask(() => {
+      void openTicketDetail(initialTicketId);
+    });
+  }, [initialTicketId, openTicketDetail]);
 
   const closeTicketDrawer = () => {
     setSelectedTicketId(null);

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { api, WorkshopBooking } from "@/lib/api/client";
 import {
   Calendar,
@@ -22,7 +22,11 @@ import {
   ChevronRight,
 } from "lucide-react";
 
-export default function AdminWorkshopOversightView() {
+export default function AdminWorkshopOversightView({
+  initialBookingId,
+}: {
+  initialBookingId?: string;
+} = {}) {
   const [bookings, setBookings] = useState<WorkshopBooking[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -30,6 +34,7 @@ export default function AdminWorkshopOversightView() {
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedBooking, setSelectedBooking] = useState<WorkshopBooking | null>(null);
+  const lastHandledBookingIdRef = useRef<string | null>(null);
 
   const loadOversightBookings = async (isRefresh = false) => {
     if (isRefresh) setRefreshing(true);
@@ -73,6 +78,21 @@ export default function AdminWorkshopOversightView() {
       ignore = true;
     };
   }, [statusFilter, searchQuery]);
+
+  useEffect(() => {
+    if (!initialBookingId || lastHandledBookingIdRef.current === initialBookingId) return;
+    const match = bookings.find((b) => b.id === initialBookingId);
+    if (match) {
+      lastHandledBookingIdRef.current = initialBookingId;
+      queueMicrotask(() => {
+        setSelectedBooking(match);
+      });
+    } else if (!loading && statusFilter !== "ALL") {
+      queueMicrotask(() => {
+        setStatusFilter("ALL");
+      });
+    }
+  }, [initialBookingId, bookings, loading, statusFilter]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -277,7 +297,9 @@ export default function AdminWorkshopOversightView() {
               return (
                 <div
                   key={b.id}
-                  className="p-5 hover:bg-slate-50/80 transition space-y-4 cursor-pointer"
+                  className={`p-5 hover:bg-slate-50/80 transition space-y-4 cursor-pointer ${
+                    initialBookingId === b.id ? "bg-amber-50/70 ring-1 ring-inset ring-amber-300" : ""
+                  }`}
                   onClick={() => setSelectedBooking(b)}
                 >
                   {/* Top Bar: Booking Number, Status Badges, Workshop, Customer */}

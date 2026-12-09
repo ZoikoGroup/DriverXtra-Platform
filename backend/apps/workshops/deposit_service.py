@@ -23,6 +23,12 @@ from apps.workshops.models import (
 )
 from platform_core.audit.writer import record_audit_entry
 from apps.notifications.services import create_notification
+from apps.workshops.notification_helpers import (
+    buyer_workshop_booking_link,
+    dispatch_notifications,
+    get_workshop_manager_recipients,
+    workshop_manager_booking_link,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -322,24 +328,26 @@ class WorkshopDepositPaymentService:
                         audit_entry=audit,
                         title=f"Deposit Confirmed #{quotation.quotation_number}",
                         message=f"Your deposit payment of {quotation.currency} {quotation.deposit_amount} for #{quotation.quotation_number} was successfully processed. Your booking is confirmed!",
-                        link="/platform?tab=workshops",
+                        link=buyer_workshop_booking_link(quotation.booking_id),
                         resource_type="WorkshopQuotation",
                         resource_id=str(quotation.id),
                         event_type="workshop.quotation.deposit_paid",
                     )
-                    # Notify workshop owner
-                    org_owner = quotation.booking.workshop.organisation.created_by
-                    if org_owner:
-                        create_notification(
-                            recipient=org_owner,
-                            audit_entry=audit,
-                            title=f"Quotation Deposit Received #{quotation.quotation_number}",
-                            message=f"Customer {actor.full_name or actor.email} has paid the upfront deposit of {quotation.currency} {quotation.deposit_amount} for #{quotation.quotation_number}.",
-                            link="/platform?tab=workshop_landing",
-                            resource_type="WorkshopQuotation",
-                            resource_id=str(quotation.id),
-                            event_type="workshop.quotation.deposit_paid",
-                        )
+                    # Notify active workshop managers (OWNER + ADMIN)
+                    managers = get_workshop_manager_recipients(
+                        quotation.booking.workshop,
+                        exclude_user_id=actor.id,
+                    )
+                    dispatch_notifications(
+                        managers,
+                        audit_entry=audit,
+                        title=f"Quotation Deposit Received #{quotation.quotation_number}",
+                        message=f"Customer {actor.full_name or actor.email} has paid the upfront deposit of {quotation.currency} {quotation.deposit_amount} for #{quotation.quotation_number}.",
+                        link=workshop_manager_booking_link(quotation.booking_id),
+                        resource_type="WorkshopQuotation",
+                        resource_id=str(quotation.id),
+                        event_type="workshop.quotation.deposit_paid",
+                    )
             except Exception as notify_exc:
                 logger.warning("Failed to dispatch deposit payment notifications: %s", notify_exc)
 
@@ -388,18 +396,65 @@ class WorkshopDepositPaymentService:
             logger.info("Workshop deposit webhook event %s was already processed. Skipping.", event_id)
             return True, f"Webhook event {event_id} already processed (idempotent)."
 
-        # Extract gateway order reference and payment reference
+        # Extract gateway order reference, payment reference, and confirmed amount/currency/status
         order_id = ''
         payment_id = ''
+        confirmed_currency = ''
+        confirmed_minor_raw = None
+        confirmed_status_ok = False
+        status_reject_reason = ''
 
         if provider.provider_name == 'RAZORPAY':
-            entity = payload.get('payload', {}).get('payment', {}).get('entity', {})
-            order_id = entity.get('order_id') or payload.get('payload', {}).get('order', {}).get('entity', {}).get('id') or ''
-            payment_id = entity.get('id', '')
+            rzp_payload = payload.get('payload', {}) or {}
+            payment_entity = rzp_payload.get('payment', {}).get('entity', {}) or {}
+            order_entity = rzp_payload.get('order', {}).get('entity', {}) or {}
+            order_id = payment_entity.get('order_id') or order_entity.get('id') or ''
+            payment_id = payment_entity.get('id', '')
+
+            if event_type in ('payment.captured', 'order.paid'):
+                if payment_entity:
+                    rzp_status = str(payment_entity.get('status') or '').strip().lower()
+                    confirmed_status_ok = rzp_status in ('captured', 'authorized')
+                    if not confirmed_status_ok:
+                        status_reject_reason = f"Razorpay payment status is '{rzp_status}', expected 'captured' or 'authorized'."
+                    confirmed_minor_raw = payment_entity.get('amount')
+                    confirmed_currency = str(payment_entity.get('currency') or order_entity.get('currency') or '').strip().upper()
+                elif order_entity:
+                    rzp_order_status = str(order_entity.get('status') or '').strip().lower()
+                    confirmed_status_ok = rzp_order_status == 'paid'
+                    if not confirmed_status_ok:
+                        status_reject_reason = f"Razorpay order status is '{rzp_order_status}', expected 'paid'."
+                    confirmed_minor_raw = (
+                        order_entity.get('amount_paid')
+                        if order_entity.get('amount_paid') is not None
+                        else order_entity.get('amount')
+                    )
+                    confirmed_currency = str(order_entity.get('currency') or '').strip().upper()
+                else:
+                    status_reject_reason = "Missing Razorpay payment/order entity in webhook payload."
         elif provider.provider_name == 'STRIPE':
-            data_obj = payload.get('data', {}).get('object', {})
+            data_obj = payload.get('data', {}).get('object', {}) or {}
             order_id = data_obj.get('id', '')
-            payment_id = data_obj.get('id', '')
+            payment_id = data_obj.get('payment_intent') or data_obj.get('id', '')
+
+            if event_type == 'checkout.session.completed':
+                stripe_pay_status = str(data_obj.get('payment_status') or '').strip().lower()
+                confirmed_status_ok = stripe_pay_status == 'paid'
+                if not confirmed_status_ok:
+                    status_reject_reason = f"Stripe checkout.session.completed rejected: payment_status is '{data_obj.get('payment_status')}'."
+                confirmed_minor_raw = data_obj.get('amount_total')
+                confirmed_currency = str(data_obj.get('currency') or '').strip().upper()
+            elif event_type == 'payment_intent.succeeded':
+                pi_status = str(data_obj.get('status') or '').strip().lower()
+                confirmed_status_ok = pi_status == 'succeeded'
+                if not confirmed_status_ok:
+                    status_reject_reason = f"Stripe payment_intent.succeeded rejected: status is '{data_obj.get('status')}'."
+                confirmed_minor_raw = (
+                    data_obj.get('amount_received')
+                    if data_obj.get('amount_received') is not None
+                    else data_obj.get('amount')
+                )
+                confirmed_currency = str(data_obj.get('currency') or '').strip().upper()
 
         quotation = None
         if order_id:
@@ -411,11 +466,61 @@ class WorkshopDepositPaymentService:
             event_record.quotation = quotation
 
             # Handle payment capture / success
-            if event_type in ('payment.captured', 'order.paid', 'payment_intent.succeeded'):
+            if event_type in ('payment.captured', 'order.paid', 'checkout.session.completed', 'payment_intent.succeeded'):
+                if not confirmed_status_ok:
+                    err_msg = status_reject_reason or f"Unconfirmed payment state for webhook event '{event_type}'."
+                    event_record.error_message = err_msg
+                    event_record.processed = True
+                    event_record.save(update_fields=['quotation', 'error_message', 'processed', 'updated_at'])
+                    return False, err_msg
+
                 with transaction.atomic():
                     locked_q = WorkshopQuotation.objects.select_for_update().select_related(
                         'booking', 'booking__buyer', 'booking__workshop', 'booking__workshop__organisation'
                     ).get(id=quotation.id)
+
+                    expected_currency = str(locked_q.currency or '').strip().upper()
+                    expected_minor = int(round(Decimal(str(locked_q.deposit_amount or Decimal('0.00'))) * 100))
+
+                    def _reject_capture(err_msg: str) -> Tuple[bool, str]:
+                        record_audit_entry(
+                            event_type="workshop.quotation.deposit_webhook_rejected",
+                            action="workshop:quotation.deposit_webhook_reject",
+                            resource_type="WorkshopQuotation",
+                            resource_id=str(locked_q.id),
+                            actor_id=locked_q.booking.buyer_id,
+                            metadata={
+                                "quotation_number": locked_q.quotation_number,
+                                "webhook_event_id": event_id,
+                                "provider": provider.provider_name,
+                                "reason": err_msg,
+                            },
+                        )
+                        event_record.error_message = err_msg
+                        event_record.processed = True
+                        event_record.save(update_fields=['quotation', 'error_message', 'processed', 'updated_at'])
+                        return False, err_msg
+
+                    if not confirmed_currency or confirmed_currency != expected_currency:
+                        return _reject_capture(
+                            f"Deposit webhook currency mismatch: expected '{expected_currency}', "
+                            f"received '{confirmed_currency or 'MISSING'}'."
+                        )
+
+                    try:
+                        if confirmed_minor_raw is None or isinstance(confirmed_minor_raw, bool):
+                            raise ValueError("missing minor amount")
+                        confirmed_minor = int(confirmed_minor_raw)
+                    except (TypeError, ValueError):
+                        return _reject_capture(
+                            f"Deposit webhook missing or invalid payment amount: '{confirmed_minor_raw}'."
+                        )
+
+                    if expected_minor <= 0 or confirmed_minor != expected_minor:
+                        return _reject_capture(
+                            f"Deposit webhook amount mismatch: expected {expected_minor} minor units "
+                            f"({expected_currency}), received {confirmed_minor}."
+                        )
 
                     if locked_q.deposit_status != DepositStatusChoices.PAID:
                         locked_q.deposit_status = DepositStatusChoices.PAID
@@ -458,7 +563,7 @@ class WorkshopDepositPaymentService:
                     if q_refunded_total >= (locked_q.deposit_amount or Decimal('0.00')):
                         locked_q.deposit_status = DepositStatusChoices.REFUNDED
                         locked_q.save(update_fields=['deposit_status', 'updated_at'])
-            elif event_type in ('payment.failed', 'payment_intent.payment_failed'):
+            elif event_type in ('payment.failed', 'payment_intent.payment_failed', 'checkout.session.expired', 'checkout.session.async_payment_failed'):
                 with transaction.atomic():
                     locked_q = WorkshopQuotation.objects.select_for_update().get(id=quotation.id)
                     if locked_q.deposit_status != DepositStatusChoices.PAID:

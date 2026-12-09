@@ -1,33 +1,46 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
 import {
   Bell,
   X,
   CheckCheck,
   AlertCircle,
   RefreshCw,
-  Package,
-  Truck,
-  RotateCcw,
-  CreditCard,
-  Scale,
-  Star,
-  ShieldCheck,
-  Building2,
   Trash2,
+  SlidersHorizontal,
 } from "lucide-react";
-import { api, ApiError, PlatformNotification } from "@/lib/api/client";
+import { api, ApiError, PlatformNotification, tokenStorage } from "@/lib/api/client";
+import { useAuth } from "@/lib/prototype-auth/auth-context";
+import { resolveNotificationCategoryMeta } from "@/lib/notification-categories";
+import {
+  PlatformItemData,
+  hasNavigableNotificationLink,
+  resolveNotificationNavigation,
+} from "@/lib/notification-navigation";
+import {
+  getNotificationWebSocketUrl,
+  getReconnectDelayMs,
+  mergeIncomingNotification,
+  shouldScheduleNotificationReconnect,
+} from "@/lib/notification-realtime";
 
 const UNREAD_POLL_INTERVAL_MS = 60_000;
 
+export type NotificationLiveStatus = "connected" | "connecting" | "polling";
+
 /**
- * Polls the unread notification count every 60s while the tab is visible.
- * Refreshes immediately when the tab becomes visible again; clears timers on unmount.
+ * Maintains real-time unread count and incoming notifications via WebSocket (/ws/notifications/)
+ * with automatic exponential-backoff reconnect and visible-tab polling fallback.
  */
 export function useNotificationUnreadCount(enabled: boolean) {
   const [unreadCount, setUnreadCount] = useState(0);
+  const [liveStatus, setLiveStatus] = useState<NotificationLiveStatus>("polling");
+  const [latestNotification, setLatestNotification] = useState<{
+    notification: PlatformNotification;
+    seq: number;
+  } | null>(null);
+  const seqRef = useRef(0);
 
   const refresh = useCallback(async () => {
     try {
@@ -39,28 +52,116 @@ export function useNotificationUnreadCount(enabled: boolean) {
 
   useEffect(() => {
     if (!enabled) return;
-    let cancelled = false;
+    let isDisposed = false;
+    let socket: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let wsConnected = false;
+    let reconnectAttempt = 0;
 
     const poll = async () => {
-      if (cancelled || (typeof document !== "undefined" && document.hidden)) return;
+      if (isDisposed || (typeof document !== "undefined" && document.hidden)) return;
       await refresh();
     };
 
+    const connectWebSocket = () => {
+      if (isDisposed || typeof WebSocket === "undefined") return;
+      const token = tokenStorage.getAccessToken();
+      const wsUrl = getNotificationWebSocketUrl(
+        token,
+        undefined,
+        typeof window !== "undefined"
+          ? { protocol: window.location.protocol, host: window.location.host }
+          : undefined,
+      );
+      if (!wsUrl) {
+        setLiveStatus("polling");
+        return;
+      }
+
+      setLiveStatus("connecting");
+      try {
+        socket = new WebSocket(wsUrl);
+        socket.onopen = () => {
+          if (isDisposed) return;
+          wsConnected = true;
+          reconnectAttempt = 0;
+          setLiveStatus("connected");
+        };
+        socket.onmessage = (event) => {
+          if (isDisposed) return;
+          try {
+            const payload = JSON.parse(String(event.data || "{}"));
+            if (payload.type === "notification_sync" || payload.type === "unread_count_updated") {
+              if (typeof payload.unread_count === "number") {
+                setUnreadCount(payload.unread_count);
+              }
+            } else if (payload.type === "notification_created" && payload.notification) {
+              const incoming = payload.notification as PlatformNotification;
+              seqRef.current += 1;
+              setLatestNotification({ notification: incoming, seq: seqRef.current });
+              if (typeof payload.unread_count === "number") {
+                setUnreadCount(payload.unread_count);
+              } else if (!incoming.is_read) {
+                setUnreadCount((prev) => prev + 1);
+              }
+            }
+          } catch {
+            // Ignore malformed socket frames.
+          }
+        };
+        socket.onclose = (event) => {
+          if (isDisposed) return;
+          wsConnected = false;
+          setLiveStatus("polling");
+          if (shouldScheduleNotificationReconnect(event.code, isDisposed)) {
+            const delay = getReconnectDelayMs(reconnectAttempt);
+            reconnectAttempt += 1;
+            reconnectTimer = setTimeout(connectWebSocket, delay);
+          }
+        };
+        socket.onerror = () => {
+          if (isDisposed) return;
+          wsConnected = false;
+          setLiveStatus("polling");
+        };
+      } catch {
+        wsConnected = false;
+        setLiveStatus("polling");
+      }
+    };
+
     void poll();
-    const intervalId = window.setInterval(poll, UNREAD_POLL_INTERVAL_MS);
+    connectWebSocket();
+
+    const intervalId = window.setInterval(() => {
+      if (!wsConnected) {
+        void poll();
+      }
+    }, UNREAD_POLL_INTERVAL_MS);
+
     const onVisibilityChange = () => {
-      if (!document.hidden) void poll();
+      if (!document.hidden && !wsConnected) {
+        void poll();
+      }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
-      cancelled = true;
+      isDisposed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (socket) socket.close();
       window.clearInterval(intervalId);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [enabled, refresh]);
 
-  return { unreadCount: enabled ? unreadCount : 0, setUnreadCount, refreshUnreadCount: refresh };
+  return {
+    unreadCount: enabled ? unreadCount : 0,
+    setUnreadCount,
+    refreshUnreadCount: refresh,
+    latestNotification: enabled ? latestNotification : null,
+    liveStatus: enabled ? liveStatus : ("polling" as NotificationLiveStatus),
+  };
 }
 
 function formatRelativeTime(iso: string): string {
@@ -76,68 +177,8 @@ function formatRelativeTime(iso: string): string {
   return new Date(iso).toLocaleDateString();
 }
 
-function getNotificationCategoryMeta(eventType: string) {
-  if (eventType.startsWith("marketplace.order.")) {
-    return {
-      icon: Package,
-      label: "ORDER",
-      badgeClass: "bg-blue-50 text-blue-700 border-blue-200",
-    };
-  }
-  if (eventType.startsWith("marketplace.shipment.")) {
-    return {
-      icon: Truck,
-      label: "SHIPMENT",
-      badgeClass: "bg-indigo-50 text-indigo-700 border-indigo-200",
-    };
-  }
-  if (eventType.startsWith("marketplace.return.")) {
-    return {
-      icon: RotateCcw,
-      label: "RETURN",
-      badgeClass: "bg-amber-50 text-amber-700 border-amber-200",
-    };
-  }
-  if (eventType.startsWith("marketplace.refund.")) {
-    return {
-      icon: CreditCard,
-      label: "REFUND",
-      badgeClass: "bg-emerald-50 text-emerald-700 border-emerald-200",
-    };
-  }
-  if (eventType.startsWith("marketplace.dispute.")) {
-    return {
-      icon: Scale,
-      label: "DISPUTE",
-      badgeClass: "bg-rose-50 text-rose-700 border-rose-200",
-    };
-  }
-  if (eventType.includes("review")) {
-    return {
-      icon: Star,
-      label: "REVIEW",
-      badgeClass: "bg-amber-50 text-amber-700 border-amber-200",
-    };
-  }
-  if (eventType.startsWith("org.")) {
-    return {
-      icon: Building2,
-      label: "TEAM",
-      badgeClass: "bg-teal-50 text-teal-700 border-teal-200",
-    };
-  }
-  if (eventType.startsWith("seller.") || eventType.startsWith("listing.") || eventType.startsWith("catalogue.")) {
-    return {
-      icon: ShieldCheck,
-      label: "STATUS",
-      badgeClass: "bg-purple-50 text-purple-700 border-purple-200",
-    };
-  }
-  return {
-    icon: Bell,
-    label: "NOTICE",
-    badgeClass: "bg-slate-50 text-slate-700 border-slate-200",
-  };
+export function getNotificationCategoryMeta(eventType: string) {
+  return resolveNotificationCategoryMeta(eventType);
 }
 
 interface NotificationDrawerProps {
@@ -146,7 +187,13 @@ interface NotificationDrawerProps {
   /** Called after read-state changes so the TopBar badge stays in sync. */
   onUnreadCountChange: () => void;
   /** Navigates within the single-page platform shell (links of the form /platform?tab=...). */
-  onNavigateTab: (tab: string) => void;
+  onNavigateTab: (tab: string, itemData?: PlatformItemData) => void;
+  /** Switches active role (only to an already-held role) before navigating. */
+  onSwitchRoleAndNavigate?: (targetRole: string, tab: string, itemData?: PlatformItemData) => Promise<boolean>;
+  /** Real-time incoming notification event from WebSocket subscription. */
+  latestNotification?: { notification: PlatformNotification; seq: number } | null;
+  /** Current real-time connection status. */
+  liveStatus?: NotificationLiveStatus;
 }
 
 export default function NotificationDrawer(props: NotificationDrawerProps) {
@@ -155,15 +202,41 @@ export default function NotificationDrawer(props: NotificationDrawerProps) {
   return <NotificationDrawerPanel {...props} />;
 }
 
-function NotificationDrawerPanel({ onClose, onUnreadCountChange, onNavigateTab }: NotificationDrawerProps) {
-  const router = useRouter();
+function NotificationDrawerPanel({
+  onClose,
+  onUnreadCountChange,
+  onNavigateTab,
+  onSwitchRoleAndNavigate,
+  latestNotification,
+  liveStatus = "polling",
+}: NotificationDrawerProps) {
+  const { user, switchRole } = useAuth();
   const [notifications, setNotifications] = useState<PlatformNotification[]>([]);
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [nextPage, setNextPage] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [markingAll, setMarkingAll] = useState(false);
+  const handledSeqRef = useRef<number>(latestNotification?.seq || 0);
+
+  useEffect(() => {
+    if (!latestNotification || latestNotification.seq <= handledSeqRef.current) return;
+    handledSeqRef.current = latestNotification.seq;
+    const incoming = latestNotification.notification;
+    queueMicrotask(() => {
+      setNotifications((prev) => mergeIncomingNotification(prev, incoming, { unreadOnly }));
+    });
+  }, [latestNotification, unreadOnly]);
   const [error, setError] = useState<string | null>(null);
+  const [navigationNotice, setNavigationNotice] = useState<string | null>(null);
+  const [roleSwitchPrompt, setRoleSwitchPrompt] = useState<{
+    targetRole: string;
+    tab: string;
+    tabLabel: string;
+    itemData?: PlatformItemData;
+    reason: string;
+  } | null>(null);
+  const [switchingRole, setSwitchingRole] = useState(false);
   const requestIdRef = useRef(0);
 
   const fetchPage = useCallback(async (page: number, unreadFilter: boolean) => {
@@ -249,16 +322,61 @@ function NotificationDrawerPanel({ onClose, onUnreadCountChange, onNavigateTab }
   };
 
   const openNotification = async (notification: PlatformNotification) => {
+    setNavigationNotice(null);
+    setRoleSwitchPrompt(null);
     await markRead(notification);
-    if (!notification.link) return;
-    const url = new URL(notification.link, window.location.origin);
-    const tab = url.searchParams.get("tab");
-    if (url.origin === window.location.origin && url.pathname === "/platform" && tab) {
-      onNavigateTab(tab);
+
+    const currentOrigin =
+      typeof window !== "undefined" ? window.location.origin : "http://driverxtra.local";
+    const activeRole = user?.activeRole || (user?.rawRoles && user.rawRoles[0]) || "BUYER";
+    const resolution = resolveNotificationNavigation(notification, activeRole, user, currentOrigin);
+
+    if (resolution.kind === "navigate") {
+      onNavigateTab(resolution.tab, resolution.itemData);
       onClose();
-    } else if (url.origin === window.location.origin) {
-      onClose();
-      router.push(`${url.pathname}${url.search}`);
+      return;
+    }
+
+    if (resolution.kind === "switch_role") {
+      setRoleSwitchPrompt({
+        targetRole: resolution.targetRole,
+        tab: resolution.tab,
+        tabLabel: resolution.tabLabel,
+        itemData: resolution.itemData,
+        reason: resolution.reason,
+      });
+      return;
+    }
+
+    setNavigationNotice(resolution.reason);
+  };
+
+  const handleConfirmRoleSwitch = async () => {
+    if (!roleSwitchPrompt) return;
+    setSwitchingRole(true);
+    setNavigationNotice(null);
+    try {
+      const ok = onSwitchRoleAndNavigate
+        ? await onSwitchRoleAndNavigate(
+            roleSwitchPrompt.targetRole,
+            roleSwitchPrompt.tab,
+            roleSwitchPrompt.itemData,
+          )
+        : await (async () => {
+            const switched = await switchRole(roleSwitchPrompt.targetRole);
+            if (switched) {
+              onNavigateTab(roleSwitchPrompt.tab, roleSwitchPrompt.itemData);
+            }
+            return switched;
+          })();
+      if (ok) {
+        setRoleSwitchPrompt(null);
+        onClose();
+      } else {
+        setNavigationNotice(`Failed to switch to ${roleSwitchPrompt.targetRole} role.`);
+      }
+    } finally {
+      setSwitchingRole(false);
     }
   };
 
@@ -277,11 +395,39 @@ function NotificationDrawerPanel({ onClose, onUnreadCountChange, onNavigateTab }
               <Bell className="w-4 h-4" />
             </div>
             <div>
-              <h4 className="text-sm font-black text-slate-950">Notifications</h4>
+              <h4 className="text-sm font-black text-slate-950 flex items-center gap-2">
+                <span>Notifications</span>
+                <span
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-bold ${
+                    liveStatus === "connected"
+                      ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                      : "bg-slate-100 text-slate-500 border border-slate-200"
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      liveStatus === "connected" ? "bg-emerald-500" : "bg-slate-400"
+                    }`}
+                  />
+                  {liveStatus === "connected" ? "Live" : "Sync"}
+                </span>
+              </h4>
               <p className="text-[10px] text-slate-400">Platform workflow updates</p>
             </div>
           </div>
-          <div className="flex items-center gap-2 sm:gap-3">
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                onNavigateTab("profile");
+                onClose();
+              }}
+              className="w-7 h-7 rounded-lg hover:bg-slate-100 text-slate-500 hover:text-slate-900 flex items-center justify-center transition-colors"
+              title="Notification preferences"
+              aria-label="Notification preferences"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+            </button>
             <button
               onClick={markAllRead}
               disabled={!hasUnread || markingAll}
@@ -323,6 +469,44 @@ function NotificationDrawerPanel({ onClose, onUnreadCountChange, onNavigateTab }
 
         {/* Notifications Scrollable List */}
         <div className="flex-1 overflow-y-auto mt-3 space-y-2.5 text-xs pr-1">
+          {roleSwitchPrompt && (
+            <div className="p-3 bg-indigo-50 rounded-xl border border-indigo-200 text-indigo-950 space-y-2">
+              <p className="font-bold text-[11px]">{roleSwitchPrompt.reason}</p>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={switchingRole}
+                  onClick={() => void handleConfirmRoleSwitch()}
+                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold text-[11px] transition-colors"
+                >
+                  {switchingRole ? "Switching..." : `Switch to ${roleSwitchPrompt.targetRole} & Open`}
+                </button>
+                <button
+                  type="button"
+                  disabled={switchingRole}
+                  onClick={() => setRoleSwitchPrompt(null)}
+                  className="px-2.5 py-1.5 rounded-lg bg-white border border-indigo-200 text-indigo-800 font-bold text-[11px] hover:bg-indigo-100/60"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {navigationNotice && (
+            <div className="p-3 bg-amber-50 rounded-xl border border-amber-200 text-amber-900 flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+              <div className="flex-1 text-[11px] font-medium">{navigationNotice}</div>
+              <button
+                type="button"
+                onClick={() => setNavigationNotice(null)}
+                className="text-amber-700 hover:text-amber-950 font-bold text-[11px]"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {error && (
             <div className="p-3 bg-rose-50 rounded-xl border border-rose-200 text-rose-800 flex items-start gap-2">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -356,14 +540,23 @@ function NotificationDrawerPanel({ onClose, onUnreadCountChange, onNavigateTab }
             notifications.map((n) => {
               const meta = getNotificationCategoryMeta(n.event_type);
               const CategoryIcon = meta.icon;
+              const currentOrigin =
+                typeof window !== "undefined" ? window.location.origin : "http://driverxtra.local";
+              const isNavigable = hasNavigableNotificationLink(n, currentOrigin);
               return (
                 <div
                   key={n.id}
-                  onClick={() => openNotification(n)}
-                  className={`group relative w-full text-left p-3 rounded-xl border transition-all cursor-pointer ${
+                  onClick={isNavigable ? () => openNotification(n) : undefined}
+                  className={`group relative w-full text-left p-3 rounded-xl border transition-all ${
+                    isNavigable ? "cursor-pointer " : ""
+                  }${
                     n.is_read
-                      ? "bg-white border-slate-200 hover:border-slate-300 hover:bg-slate-50/70"
-                      : "bg-amber-50/80 border-amber-200 hover:bg-amber-100/70 shadow-sm"
+                      ? isNavigable
+                        ? "bg-white border-slate-200 hover:border-slate-300 hover:bg-slate-50/70"
+                        : "bg-white border-slate-200"
+                      : isNavigable
+                      ? "bg-amber-50/80 border-amber-200 hover:bg-amber-100/70 shadow-sm"
+                      : "bg-amber-50/80 border-amber-200 shadow-sm"
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
@@ -402,6 +595,24 @@ function NotificationDrawerPanel({ onClose, onUnreadCountChange, onNavigateTab }
                     <p className="text-slate-600 text-[11px] mt-1.5 pl-7 leading-relaxed line-clamp-2">
                       {n.message}
                     </p>
+                  )}
+
+                  {!isNavigable && (
+                    <div className="mt-1.5 pl-7 flex items-center gap-2">
+                      <span className="text-[10px] font-medium text-slate-400">Informational update</span>
+                      {!n.is_read && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void markRead(n);
+                          }}
+                          className="text-[10px] font-bold text-amber-700 hover:text-amber-900 underline"
+                        >
+                          Mark read
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               );

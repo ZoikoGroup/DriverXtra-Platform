@@ -14,6 +14,9 @@ import {
   WorkOrderDetail,
   WorkOrderTaskItem,
   WorkshopTechnicianMember,
+  WorkshopTeamMember,
+  WorkshopTeamSummary,
+  WorkshopEligibleUserLookup,
   ChangeOrder,
   WorkshopSettlementSummaryMetrics,
   WorkshopWorkOrderSettlementItem,
@@ -21,6 +24,12 @@ import {
   WorkOrderSettlementDetail,
   WorkOrderInvoice,
 } from "@/lib/api/client";
+import {
+  filterAssignableTechnicians,
+  filterWorkshopTeamMembers,
+  isLeadTechnicianReassignmentRecommended,
+} from "@/lib/workshop-team-helpers";
+import { WorkshopChatModal } from "./WorkshopChatModal";
 import {
   Wrench,
   AlertCircle,
@@ -48,6 +57,11 @@ import {
   CheckSquare,
   PackageCheck,
   UserCheck,
+  Users,
+  UserPlus,
+  UserX,
+  Mail,
+  MessageSquare,
   PlayCircle,
   PauseCircle,
   ChevronRight,
@@ -85,15 +99,29 @@ const DAY_NAMES = [
 ];
 
 interface WorkshopLandingViewProps {
-  initialTab?: "bookings" | "work_orders" | "services" | "hours" | "profile" | "settlements";
+  initialTab?: "bookings" | "work_orders" | "services" | "hours" | "profile" | "settlements" | "team";
+  initialBookingId?: string;
+  initialWorkOrderId?: string;
+  initialOpenChat?: boolean;
 }
 
-export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewProps = {}) {
+export default function WorkshopLandingView({
+  initialTab,
+  initialBookingId,
+  initialWorkOrderId,
+  initialOpenChat,
+}: WorkshopLandingViewProps = {}) {
   const { user } = useAuth();
 
   // Active sub-tab in console
-  const [activeTab, setActiveTab] = useState<"bookings" | "work_orders" | "services" | "hours" | "profile" | "settlements">(initialTab || "bookings");
+  const [activeTab, setActiveTab] = useState<"bookings" | "work_orders" | "services" | "hours" | "profile" | "settlements" | "team">(
+    initialTab || (initialWorkOrderId ? "work_orders" : initialBookingId ? "bookings" : "bookings"),
+  );
   const [prevInitialTab, setPrevInitialTab] = useState(initialTab);
+  const [focusedBookingId, setFocusedBookingId] = useState<string | null>(initialBookingId || null);
+  const [chatModalOpen, setChatModalOpen] = useState(false);
+  const [targetBookingForChat, setTargetBookingForChat] = useState<WorkshopBooking | null>(null);
+  const [deepLinkNotice, setDeepLinkNotice] = useState<string | null>(null);
 
   if (initialTab !== prevInitialTab) {
     setPrevInitialTab(initialTab);
@@ -181,6 +209,26 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
   const [newPartQty, setNewPartQty] = useState("1");
   const [newPartUnitCost, setNewPartUnitCost] = useState("0.00");
   const [newPartLoading, setNewPartLoading] = useState(false);
+
+  // Workshop Team Management State
+  const [teamMembers, setTeamMembers] = useState<WorkshopTeamMember[]>([]);
+  const [teamSummary, setTeamSummary] = useState<WorkshopTeamSummary | null>(null);
+  const [teamLoading, setTeamLoading] = useState(false);
+  const [teamError, setTeamError] = useState<string | null>(null);
+  const [teamSuccess, setTeamSuccess] = useState<string | null>(null);
+  const [teamStatusFilter, setTeamStatusFilter] = useState<"ALL" | "ACTIVE" | "INACTIVE">("ALL");
+  const [teamRoleFilter, setTeamRoleFilter] = useState<string>("ALL");
+  const [teamSearchQuery, setTeamSearchQuery] = useState("");
+  const [techLookupEmail, setTechLookupEmail] = useState("");
+  const [techLookupLoading, setTechLookupLoading] = useState(false);
+  const [techLookupError, setTechLookupError] = useState<string | null>(null);
+  const [techLookupResult, setTechLookupResult] = useState<WorkshopEligibleUserLookup | null>(null);
+  const [techAddLoading, setTechAddLoading] = useState(false);
+  const [selectedTeamMember, setSelectedTeamMember] = useState<WorkshopTeamMember | null>(null);
+  const [teamDetailLoading, setTeamDetailLoading] = useState(false);
+  const [deactivateConfirmMember, setDeactivateConfirmMember] = useState<WorkshopTeamMember | null>(null);
+  const [deactivateReason, setDeactivateReason] = useState("");
+  const [teamMutationLoading, setTeamMutationLoading] = useState(false);
 
   // Change Orders in Work Order
   const [changeOrders, setChangeOrders] = useState<ChangeOrder[]>([]);
@@ -275,24 +323,94 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
   const [profileSaving, setProfileSaving] = useState(false);
   const [hoursSaving, setHoursSaving] = useState(false);
 
-  // Role permissions
+  // Role permissions (aligned with backend workshops/permissions.py)
   const activeRole = user?.activeRole || (user?.rawRoles && user?.rawRoles[0]) || "BUYER";
   const orgs = user?.organisations || [];
-  const isPlatformAdmin = activeRole === "ADMIN" || Boolean(user?.is_superuser || user?.rawRoles?.includes("ADMIN"));
-  const isPlatformStaff = !isPlatformAdmin && (activeRole === "STAFF" || Boolean(user?.is_staff || user?.rawRoles?.includes("STAFF")));
-  const isWorkshopOrgOwnerOrAdmin = orgs.some(
-    (o) => o.organisation_type === "WORKSHOP" && (o.role === "OWNER" || o.role === "ADMIN")
-  );
-  const isTechnicianOrStaffMember = orgs.some(
-    (o) => o.organisation_type === "WORKSHOP" && (o.role === "TECHNICIAN" || o.role === "MEMBER" || o.role === "STAFF")
-  ) && !isWorkshopOrgOwnerOrAdmin;
+  const permissionsList = user?.permissions || [];
 
-  // Settings management (profile, operating hours, catalog services) requires Owner or Admin
-  const canManageSettings =
+  const isPlatformAdmin =
+    activeRole === "ADMIN" &&
+    Boolean(user?.is_superuser || user?.rawRoles?.includes("ADMIN"));
+  const hasWorkshopOversight =
+    activeRole === "STAFF" &&
+    Boolean(user?.is_staff || user?.rawRoles?.includes("STAFF")) &&
+    permissionsList.includes("workshop.oversight");
+
+  const workshopOrgs = orgs.filter((o) => o.organisation_type === "WORKSHOP");
+  const matchedProfileOrg = profile?.organisation_id
+    ? workshopOrgs.find((o) => o.organisation_id === profile.organisation_id)
+    : undefined;
+  const effectiveWorkshopOrg = matchedProfileOrg || workshopOrgs[0];
+  const workshopOrgRole = effectiveWorkshopOrg?.role || null;
+  const isWorkshopContext =
+    activeRole === "WORKSHOP" ||
+    (!user?.activeRole && Boolean(user?.rawRoles?.includes("WORKSHOP")));
+
+  const isWorkshopOrgOwnerOrAdmin =
+    isWorkshopContext &&
+    (workshopOrgRole === "OWNER" || workshopOrgRole === "ADMIN");
+  const isWorkshopTechnician =
+    isWorkshopContext &&
+    workshopOrgRole === "TECHNICIAN" &&
+    !isWorkshopOrgOwnerOrAdmin;
+  const isWorkshopAnalyst =
+    isWorkshopContext &&
+    workshopOrgRole === "ANALYST" &&
+    !isWorkshopOrgOwnerOrAdmin;
+  const isWorkshopMemberOnly =
+    isWorkshopContext &&
+    workshopOrgRole === "MEMBER" &&
+    !isWorkshopOrgOwnerOrAdmin;
+  const isTechnicianOrStaffMember =
+    isWorkshopContext &&
+    (workshopOrgRole === "TECHNICIAN" || workshopOrgRole === "MEMBER" || workshopOrgRole === "ANALYST") &&
+    !isWorkshopOrgOwnerOrAdmin;
+
+  const isWorkshopManager =
     isPlatformAdmin ||
-    isPlatformStaff ||
+    hasWorkshopOversight ||
     isWorkshopOrgOwnerOrAdmin ||
-    (!isTechnicianOrStaffMember && (activeRole === "WORKSHOP" || Boolean(user?.rawRoles?.includes("WORKSHOP"))));
+    (isWorkshopContext && workshopOrgs.length === 0 && !isTechnicianOrStaffMember);
+
+  // Explicit capability gates
+  const canManageSettings = isWorkshopManager;
+  const canManageBookings = isWorkshopManager;
+  const canManageQuotations = isWorkshopManager;
+  const canAccessSettlements = isWorkshopManager;
+  const canAssignTechnicians = isWorkshopManager;
+  const canManageTeam = isWorkshopManager;
+  const canManageTasksStructure = isWorkshopManager;
+  const canDeleteParts = isWorkshopManager;
+  const canManageChangeOrders = isWorkshopManager;
+  const canInspectAndCompleteWorkOrder = isWorkshopManager;
+  const canViewBookingsAndWorkOrders =
+    isWorkshopManager || isWorkshopTechnician || isWorkshopAnalyst;
+  const canExecuteWorkOrders = isWorkshopManager || isWorkshopTechnician;
+
+  const effectiveTab =
+    !canViewBookingsAndWorkOrders &&
+      (activeTab === "bookings" || activeTab === "work_orders" || activeTab === "settlements" || activeTab === "team")
+      ? "services"
+      : !canAccessSettlements && activeTab === "settlements"
+        ? "bookings"
+        : !canManageTeam && activeTab === "team"
+          ? "bookings"
+          : activeTab;
+
+  const assignableTechnicians = useMemo(
+    () => filterAssignableTechnicians(technicians),
+    [technicians]
+  );
+
+  const filteredTeamMembers = useMemo(
+    () =>
+      filterWorkshopTeamMembers(teamMembers, {
+        search: teamSearchQuery,
+        statusFilter: teamStatusFilter,
+        roleFilter: teamRoleFilter,
+      }),
+    [teamMembers, teamSearchQuery, teamStatusFilter, teamRoleFilter]
+  );
 
   // Platform tax collection authorization
   const canCollectTax = Boolean(profile?.can_collect_tax);
@@ -322,9 +440,15 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
       const [catsData, svcsData, bksData, woData, techsData] = await Promise.all([
         api.workshops.getCategories().catch(() => []),
         api.workshops.manageServices.list().catch(() => []),
-        api.workshops.manageBookings.list().catch(() => ({ results: [], count: 0 })),
-        api.workshops.manageWorkOrders.list().catch(() => ({ results: [], count: 0 })),
-        api.workshops.manageTechnicians.list().catch(() => []),
+        canViewBookingsAndWorkOrders
+          ? api.workshops.manageBookings.list().catch(() => ({ results: [], count: 0 }))
+          : Promise.resolve({ results: [], count: 0 }),
+        canViewBookingsAndWorkOrders
+          ? api.workshops.manageWorkOrders.list().catch(() => ({ results: [], count: 0 }))
+          : Promise.resolve({ results: [], count: 0 }),
+        canAssignTechnicians || isWorkshopAnalyst
+          ? api.workshops.manageTechnicians.list().catch(() => [])
+          : Promise.resolve([]),
       ]);
 
       setProfileError(profErr);
@@ -385,9 +509,15 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
       }),
       api.workshops.getCategories().catch(() => []),
       api.workshops.manageServices.list().catch(() => []),
-      api.workshops.manageBookings.list().catch(() => ({ results: [], count: 0 })),
-      api.workshops.manageWorkOrders.list().catch(() => ({ results: [], count: 0 })),
-      api.workshops.manageTechnicians.list().catch(() => []),
+      canViewBookingsAndWorkOrders
+        ? api.workshops.manageBookings.list().catch(() => ({ results: [], count: 0 }))
+        : Promise.resolve({ results: [], count: 0 }),
+      canViewBookingsAndWorkOrders
+        ? api.workshops.manageWorkOrders.list().catch(() => ({ results: [], count: 0 }))
+        : Promise.resolve({ results: [], count: 0 }),
+      canAssignTechnicians || isWorkshopAnalyst
+        ? api.workshops.manageTechnicians.list().catch(() => [])
+        : Promise.resolve([]),
       api.workshops.manageHours.get().catch(() => []),
     ])
       .then(([profData, catsData, svcsData, bksData, woData, techsData, hoursData]) => {
@@ -441,7 +571,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
     return () => {
       ignore = true;
     };
-  }, [user?.email]);
+  }, [canViewBookingsAndWorkOrders, canAssignTechnicians, isWorkshopAnalyst, user?.email]);
 
   // Settlements & Invoices Data Fetchers
   const loadSettlements = useCallback(async () => {
@@ -484,7 +614,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
   }, [invoicesPage, invoicesFilter, invoicesSearch]);
 
   useEffect(() => {
-    if (activeTab !== "settlements") return;
+    if (effectiveTab !== "settlements" || !canAccessSettlements) return;
     let ignore = false;
     queueMicrotask(() => {
       if (ignore) return;
@@ -497,7 +627,166 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
     return () => {
       ignore = true;
     };
-  }, [activeTab, settlementSubTab, loadSettlements, loadInvoices]);
+  }, [effectiveTab, canAccessSettlements, settlementSubTab, loadSettlements, loadInvoices]);
+
+  const loadTeamMembers = useCallback(async () => {
+    if (!canManageTeam) return;
+    setTeamLoading(true);
+    setTeamError(null);
+    try {
+      const data = await api.workshops.manageTeam.list();
+      setTeamMembers(data.results || []);
+      setTeamSummary(data.summary || null);
+    } catch (err: unknown) {
+      setTeamError(getErrorMessage(err, "Failed to load workshop team members."));
+    } finally {
+      setTeamLoading(false);
+    }
+  }, [canManageTeam]);
+
+  const refreshAssignableTechnicians = useCallback(async () => {
+    try {
+      const techs = await api.workshops.manageTechnicians.list();
+      setTechnicians(techs || []);
+    } catch {
+      // Leave existing technician list intact if background refresh fails
+    }
+  }, []);
+
+  useEffect(() => {
+    if (effectiveTab !== "team" || !canManageTeam) return;
+    let ignore = false;
+    queueMicrotask(() => {
+      if (ignore) return;
+      void loadTeamMembers();
+    });
+    return () => {
+      ignore = true;
+    };
+  }, [effectiveTab, canManageTeam, loadTeamMembers]);
+
+  const handleLookupTechnicianUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = techLookupEmail.trim().toLowerCase();
+    if (!cleaned) {
+      setTechLookupError("Please enter a registered user email address.");
+      return;
+    }
+    setTechLookupLoading(true);
+    setTechLookupError(null);
+    setTechLookupResult(null);
+    setTeamSuccess(null);
+    try {
+      const res = await api.workshops.manageTeam.searchEligibleUser(cleaned);
+      setTechLookupResult(res.user);
+    } catch (err: unknown) {
+      setTechLookupError(getErrorMessage(err, "Unable to find a registered user with that email address."));
+    } finally {
+      setTechLookupLoading(false);
+    }
+  };
+
+  const handleAddTechnician = async (emailToAdd?: string) => {
+    const email = (emailToAdd || techLookupResult?.email || techLookupEmail).trim().toLowerCase();
+    if (!email) {
+      setTechLookupError("User email is required.");
+      return;
+    }
+    setTechAddLoading(true);
+    setTechLookupError(null);
+    setTeamError(null);
+    setTeamSuccess(null);
+    try {
+      const res = await api.workshops.manageTeam.addTechnician({ email });
+      setTeamSuccess(res.message || `Technician ${email} added to workshop team.`);
+      showToast(res.message || `Technician ${email} added.`);
+      setTechLookupEmail("");
+      setTechLookupResult(null);
+      await Promise.all([
+        loadTeamMembers(),
+        refreshAssignableTechnicians(),
+        api.workshops.manageWorkOrders
+          .list()
+          .then((d) => setWorkOrders(d?.results || []))
+          .catch(() => { }),
+      ]);
+    } catch (err: unknown) {
+      setTechLookupError(getErrorMessage(err, "Failed to add technician to workshop team."));
+    } finally {
+      setTechAddLoading(false);
+    }
+  };
+
+  const handleOpenTeamMemberDetail = async (member: WorkshopTeamMember) => {
+    setSelectedTeamMember(member);
+    setTeamDetailLoading(true);
+    try {
+      const fresh = await api.workshops.manageTeam.get(member.id);
+      setSelectedTeamMember(fresh);
+    } catch (err: unknown) {
+      setTeamError(getErrorMessage(err, "Failed to load team member details."));
+    } finally {
+      setTeamDetailLoading(false);
+    }
+  };
+
+  const handleActivateTechnician = async (member: WorkshopTeamMember) => {
+    setTeamMutationLoading(true);
+    setTeamError(null);
+    setTeamSuccess(null);
+    try {
+      const res = await api.workshops.manageTeam.activate(member.id);
+      setTeamSuccess(res.message || `Technician ${member.email} activated.`);
+      showToast(res.message || `Technician ${member.email} activated.`);
+      if (selectedTeamMember && selectedTeamMember.id === member.id) {
+        setSelectedTeamMember(res.member);
+      }
+      await Promise.all([
+        loadTeamMembers(),
+        refreshAssignableTechnicians(),
+        api.workshops.manageWorkOrders
+          .list()
+          .then((d) => setWorkOrders(d?.results || []))
+          .catch(() => { }),
+      ]);
+    } catch (err: unknown) {
+      setTeamError(getErrorMessage(err, "Failed to activate technician membership."));
+    } finally {
+      setTeamMutationLoading(false);
+    }
+  };
+
+  const handleConfirmDeactivateTechnician = async () => {
+    if (!deactivateConfirmMember) return;
+    setTeamMutationLoading(true);
+    setTeamError(null);
+    setTeamSuccess(null);
+    try {
+      const res = await api.workshops.manageTeam.deactivate(
+        deactivateConfirmMember.id,
+        deactivateReason.trim()
+      );
+      setTeamSuccess(res.message || `Technician ${deactivateConfirmMember.email} deactivated.`);
+      showToast(res.message || `Technician ${deactivateConfirmMember.email} deactivated.`);
+      if (selectedTeamMember && selectedTeamMember.id === deactivateConfirmMember.id) {
+        setSelectedTeamMember(res.member);
+      }
+      setDeactivateConfirmMember(null);
+      setDeactivateReason("");
+      await Promise.all([
+        loadTeamMembers(),
+        refreshAssignableTechnicians(),
+        api.workshops.manageWorkOrders
+          .list()
+          .then((d) => setWorkOrders(d?.results || []))
+          .catch(() => { }),
+      ]);
+    } catch (err: unknown) {
+      setTeamError(getErrorMessage(err, "Failed to deactivate technician membership."));
+    } finally {
+      setTeamMutationLoading(false);
+    }
+  };
 
   const openSettlementDetail = async (workOrderId: string) => {
     setSelectedSettlementWorkOrderId(workOrderId);
@@ -563,6 +852,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
         const userFullName = user?.fullName?.toLowerCase() || "";
         const matchesTech =
           (wo.lead_technician && user?.id && wo.lead_technician === user.id) ||
+          Boolean(user?.id && wo.assigned_technician_ids?.includes(user.id)) ||
           (wo.lead_technician_name && (
             (userEmail && wo.lead_technician_name.toLowerCase().includes(userEmail)) ||
             (userFullName && wo.lead_technician_name.toLowerCase().includes(userFullName))
@@ -608,6 +898,41 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
       setWorkOrderDetailLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (loading || !canViewBookingsAndWorkOrders) return;
+    if (!initialBookingId && !initialWorkOrderId) return;
+
+    queueMicrotask(() => {
+      if (initialWorkOrderId) {
+        setActiveTab("work_orders");
+        const exists = workOrders.some((w) => w.id === initialWorkOrderId);
+        if (exists) {
+          setDeepLinkNotice(null);
+          void handleOpenWorkOrder(initialWorkOrderId);
+        } else {
+          setDeepLinkNotice("The referenced Work Order could not be found in this workshop.");
+        }
+        return;
+      }
+
+      if (initialBookingId) {
+        setActiveTab("bookings");
+        const match = bookings.find((b) => b.id === initialBookingId);
+        if (match) {
+          setFocusedBookingId(match.id);
+          setDeepLinkNotice(null);
+          if (initialOpenChat) {
+            setTargetBookingForChat(match);
+            setChatModalOpen(true);
+          }
+        } else {
+          setDeepLinkNotice("The referenced booking could not be found in this workshop.");
+        }
+      }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, canViewBookingsAndWorkOrders, initialBookingId, initialWorkOrderId, initialOpenChat, bookings, workOrders]);
 
   const handleRefreshSelectedWorkOrder = async () => {
     if (!selectedWorkOrder) return;
@@ -682,8 +1007,8 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
       task.status === "PENDING"
         ? "IN_PROGRESS"
         : task.status === "IN_PROGRESS"
-        ? "COMPLETED"
-        : "PENDING";
+          ? "COMPLETED"
+          : "PENDING";
 
     try {
       await api.workshops.manageWorkOrders.updateTask(selectedWorkOrder.id, task.id, {
@@ -851,7 +1176,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
     }
   };
 
-    const handleDeletePartUsage = async (partId: string) => {
+  const handleDeletePartUsage = async (partId: string) => {
     if (!selectedWorkOrder) return;
     if (!confirm("Are you sure you want to remove this part usage record?")) return;
     try {
@@ -1293,17 +1618,33 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
         </div>
       )}
 
-      {/* Role / Tech Access Notice */}
+      {/* Role / Access Notice */}
       {!canManageSettings && (
         <div className="bg-sky-50 border border-sky-200 rounded-2xl p-4 flex items-center justify-between text-xs text-sky-900">
           <div className="flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-sky-600" />
+            <ShieldCheck className="w-4 h-4 text-sky-600 shrink-0" />
             <span>
-              <strong>Technician Mode:</strong> You have permissions for bookings, appointments and quotes. Workshop profile and bay settings are managed by Workshop Owners & Admins.
+              {isWorkshopTechnician ? (
+                <>
+                  <strong>Technician Mode:</strong> You can view bookings and execute your assigned work orders (update task progress/labour, record spare parts, and submit jobs for quality check). Quotes, technician assignments, change orders, settlements, and workshop settings require Owner/Admin permissions.
+                </>
+              ) : isWorkshopAnalyst ? (
+                <>
+                  <strong>Analyst Mode (Read-Only):</strong> You have read-only visibility across workshop bookings, work orders, services, and operating hours. Financial settlements and operational mutations require Owner/Admin permissions.
+                </>
+              ) : isWorkshopMemberOnly ? (
+                <>
+                  <strong>Member Mode (Read-Only):</strong> You have read-only access to workshop services, operating hours, and profile details.
+                </>
+              ) : (
+                <>
+                  <strong>Read-Only / Restricted Mode:</strong> Switch into an authorized WORKSHOP Owner, Admin, or Technician context to manage workshop operations.
+                </>
+              )}
             </span>
           </div>
-          <span className="px-2 py-0.5 rounded bg-sky-100 text-sky-800 font-bold uppercase text-[10px]">
-            Role: {activeRole}
+          <span className="px-2 py-0.5 rounded bg-sky-100 text-sky-800 font-bold uppercase text-[10px] shrink-0">
+            Role: {workshopOrgRole || activeRole}
           </span>
         </div>
       )}
@@ -1345,6 +1686,18 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
         </div>
       </div>
 
+      {deepLinkNotice && (
+        <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>{deepLinkNotice}</span>
+          </div>
+          <button type="button" onClick={() => setDeepLinkNotice(null)} className="text-amber-700 hover:text-amber-950 font-bold">
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {profileError && (
         <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex items-start gap-3">
           <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
@@ -1360,95 +1713,108 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
 
       {/* Console Tab Navigation */}
       <div className="flex items-center gap-2 border-b border-slate-200 pb-2 overflow-x-auto">
-        <button
-          onClick={() => setActiveTab("bookings")}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${
-            activeTab === "bookings"
+        {canViewBookingsAndWorkOrders && (
+          <button
+            onClick={() => setActiveTab("bookings")}
+            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${effectiveTab === "bookings"
               ? "bg-purple-600 text-white shadow-sm"
               : "bg-white text-slate-600 hover:bg-slate-100 border border-slate-200"
-          }`}
-        >
-          <CalendarCheck2 className="w-4 h-4" />
-          <span>Bookings & Appointments</span>
-          <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
-            activeTab === "bookings" ? "bg-purple-700 text-purple-100" : "bg-slate-200 text-slate-700"
-          }`}>
-            {bookings.length}
-          </span>
-        </button>
+              }`}
+          >
+            <CalendarCheck2 className="w-4 h-4" />
+            <span>Bookings & Appointments</span>
+            <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${effectiveTab === "bookings" ? "bg-purple-700 text-purple-100" : "bg-slate-200 text-slate-700"
+              }`}>
+              {bookings.length}
+            </span>
+          </button>
+        )}
 
-        <button
-          onClick={() => setActiveTab("work_orders")}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${
-            activeTab === "work_orders"
+        {canViewBookingsAndWorkOrders && (
+          <button
+            onClick={() => setActiveTab("work_orders")}
+            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${effectiveTab === "work_orders"
               ? "bg-purple-600 text-white shadow-sm"
               : "bg-white text-slate-600 hover:bg-slate-100 border border-slate-200"
-          }`}
-        >
-          <ClipboardList className="w-4 h-4" />
-          <span>Work Orders</span>
-          <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
-            activeTab === "work_orders" ? "bg-purple-700 text-purple-100" : "bg-slate-200 text-slate-700"
-          }`}>
-            {workOrders.filter((w) => w.status !== "COMPLETED" && w.status !== "CANCELLED").length} active
-          </span>
-        </button>
+              }`}
+          >
+            <ClipboardList className="w-4 h-4" />
+            <span>Work Orders</span>
+            <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${effectiveTab === "work_orders" ? "bg-purple-700 text-purple-100" : "bg-slate-200 text-slate-700"
+              }`}>
+              {workOrders.filter((w) => w.status !== "COMPLETED" && w.status !== "CANCELLED").length} active
+            </span>
+          </button>
+        )}
 
         <button
           onClick={() => setActiveTab("services")}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${
-            activeTab === "services"
-              ? "bg-purple-600 text-white shadow-sm"
-              : "bg-white text-slate-600 hover:bg-slate-100 border border-slate-200"
-          }`}
+          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${effectiveTab === "services"
+            ? "bg-purple-600 text-white shadow-sm"
+            : "bg-white text-slate-600 hover:bg-slate-100 border border-slate-200"
+            }`}
         >
           <Layers className="w-4 h-4" />
           <span>Services & Price Book</span>
-          <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
-            activeTab === "services" ? "bg-purple-700 text-purple-100" : "bg-slate-200 text-slate-700"
-          }`}>
+          <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${effectiveTab === "services" ? "bg-purple-700 text-purple-100" : "bg-slate-200 text-slate-700"
+            }`}>
             {services.length}
           </span>
         </button>
 
         <button
           onClick={() => setActiveTab("hours")}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${
-            activeTab === "hours"
-              ? "bg-purple-600 text-white shadow-sm"
-              : "bg-white text-slate-600 hover:bg-slate-100 border border-slate-200"
-          }`}
+          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${effectiveTab === "hours"
+            ? "bg-purple-600 text-white shadow-sm"
+            : "bg-white text-slate-600 hover:bg-slate-100 border border-slate-200"
+            }`}
         >
           <Clock className="w-4 h-4" />
           <span>Operating Hours & Bays</span>
         </button>
 
-        <button
-          onClick={() => setActiveTab("settlements")}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${
-            activeTab === "settlements"
+        {canAccessSettlements && (
+          <button
+            onClick={() => setActiveTab("settlements")}
+            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${effectiveTab === "settlements"
               ? "bg-purple-600 text-white shadow-sm"
               : "bg-white text-slate-600 hover:bg-slate-100 border border-slate-200"
-          }`}
-        >
-          <Receipt className="w-4 h-4" />
-          <span>Settlements & Invoices</span>
-          {settlementsSummary && (
-            <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
-              activeTab === "settlements" ? "bg-purple-700 text-purple-100" : "bg-slate-200 text-slate-700"
-            }`}>
-              {settlementsSummary.total_work_orders_count}
+              }`}
+          >
+            <Receipt className="w-4 h-4" />
+            <span>Settlements & Invoices</span>
+            {settlementsSummary && (
+              <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${effectiveTab === "settlements" ? "bg-purple-700 text-purple-100" : "bg-slate-200 text-slate-700"
+                }`}>
+                {settlementsSummary.total_work_orders_count}
+              </span>
+            )}
+          </button>
+        )}
+
+        {canManageTeam && (
+          <button
+            onClick={() => setActiveTab("team")}
+            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${effectiveTab === "team"
+              ? "bg-purple-600 text-white shadow-sm"
+              : "bg-white text-slate-600 hover:bg-slate-100 border border-slate-200"
+              }`}
+          >
+            <Users className="w-4 h-4" />
+            <span>Workshop Team</span>
+            <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${effectiveTab === "team" ? "bg-purple-700 text-purple-100" : "bg-slate-200 text-slate-700"
+              }`}>
+              {teamSummary?.active_technicians_count ?? assignableTechnicians.filter((t) => t.role === "TECHNICIAN").length}
             </span>
-          )}
-        </button>
+          </button>
+        )}
 
         <button
           onClick={() => setActiveTab("profile")}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${
-            activeTab === "profile"
-              ? "bg-purple-600 text-white shadow-sm"
-              : "bg-white text-slate-600 hover:bg-slate-100 border border-slate-200"
-          }`}
+          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${effectiveTab === "profile"
+            ? "bg-purple-600 text-white shadow-sm"
+            : "bg-white text-slate-600 hover:bg-slate-100 border border-slate-200"
+            }`}
         >
           <Settings className="w-4 h-4" />
           <span>Workshop Profile</span>
@@ -1458,7 +1824,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
       {/* ========================================================================= */}
       {/* TAB 1: BOOKINGS & APPOINTMENTS */}
       {/* ========================================================================= */}
-      {activeTab === "bookings" && (
+      {effectiveTab === "bookings" && canViewBookingsAndWorkOrders && (
         <div className="space-y-4">
           {/* Filter Bar */}
           <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -1478,11 +1844,10 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                 <button
                   key={f.value}
                   onClick={() => setBookingFilter(f.value)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
-                    bookingFilter === f.value
-                      ? "bg-purple-100 text-purple-900 font-extrabold border border-purple-300"
-                      : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                  }`}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${bookingFilter === f.value
+                    ? "bg-purple-100 text-purple-900 font-extrabold border border-purple-300"
+                    : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                    }`}
                 >
                   {f.label}
                 </button>
@@ -1524,7 +1889,11 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                 return (
                   <div
                     key={bk.id}
-                    className="bg-white rounded-2xl p-5 border border-slate-200 hover:border-slate-300 shadow-sm transition space-y-4"
+                    data-booking-id={bk.id}
+                    className={`bg-white rounded-2xl p-5 border shadow-sm transition space-y-4 ${focusedBookingId === bk.id
+                        ? "border-purple-600 ring-2 ring-purple-500/30"
+                        : "border-slate-200 hover:border-slate-300"
+                      }`}
                   >
                     {/* Top Row: Ref, Customer, Status */}
                     <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-3 border-b border-slate-100">
@@ -1659,15 +2028,14 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                             <span className="font-bold text-purple-950">
                               Quotation Rev #{(latestQuote.revision_number || latestQuote.version)} &ndash; Grand Total: £{parseFloat((latestQuote.grand_total || latestQuote.total_amount)).toFixed(2)}
                             </span>
-                            <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                              latestQuote.status === "ACCEPTED"
-                                ? "bg-emerald-100 text-emerald-800"
-                                : latestQuote.status === "REJECTED"
+                            <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${latestQuote.status === "ACCEPTED"
+                              ? "bg-emerald-100 text-emerald-800"
+                              : latestQuote.status === "REJECTED"
                                 ? "bg-rose-100 text-rose-800"
                                 : latestQuote.status === "ISSUED"
-                                ? "bg-indigo-100 text-indigo-800"
-                                : "bg-slate-200 text-slate-700"
-                            }`}>
+                                  ? "bg-indigo-100 text-indigo-800"
+                                  : "bg-slate-200 text-slate-700"
+                              }`}>
                               Status: {latestQuote.status}
                             </span>
                           </div>
@@ -1676,23 +2044,25 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                           </span>
                         </div>
 
-                        <div className="flex items-center gap-2">
-                          {latestQuote.status === "DRAFT" && (
+                        {canManageQuotations && (
+                          <div className="flex items-center gap-2">
+                            {latestQuote.status === "DRAFT" && (
+                              <button
+                                onClick={() => handleIssueExistingQuote(latestQuote.id)}
+                                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center gap-1.5 transition"
+                              >
+                                <Send className="w-3.5 h-3.5" />
+                                Issue to Buyer
+                              </button>
+                            )}
                             <button
-                              onClick={() => handleIssueExistingQuote(latestQuote.id)}
-                              className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center gap-1.5 transition"
+                              onClick={() => handleOpenQuotation(bk, latestQuote)}
+                              className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-purple-900 border border-purple-300 font-bold text-xs transition"
                             >
-                              <Send className="w-3.5 h-3.5" />
-                              Issue to Buyer
+                              Edit Quote / Revise
                             </button>
-                          )}
-                          <button
-                            onClick={() => handleOpenQuotation(bk, latestQuote)}
-                            className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-purple-900 border border-purple-300 font-bold text-xs transition"
-                          >
-                            Edit Quote / Revise
-                          </button>
-                        </div>
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -1706,7 +2076,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
 
                       <div className="flex flex-wrap items-center gap-2">
                         {/* If REQUESTED -> Show Accept / Reject */}
-                        {isRequested && (
+                        {canManageBookings && isRequested && (
                           <>
                             <button
                               onClick={() => {
@@ -1728,7 +2098,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                         )}
 
                         {/* If ACCEPTED or REQUESTED -> Allow Scheduling Appointment */}
-                        {(isAccepted || isRequested) && (
+                        {canManageBookings && (isAccepted || isRequested) && (
                           <button
                             onClick={() => {
                               setScheduleModalBooking(bk);
@@ -1745,7 +2115,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                         )}
 
                         {/* If SCHEDULED or ACCEPTED -> Allow Creating / Revising Quotation */}
-                        {(isAccepted || isConfirmed || isQuoted) && (
+                        {canManageQuotations && (isAccepted || isConfirmed || isQuoted) && (
                           <button
                             onClick={() => handleOpenQuotation(bk, latestQuote || undefined)}
                             className="px-4 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition flex items-center gap-1.5"
@@ -1756,7 +2126,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                         )}
 
                         {/* If Work Order exists -> Link to Work Order */}
-                        {bk.work_order_id && (
+                        {bk.work_order_id && canViewBookingsAndWorkOrders && (canManageBookings || workOrders.some((w) => w.id === bk.work_order_id)) && (
                           <button
                             onClick={() => {
                               setActiveTab("work_orders");
@@ -1768,6 +2138,17 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                             <span>View Work Order ({bk.work_order_number || "Active"})</span>
                           </button>
                         )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTargetBookingForChat(bk);
+                            setChatModalOpen(true);
+                          }}
+                          className="px-3.5 py-1.5 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 text-xs font-bold transition flex items-center gap-1.5"
+                        >
+                          <MessageSquare className="w-3.5 h-3.5" />
+                          <span>Messages</span>
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -1781,7 +2162,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
       {/* ========================================================================= */}
       {/* TAB: WORK ORDERS MANAGEMENT */}
       {/* ========================================================================= */}
-      {activeTab === "work_orders" && (
+      {effectiveTab === "work_orders" && canViewBookingsAndWorkOrders && (
         <div className="space-y-4">
           {/* Filter & Search Bar */}
           <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -1801,11 +2182,10 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                 <button
                   key={f.value}
                   onClick={() => setWorkOrderFilter(f.value)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${
-                    workOrderFilter === f.value
-                      ? "bg-purple-600 text-white shadow-sm"
-                      : "bg-slate-50 text-slate-600 hover:bg-slate-100 border border-slate-200"
-                  }`}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${workOrderFilter === f.value
+                    ? "bg-purple-600 text-white shadow-sm"
+                    : "bg-slate-50 text-slate-600 hover:bg-slate-100 border border-slate-200"
+                    }`}
                 >
                   {f.label}
                   <span className="ml-1.5 opacity-70">
@@ -1820,11 +2200,10 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
               <button
                 type="button"
                 onClick={() => setTechnicianOnlyFilter(!technicianOnlyFilter)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition whitespace-nowrap flex items-center gap-1.5 ${
-                  technicianOnlyFilter
-                    ? "bg-amber-400 text-slate-950 shadow-sm"
-                    : "bg-slate-50 text-slate-600 hover:bg-slate-100 border border-slate-200"
-                }`}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition whitespace-nowrap flex items-center gap-1.5 ${technicianOnlyFilter
+                  ? "bg-amber-400 text-slate-950 shadow-sm"
+                  : "bg-slate-50 text-slate-600 hover:bg-slate-100 border border-slate-200"
+                  }`}
               >
                 <Wrench className="w-3.5 h-3.5" />
                 <span>My Assigned Jobs</span>
@@ -1898,14 +2277,19 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                       </div>
 
                       <div className="flex items-center justify-between pt-1 border-t border-slate-200/60 text-[11px]">
-                        <span className="text-slate-500 flex items-center gap-1">
+                        <span className="text-slate-500 flex items-center gap-1 flex-wrap">
                           <UserCheck className="w-3.5 h-3.5 text-slate-400" />
                           Lead Tech:
                           <strong className={wo.lead_technician_name ? "text-slate-800 font-semibold" : "text-amber-600 font-bold"}>
                             {wo.lead_technician_name || "Unassigned"}
                           </strong>
+                          {isLeadTechnicianReassignmentRecommended(wo) && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[9px] font-bold">
+                              Inactive — Reassign
+                            </span>
+                          )}
                         </span>
-                        <span className="text-slate-600 font-bold">
+                        <span className="text-slate-600 font-bold shrink-0">
                           {wo.task_count} Tasks
                         </span>
                       </div>
@@ -1940,7 +2324,13 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                         className="w-full py-2 px-4 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs shadow-sm transition flex items-center justify-center gap-1.5"
                       >
                         <Wrench className="w-3.5 h-3.5" />
-                        <span>Manage Work Order & Labour</span>
+                        <span>
+                          {isWorkshopManager
+                            ? "Manage Work Order & Labour"
+                            : canExecuteWorkOrders
+                              ? "Open Work Order Execution"
+                              : "View Work Order"}
+                        </span>
                         <ChevronRight className="w-3.5 h-3.5 ml-auto" />
                       </button>
                     </div>
@@ -1955,7 +2345,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
       {/* ========================================================================= */}
       {/* TAB 2: SERVICES & PRICE BOOK */}
       {/* ========================================================================= */}
-      {activeTab === "services" && (
+      {effectiveTab === "services" && (
         <div className="space-y-4">
           <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div>
@@ -1999,12 +2389,14 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                       {svc.category_name || "Maintenance"}
                     </span>
                     <button
-                      onClick={() => handleToggleServiceStatus(svc)}
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full transition ${
-                        svc.is_active
-                          ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                          : "bg-slate-100 text-slate-500 border border-slate-200"
-                      }`}
+                      type="button"
+                      disabled={!canManageSettings}
+                      onClick={() => canManageSettings && handleToggleServiceStatus(svc)}
+                      title={!canManageSettings ? "Requires Workshop Owner or Admin permissions" : undefined}
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full transition disabled:opacity-70 disabled:cursor-not-allowed ${svc.is_active
+                        ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                        : "bg-slate-100 text-slate-500 border border-slate-200"
+                        }`}
                     >
                       {svc.is_active ? "Active" : "Disabled"}
                     </button>
@@ -2038,7 +2430,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
       {/* ========================================================================= */}
       {/* TAB 3: OPERATING HOURS & BAY CAPACITY */}
       {/* ========================================================================= */}
-      {activeTab === "hours" && (
+      {effectiveTab === "hours" && (
         <form onSubmit={handleSaveHours} className="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-6">
           <div>
             <h2 className="text-base font-bold text-slate-900">Operating Hours & Workshop Bay Capacity</h2>
@@ -2079,9 +2471,8 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
               {operatingHours.map((hour, idx) => (
                 <div
                   key={hour.day_of_week}
-                  className={`p-4 flex flex-col md:flex-row md:items-center justify-between gap-4 transition ${
-                    hour.is_closed ? "bg-slate-50 opacity-70" : "bg-white"
-                  }`}
+                  className={`p-4 flex flex-col md:flex-row md:items-center justify-between gap-4 transition ${hour.is_closed ? "bg-slate-50 opacity-70" : "bg-white"
+                    }`}
                 >
                   <div className="w-36 flex items-center gap-2">
                     <span className="font-bold text-sm text-slate-900">{hour.day_name}</span>
@@ -2163,7 +2554,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
       {/* ========================================================================= */}
       {/* TAB 4: WORKSHOP PROFILE */}
       {/* ========================================================================= */}
-      {activeTab === "profile" && (
+      {effectiveTab === "profile" && (
         <form onSubmit={handleSaveProfile} className="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-6">
           <div className="flex items-center justify-between pb-3 border-b border-slate-100">
             <div>
@@ -2176,6 +2567,18 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
               Org: {profile?.organisation_name || (profileError ? "Organisation Not Configured" : "Not Linked")}
             </span>
           </div>
+
+          {deepLinkNotice && (
+            <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>{deepLinkNotice}</span>
+              </div>
+              <button type="button" onClick={() => setDeepLinkNotice(null)} className="text-amber-700 hover:text-amber-950 font-bold">
+                Dismiss
+              </button>
+            </div>
+          )}
 
           {profileError && (
             <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-3">
@@ -2313,9 +2716,359 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
       )}
 
       {/* ========================================================================= */}
+      {/* TAB: WORKSHOP TEAM & TECHNICIAN MANAGEMENT */}
+      {/* ========================================================================= */}
+      {effectiveTab === "team" && canManageTeam && (
+        <div className="space-y-6">
+          {/* Header & Summary KPIs */}
+          <div className="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-5">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-100">
+              <div>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-lg font-black text-slate-900 tracking-tight">Workshop Team & Technicians</h2>
+                  <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-purple-50 text-purple-700 border border-purple-200">
+                    Owner & Admin Governance
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Search existing DriverXtra accounts by registered email to onboard technicians, monitor team activity, or activate/deactivate technician access.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadTeamMembers()}
+                disabled={teamLoading}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold transition disabled:opacity-50 self-start md:self-auto"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${teamLoading ? "animate-spin text-purple-600" : ""}`} />
+                <span>Refresh Team</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Total Members</span>
+                <span className="text-xl font-black text-slate-900 mt-0.5 block">
+                  {teamSummary?.total_count ?? teamMembers.length}
+                </span>
+              </div>
+              <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 block">Active Technicians</span>
+                <span className="text-xl font-black text-emerald-900 mt-0.5 block">
+                  {teamSummary?.active_technicians_count ?? teamMembers.filter((m) => m.is_active && m.role === "TECHNICIAN").length}
+                </span>
+              </div>
+              <div className="p-3.5 rounded-xl bg-rose-50/70 border border-rose-200">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-rose-700 block">Inactive Technicians</span>
+                <span className="text-xl font-black text-rose-900 mt-0.5 block">
+                  {teamSummary?.inactive_technicians_count ?? teamMembers.filter((m) => !m.is_active && m.role === "TECHNICIAN").length}
+                </span>
+              </div>
+              <div className="p-3.5 rounded-xl bg-purple-50/70 border border-purple-200">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-purple-700 block">Owners & Admins</span>
+                <span className="text-xl font-black text-purple-900 mt-0.5 block">
+                  {teamSummary?.managers_count ?? teamMembers.filter((m) => m.is_active && (m.role === "OWNER" || m.role === "ADMIN")).length}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Add Existing Registered User as Technician */}
+          <div className="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
+                  <UserPlus className="w-4 h-4 text-purple-600" />
+                  <span>Add Existing DriverXtra User as Technician</span>
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Look up an existing registered account by exact email. Unregistered users must create a DriverXtra account first.
+                </p>
+              </div>
+            </div>
+
+            <form onSubmit={handleLookupTechnicianUser} className="flex flex-col sm:flex-row gap-2.5">
+              <div className="relative flex-1">
+                <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="email"
+                  required
+                  value={techLookupEmail}
+                  onChange={(e) => {
+                    setTechLookupEmail(e.target.value);
+                    setTechLookupError(null);
+                    setTechLookupResult(null);
+                  }}
+                  placeholder="Enter technician's registered email address..."
+                  className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-purple-500"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={techLookupLoading || !techLookupEmail.trim()}
+                className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition flex items-center justify-center gap-1.5 disabled:opacity-50"
+              >
+                {techLookupLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
+                <span>Search Account</span>
+              </button>
+              <button
+                type="button"
+                disabled={techAddLoading || !techLookupEmail.trim() || (techLookupResult !== null && !techLookupResult.eligible_to_add)}
+                onClick={() => void handleAddTechnician()}
+                className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold transition flex items-center justify-center gap-1.5 disabled:opacity-50 shadow-xs"
+              >
+                {techAddLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <UserPlus className="w-3.5 h-3.5" />}
+                <span>
+                  {techLookupResult?.current_workshop_status === "INACTIVE"
+                    ? "Reactivate as Technician"
+                    : "Add Technician"}
+                </span>
+              </button>
+            </form>
+
+            {techLookupError && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span>{techLookupError}</span>
+              </div>
+            )}
+
+            {techLookupResult && (
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-bold text-slate-900">{techLookupResult.full_name}</span>
+                    <span className="text-slate-500 font-mono text-[11px]">{techLookupResult.email}</span>
+                  </div>
+                  <div className="flex items-center gap-2 flex-wrap text-[11px]">
+                    {!techLookupResult.account_active ? (
+                      <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800 font-bold">
+                        Platform account inactive/suspended
+                      </span>
+                    ) : techLookupResult.current_workshop_status === "ACTIVE" ? (
+                      <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-bold">
+                        Already an active member ({techLookupResult.current_workshop_role})
+                      </span>
+                    ) : techLookupResult.current_workshop_status === "INACTIVE" ? (
+                      <span className="px-2 py-0.5 rounded bg-sky-100 text-sky-800 font-bold">
+                        Previous membership inactive ({techLookupResult.current_workshop_role}) — eligible to reactivate as Technician
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold">
+                        Eligible registered user — ready to add as Technician
+                      </span>
+                    )}
+                  </div>
+                </div>
+                {techLookupResult.eligible_to_add && (
+                  <button
+                    type="button"
+                    disabled={techAddLoading}
+                    onClick={() => void handleAddTechnician(techLookupResult.email)}
+                    className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs transition flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>
+                      {techLookupResult.current_workshop_status === "INACTIVE"
+                        ? "Confirm Reactivation"
+                        : "Confirm Add Technician"}
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Alerts for Team Directory */}
+          {teamError && (
+            <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+              <span>{teamError}</span>
+            </div>
+          )}
+
+          {teamSuccess && (
+            <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>{teamSuccess}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTeamSuccess(null)}
+                className="text-emerald-700 hover:text-emerald-900 p-0.5"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Team Members Directory */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+            <div className="p-4 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                {(["ALL", "ACTIVE", "INACTIVE"] as const).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setTeamStatusFilter(st)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold transition ${teamStatusFilter === st
+                      ? "bg-purple-600 text-white shadow-xs"
+                      : "bg-slate-50 text-slate-600 hover:bg-slate-100 border border-slate-200"
+                      }`}
+                  >
+                    {st === "ALL" ? "All Statuses" : st === "ACTIVE" ? "Active" : "Inactive"}
+                  </button>
+                ))}
+
+                <select
+                  value={teamRoleFilter}
+                  onChange={(e) => setTeamRoleFilter(e.target.value)}
+                  className="px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-700 focus:outline-none focus:ring-2 focus:ring-purple-500"
+                >
+                  <option value="ALL">All Roles</option>
+                  <option value="TECHNICIAN">Technicians</option>
+                  <option value="OWNER">Owners</option>
+                  <option value="ADMIN">Admins</option>
+                  <option value="ANALYST">Analysts</option>
+                  <option value="MEMBER">Members</option>
+                </select>
+              </div>
+
+              <div className="relative min-w-[240px]">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={teamSearchQuery}
+                  onChange={(e) => setTeamSearchQuery(e.target.value)}
+                  placeholder="Filter team by name or email..."
+                  className="w-full pl-9 pr-3 py-1.5 text-xs rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-purple-500"
+                />
+              </div>
+            </div>
+
+            {teamLoading && teamMembers.length === 0 ? (
+              <div className="p-12 text-center text-xs text-slate-500 flex flex-col items-center gap-2">
+                <RefreshCw className="w-5 h-5 animate-spin text-purple-600" />
+                <span>Loading workshop team directory...</span>
+              </div>
+            ) : filteredTeamMembers.length === 0 ? (
+              <div className="p-12 text-center text-xs text-slate-500 space-y-2">
+                <Users className="w-7 h-7 text-slate-300 mx-auto" />
+                <p className="font-bold text-slate-700">No team members match the current filter.</p>
+                <p className="text-slate-400">Try clearing your search filter or onboard a technician using their registered email above.</p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase text-[10px] tracking-wider">
+                      <th className="py-3 px-4">Team Member</th>
+                      <th className="py-3 px-4">Role</th>
+                      <th className="py-3 px-4">Membership Status</th>
+                      <th className="py-3 px-4">Work Orders</th>
+                      <th className="py-3 px-4">Joined</th>
+                      <th className="py-3 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredTeamMembers.map((member) => {
+                      const isTech = member.role === "TECHNICIAN";
+                      return (
+                        <tr
+                          key={member.id}
+                          className={member.is_active ? "hover:bg-slate-50/70 transition" : "bg-slate-50/50 text-slate-500"}
+                        >
+                          <td className="py-3 px-4">
+                            <div className="font-bold text-slate-900">{member.full_name}</div>
+                            <div className="text-[11px] text-slate-500 font-mono">{member.email}</div>
+                          </td>
+                          <td className="py-3 px-4">
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold border ${member.role === "OWNER"
+                                ? "bg-amber-50 text-amber-800 border-amber-200"
+                                : member.role === "ADMIN"
+                                  ? "bg-purple-50 text-purple-800 border-purple-200"
+                                  : member.role === "TECHNICIAN"
+                                    ? "bg-indigo-50 text-indigo-800 border-indigo-200"
+                                    : "bg-slate-100 text-slate-700 border-slate-200"
+                                }`}
+                            >
+                              {member.role_display || member.role}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4">
+                            {member.is_active ? (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                                Active
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
+                                <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
+                                Inactive
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-[11px]">
+                            <span className="font-bold text-slate-800">{member.active_work_orders_count} active</span>
+                            <span className="text-slate-400"> &bull; {member.total_work_orders_count} total</span>
+                          </td>
+                          <td className="py-3 px-4 text-[11px] text-slate-500">
+                            {new Date(member.joined_at).toLocaleDateString()}
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="flex items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenTeamMemberDetail(member)}
+                                className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 font-bold text-[11px] flex items-center gap-1 transition"
+                              >
+                                <Eye className="w-3 h-3" />
+                                <span>Details</span>
+                              </button>
+                              {isTech && member.is_active && (
+                                <button
+                                  type="button"
+                                  disabled={teamMutationLoading}
+                                  onClick={() => {
+                                    setDeactivateConfirmMember(member);
+                                    setDeactivateReason("");
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-[11px] flex items-center gap-1 transition disabled:opacity-50"
+                                >
+                                  <UserX className="w-3 h-3" />
+                                  <span>Deactivate</span>
+                                </button>
+                              )}
+                              {isTech && !member.is_active && (
+                                <button
+                                  type="button"
+                                  disabled={teamMutationLoading}
+                                  onClick={() => void handleActivateTechnician(member)}
+                                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] flex items-center gap-1 transition disabled:opacity-50"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  <span>Activate</span>
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
       {/* TAB: SETTLEMENTS & INVOICES */}
       {/* ========================================================================= */}
-      {activeTab === "settlements" && (
+      {effectiveTab === "settlements" && canAccessSettlements && (
         <div className="space-y-6">
           {/* Section Header & Sub-Tab Switcher */}
           <div className="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-5">
@@ -2337,11 +3090,10 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                 <button
                   type="button"
                   onClick={() => setSettlementSubTab("settlements")}
-                  className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
-                    settlementSubTab === "settlements"
-                      ? "bg-white text-purple-700 shadow-xs"
-                      : "text-slate-600 hover:text-slate-900"
-                  }`}
+                  className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${settlementSubTab === "settlements"
+                    ? "bg-white text-purple-700 shadow-xs"
+                    : "text-slate-600 hover:text-slate-900"
+                    }`}
                 >
                   <Receipt className="w-3.5 h-3.5" />
                   <span>Work Order Settlements</span>
@@ -2352,11 +3104,10 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                 <button
                   type="button"
                   onClick={() => setSettlementSubTab("invoices")}
-                  className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
-                    settlementSubTab === "invoices"
-                      ? "bg-white text-purple-700 shadow-xs"
-                      : "text-slate-600 hover:text-slate-900"
-                  }`}
+                  className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${settlementSubTab === "invoices"
+                    ? "bg-white text-purple-700 shadow-xs"
+                    : "text-slate-600 hover:text-slate-900"
+                    }`}
                 >
                   <FileText className="w-3.5 h-3.5" />
                   <span>Tax Invoices</span>
@@ -2466,11 +3217,10 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                         setSettlementsFilter(st);
                         setSettlementsPage(1);
                       }}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-bold transition whitespace-nowrap ${
-                        settlementsFilter === st
-                          ? "bg-purple-600 text-white shadow-xs"
-                          : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                      }`}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold transition whitespace-nowrap ${settlementsFilter === st
+                        ? "bg-purple-600 text-white shadow-xs"
+                        : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                        }`}
                     >
                       {st === "ALL" ? "All Settlements" : st === "FULLY_PAID" ? "Fully Paid" : st === "PARTIALLY_PAID" ? "Partially Paid" : "Unpaid"}
                     </button>
@@ -2553,80 +3303,80 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                         settlementsList.map((item) => {
                           const settlementRowId = item.work_order_id || item.id || item.work_order_number;
                           return (
-                          <tr key={settlementRowId} className="hover:bg-slate-50/70 transition">
-                            <td className="py-3 px-4">
-                              <span className="font-mono font-bold text-slate-900 block">{item.work_order_number}</span>
-                              <span className="text-[10px] text-slate-400 font-mono">Ref: {item.booking_number}</span>
-                            </td>
-                            <td className="py-3 px-4">
-                              <span className="font-bold text-slate-800 block">{item.customer_name}</span>
-                              <span className="text-[10px] text-slate-500 block">{item.customer_email}</span>
-                              {item.customer_phone && (
-                                <span className="text-[10px] text-slate-400">{item.customer_phone}</span>
-                              )}
-                            </td>
-                            <td className="py-3 px-4">
-                              <span className="font-bold text-slate-800 block">{item.vehicle_display}</span>
-                              <span className="inline-block bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded text-[10px] font-mono mt-0.5">
-                                {item.vehicle_registration_plate || "No Plate"}
-                              </span>
-                            </td>
-                            <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
-                              {item.booking_date || "—"}
-                            </td>
-                            <td className="py-3 px-4 text-right font-mono font-bold text-slate-900">
-                              {item.currency} {item.total_amount}
-                            </td>
-                            <td className="py-3 px-4 text-right font-mono text-purple-700 font-bold">
-                              {item.currency} {item.deposit_paid}
-                            </td>
-                            <td className="py-3 px-4 text-right font-mono text-blue-700 font-bold">
-                              {item.currency} {item.final_balance_paid}
-                            </td>
-                            <td className="py-3 px-4 text-right font-mono font-bold">
-                              <span className={parseFloat(item.outstanding) > 0 ? "text-amber-700" : "text-emerald-700"}>
-                                {item.currency} {item.outstanding}
-                              </span>
-                            </td>
-                            <td className="py-3 px-4 text-center">
-                              {item.settlement_status === "FULLY_PAID" ? (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
-                                  <Check className="w-3 h-3" /> Fully Paid
+                            <tr key={settlementRowId} className="hover:bg-slate-50/70 transition">
+                              <td className="py-3 px-4">
+                                <span className="font-mono font-bold text-slate-900 block">{item.work_order_number}</span>
+                                <span className="text-[10px] text-slate-400 font-mono">Ref: {item.booking_number}</span>
+                              </td>
+                              <td className="py-3 px-4">
+                                <span className="font-bold text-slate-800 block">{item.customer_name}</span>
+                                <span className="text-[10px] text-slate-500 block">{item.customer_email}</span>
+                                {item.customer_phone && (
+                                  <span className="text-[10px] text-slate-400">{item.customer_phone}</span>
+                                )}
+                              </td>
+                              <td className="py-3 px-4">
+                                <span className="font-bold text-slate-800 block">{item.vehicle_display}</span>
+                                <span className="inline-block bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded text-[10px] font-mono mt-0.5">
+                                  {item.vehicle_registration_plate || "No Plate"}
                                 </span>
-                              ) : item.settlement_status === "PARTIALLY_PAID" ? (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
-                                  Partially Paid
+                              </td>
+                              <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
+                                {item.booking_date || "—"}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono font-bold text-slate-900">
+                                {item.currency} {item.total_amount}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono text-purple-700 font-bold">
+                                {item.currency} {item.deposit_paid}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono text-blue-700 font-bold">
+                                {item.currency} {item.final_balance_paid}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono font-bold">
+                                <span className={parseFloat(item.outstanding) > 0 ? "text-amber-700" : "text-emerald-700"}>
+                                  {item.currency} {item.outstanding}
                                 </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800">
-                                  Unpaid
-                                </span>
-                              )}
-                            </td>
-                            <td className="py-3 px-4 text-center whitespace-nowrap">
-                              <div className="flex items-center justify-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => openSettlementDetail(settlementRowId)}
-                                  className="px-2.5 py-1 rounded-lg bg-purple-50 hover:bg-purple-100 text-purple-700 font-bold text-[11px] transition flex items-center gap-1"
-                                  title="View Settlement Breakdown"
-                                >
-                                  <Eye className="w-3 h-3" />
-                                  <span>Details</span>
-                                </button>
-                                {item.has_invoice && (
+                              </td>
+                              <td className="py-3 px-4 text-center">
+                                {item.settlement_status === "FULLY_PAID" ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                                    <Check className="w-3 h-3" /> Fully Paid
+                                  </span>
+                                ) : item.settlement_status === "PARTIALLY_PAID" ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
+                                    Partially Paid
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800">
+                                    Unpaid
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-3 px-4 text-center whitespace-nowrap">
+                                <div className="flex items-center justify-center gap-1.5">
                                   <button
                                     type="button"
-                                    onClick={() => openInvoiceModal(settlementRowId)}
-                                    className="p-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 transition"
-                                    title="View Tax Invoice"
+                                    onClick={() => openSettlementDetail(settlementRowId)}
+                                    className="px-2.5 py-1 rounded-lg bg-purple-50 hover:bg-purple-100 text-purple-700 font-bold text-[11px] transition flex items-center gap-1"
+                                    title="View Settlement Breakdown"
                                   >
-                                    <FileText className="w-3.5 h-3.5" />
+                                    <Eye className="w-3 h-3" />
+                                    <span>Details</span>
                                   </button>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
+                                  {item.has_invoice && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openInvoiceModal(settlementRowId)}
+                                      className="p-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 transition"
+                                      title="View Tax Invoice"
+                                    >
+                                      <FileText className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
                           );
                         })
                       )}
@@ -2681,11 +3431,10 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                         setInvoicesFilter(st);
                         setInvoicesPage(1);
                       }}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-bold transition whitespace-nowrap ${
-                        invoicesFilter === st
-                          ? "bg-purple-600 text-white shadow-xs"
-                          : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                      }`}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold transition whitespace-nowrap ${invoicesFilter === st
+                        ? "bg-purple-600 text-white shadow-xs"
+                        : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                        }`}
                     >
                       {st === "ALL" ? "All Invoices" : st === "PAID" ? "Paid" : st === "PARTIALLY_PAID" ? "Partially Paid" : "Unpaid"}
                     </button>
@@ -3194,9 +3943,8 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                       if (!canCollectTax) return;
                       setQuoteTaxRate(parseFloat(e.target.value) || 0);
                     }}
-                    className={`w-16 px-1.5 py-0.5 rounded bg-slate-800 text-white border border-slate-700 text-xs font-mono ${
-                      !canCollectTax ? "opacity-60 cursor-not-allowed bg-slate-800/50" : ""
-                    }`}
+                    className={`w-16 px-1.5 py-0.5 rounded bg-slate-800 text-white border border-slate-700 text-xs font-mono ${!canCollectTax ? "opacity-60 cursor-not-allowed bg-slate-800/50" : ""
+                      }`}
                     title={!canCollectTax ? "Your workshop is not authorised to collect tax. Tax rate is fixed at 0%." : undefined}
                   />
                   <span>%</span>
@@ -3508,7 +4256,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                   {/* Contextual Action Buttons */}
                   <div className="flex flex-wrap items-center gap-2">
                     {/* ASSIGNED -> IN_PROGRESS */}
-                    {selectedWorkOrder.status === "ASSIGNED" && (
+                    {canExecuteWorkOrders && selectedWorkOrder.status === "ASSIGNED" && (
                       <button
                         disabled={workOrderActionLoading}
                         onClick={() => handleExecuteStatusUpdate("IN_PROGRESS")}
@@ -3520,7 +4268,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                     )}
 
                     {/* IN_PROGRESS -> AWAITING_PARTS or QUALITY_CHECK */}
-                    {selectedWorkOrder.status === "IN_PROGRESS" && (
+                    {canExecuteWorkOrders && selectedWorkOrder.status === "IN_PROGRESS" && (
                       <>
                         <button
                           disabled={workOrderActionLoading}
@@ -3545,7 +4293,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                     )}
 
                     {/* AWAITING_PARTS -> IN_PROGRESS */}
-                    {selectedWorkOrder.status === "AWAITING_PARTS" && (
+                    {canExecuteWorkOrders && selectedWorkOrder.status === "AWAITING_PARTS" && (
                       <button
                         disabled={workOrderActionLoading}
                         onClick={() => handleExecuteStatusUpdate("IN_PROGRESS")}
@@ -3556,8 +4304,8 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                       </button>
                     )}
 
-                    {/* QUALITY_CHECK -> COMPLETED or IN_PROGRESS */}
-                    {selectedWorkOrder.status === "QUALITY_CHECK" && (
+                    {/* QUALITY_CHECK -> COMPLETED or IN_PROGRESS (Owner/Admin Only) */}
+                    {canInspectAndCompleteWorkOrder && selectedWorkOrder.status === "QUALITY_CHECK" && (
                       <>
                         <button
                           disabled={workOrderActionLoading}
@@ -3584,8 +4332,8 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                       </>
                     )}
 
-                    {/* Cancel Action (if not already completed/cancelled) */}
-                    {selectedWorkOrder.status !== "COMPLETED" && selectedWorkOrder.status !== "CANCELLED" && (
+                    {/* Cancel Action (Owner/Admin Only) */}
+                    {canInspectAndCompleteWorkOrder && selectedWorkOrder.status !== "COMPLETED" && selectedWorkOrder.status !== "CANCELLED" && (
                       <button
                         disabled={workOrderActionLoading}
                         onClick={() => {
@@ -3609,42 +4357,50 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
               </div>
 
               {/* Lead Technician Assignment Bar */}
-              <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center font-black">
-                    <UserCheck className="w-5 h-5" />
+              {canAssignTechnicians && (
+                <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="w-9 h-9 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center font-black">
+                      <UserCheck className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <span className="text-xs font-bold text-slate-900 block">Lead Technician Assignment</span>
+                      <span className="text-[11px] text-slate-500">
+                        Currently assigned: <strong className="text-slate-800">{selectedWorkOrder.lead_technician_name || "None (Unassigned)"}</strong>
+                      </span>
+                      {isLeadTechnicianReassignmentRecommended(selectedWorkOrder) && (
+                        <span className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-300 text-amber-900 text-[10px] font-bold">
+                          <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                          Assigned technician is deactivated — historical link preserved; please assign an active technician to continue work.
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  <div>
-                    <span className="text-xs font-bold text-slate-900 block">Lead Technician Assignment</span>
-                    <span className="text-[11px] text-slate-500">
-                      Currently assigned: <strong className="text-slate-800">{selectedWorkOrder.lead_technician_name || "None (Unassigned)"}</strong>
-                    </span>
-                  </div>
-                </div>
 
-                <div className="flex items-center gap-2">
-                  <select
-                    value={selectedLeadTechId}
-                    onChange={(e) => setSelectedLeadTechId(e.target.value)}
-                    className="px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white text-xs font-medium focus:outline-none focus:ring-2 focus:ring-purple-500"
-                  >
-                    <option value="">-- Select Workshop Technician --</option>
-                    {technicians.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.full_name} ({t.role_display || t.role}) - {t.email}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    disabled={!selectedLeadTechId || assignTechLoading}
-                    onClick={handleAssignLeadTechnician}
-                    className="px-4 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold transition disabled:opacity-50 flex items-center gap-1.5 whitespace-nowrap shadow-xs"
-                  >
-                    {assignTechLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-                    <span>Assign</span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={selectedLeadTechId}
+                      onChange={(e) => setSelectedLeadTechId(e.target.value)}
+                      className="px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white text-xs font-medium focus:outline-none focus:ring-2 focus:ring-purple-500"
+                    >
+                      <option value="">-- Select Workshop Technician --</option>
+                      {assignableTechnicians.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.full_name} ({t.role_display || t.role}) - {t.email}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      disabled={!selectedLeadTechId || assignTechLoading}
+                      onClick={handleAssignLeadTechnician}
+                      className="px-4 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold transition disabled:opacity-50 flex items-center gap-1.5 whitespace-nowrap shadow-xs"
+                    >
+                      {assignTechLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                      <span>Assign</span>
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )}
 
               {/* Two Column Split: Checklist & Labour (Left) vs Spare Parts (Right) */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -3668,31 +4424,39 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                       selectedWorkOrder.tasks.map((task) => {
                         const isDone = task.status === "COMPLETED";
                         const isInProg = task.status === "IN_PROGRESS";
+                        const canEditThisTask =
+                          canExecuteWorkOrders &&
+                          (canManageTasksStructure ||
+                            selectedWorkOrder.lead_technician === user?.id ||
+                            task.assigned_technician === user?.id);
 
                         return (
                           <div
                             key={task.id}
-                            className={`p-3 rounded-xl border transition space-y-2 ${
-                              isDone
-                                ? "bg-emerald-50/60 border-emerald-200"
-                                : isInProg
+                            className={`p-3 rounded-xl border transition space-y-2 ${isDone
+                              ? "bg-emerald-50/60 border-emerald-200"
+                              : isInProg
                                 ? "bg-indigo-50/60 border-indigo-200"
                                 : "bg-white border-slate-200"
-                            }`}
+                              }`}
                           >
                             <div className="flex items-start justify-between gap-2">
                               <div className="flex items-start gap-2.5">
                                 <button
                                   type="button"
-                                  onClick={() => handleToggleTaskStatus(task)}
-                                  className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center transition border ${
-                                    isDone
-                                      ? "bg-emerald-600 border-emerald-600 text-white"
-                                      : isInProg
+                                  disabled={!canEditThisTask}
+                                  onClick={() => canEditThisTask && handleToggleTaskStatus(task)}
+                                  className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center transition border disabled:opacity-50 disabled:cursor-not-allowed ${isDone
+                                    ? "bg-emerald-600 border-emerald-600 text-white"
+                                    : isInProg
                                       ? "bg-indigo-600 border-indigo-600 text-white"
                                       : "border-slate-300 hover:border-purple-500 bg-white"
-                                  }`}
-                                  title="Click to toggle status (Pending -> In Progress -> Completed)"
+                                    }`}
+                                  title={
+                                    canEditThisTask
+                                      ? "Click to toggle status (Pending -> In Progress -> Completed)"
+                                      : "Only the assigned technician or workshop manager can update this task"
+                                  }
                                 >
                                   {isDone && <Check className="w-3 h-3 stroke-[3]" />}
                                   {isInProg && <PlayCircle className="w-3 h-3 text-white" />}
@@ -3709,14 +4473,16 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                                 </div>
                               </div>
 
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteTask(task.id)}
-                                className="text-slate-300 hover:text-rose-600 p-1 transition"
-                                title="Delete task"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                              {canManageTasksStructure && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteTask(task.id)}
+                                  className="text-slate-300 hover:text-rose-600 p-1 transition"
+                                  title="Delete task"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                             </div>
 
                             {/* Labour logger row */}
@@ -3724,22 +4490,24 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                               <span className="text-slate-500">
                                 Labour: <strong>{task.actual_labour_minutes}m</strong> / {task.estimated_labour_minutes}m est
                               </span>
-                              <div className="flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => handleUpdateTaskLabour(task, task.actual_labour_minutes + 15)}
-                                  className="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[10px] transition"
-                                >
-                                  +15m
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleUpdateTaskLabour(task, task.actual_labour_minutes + 30)}
-                                  className="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[10px] transition"
-                                >
-                                  +30m
-                                </button>
-                              </div>
+                              {canEditThisTask && (
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleUpdateTaskLabour(task, task.actual_labour_minutes + 15)}
+                                    className="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[10px] transition"
+                                  >
+                                    +15m
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleUpdateTaskLabour(task, task.actual_labour_minutes + 30)}
+                                    className="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[10px] transition"
+                                  >
+                                    +30m
+                                  </button>
+                                </div>
+                              )}
                             </div>
                           </div>
                         );
@@ -3747,50 +4515,52 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                     )}
                   </div>
 
-                  {/* Add Task Form */}
-                  <form onSubmit={handleAddNewTask} className="pt-2 border-t border-slate-200 space-y-2">
-                    <span className="text-[11px] font-bold text-slate-700 block">Add Task to Work Order</span>
-                    <input
-                      type="text"
-                      required
-                      placeholder="e.g. Inspect brake pads and rotors"
-                      value={newTaskDesc}
-                      onChange={(e) => setNewTaskDesc(e.target.value)}
-                      className="w-full px-3 py-1.5 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500"
-                    />
-                    <div className="flex items-center gap-2">
+                  {/* Add Task Form (Owner/Admin Only) */}
+                  {canManageTasksStructure && (
+                    <form onSubmit={handleAddNewTask} className="pt-2 border-t border-slate-200 space-y-2">
+                      <span className="text-[11px] font-bold text-slate-700 block">Add Task to Work Order</span>
                       <input
-                        type="number"
-                        min="5"
-                        step="5"
-                        placeholder="Est Mins"
-                        value={newTaskEstMinutes}
-                        onChange={(e) => setNewTaskEstMinutes(e.target.value)}
-                        className="w-24 px-3 py-1.5 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500"
-                        title="Estimated duration in minutes"
+                        type="text"
+                        required
+                        placeholder="e.g. Inspect brake pads and rotors"
+                        value={newTaskDesc}
+                        onChange={(e) => setNewTaskDesc(e.target.value)}
+                        className="w-full px-3 py-1.5 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500"
                       />
-                      <select
-                        value={newTaskTechId}
-                        onChange={(e) => setNewTaskTechId(e.target.value)}
-                        className="flex-1 px-3 py-1.5 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500 text-xs"
-                      >
-                        <option value="">Assign Tech (Optional)</option>
-                        {technicians.map((t) => (
-                          <option key={t.id} value={t.id}>
-                            {t.full_name}
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        type="submit"
-                        disabled={newTaskLoading || !newTaskDesc.trim()}
-                        className="px-3.5 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold transition flex items-center gap-1 disabled:opacity-50 shadow-xs"
-                      >
-                        {newTaskLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
-                        <span>Add</span>
-                      </button>
-                    </div>
-                  </form>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          min="5"
+                          step="5"
+                          placeholder="Est Mins"
+                          value={newTaskEstMinutes}
+                          onChange={(e) => setNewTaskEstMinutes(e.target.value)}
+                          className="w-24 px-3 py-1.5 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500"
+                          title="Estimated duration in minutes"
+                        />
+                        <select
+                          value={newTaskTechId}
+                          onChange={(e) => setNewTaskTechId(e.target.value)}
+                          className="flex-1 px-3 py-1.5 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500 text-xs"
+                        >
+                          <option value="">Assign Tech (Optional)</option>
+                          {assignableTechnicians.map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {t.full_name}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="submit"
+                          disabled={newTaskLoading || !newTaskDesc.trim()}
+                          className="px-3.5 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold transition flex items-center gap-1 disabled:opacity-50 shadow-xs"
+                        >
+                          {newTaskLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                          <span>Add</span>
+                        </button>
+                      </div>
+                    </form>
+                  )}
                 </div>
 
                 {/* COLUMN 2: SPARE PARTS USAGE & COSTING */}
@@ -3857,14 +4627,16 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                                 <span className="text-[10px] text-slate-400 font-mono">PN: {part.part_number}</span>
                               )}
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => handleDeletePartUsage(part.id)}
-                              className="text-slate-300 hover:text-rose-600 p-1 transition"
-                              title="Delete part entry"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            {canDeleteParts && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeletePartUsage(part.id)}
+                                className="text-slate-300 hover:text-rose-600 p-1 transition"
+                                title="Delete part entry"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </div>
 
                           <div className="flex items-center justify-between pt-1 border-t border-slate-100 text-[11px]">
@@ -3881,56 +4653,58 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                   </div>
 
                   {/* Record Part Form */}
-                  <form onSubmit={handleAddNewPartUsage} className="pt-2 border-t border-slate-200 space-y-2">
-                    <span className="text-[11px] font-bold text-slate-700 block">Record Part Consumed</span>
-                    <div className="grid grid-cols-2 gap-2">
-                      <input
-                        type="text"
-                        required
-                        placeholder="Part name (e.g. Oil Filter)"
-                        value={newPartName}
-                        onChange={(e) => setNewPartName(e.target.value)}
-                        className="col-span-2 px-3 py-1.5 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500"
-                      />
-                      <input
-                        type="text"
-                        placeholder="Part # / SKU"
-                        value={newPartNumber}
-                        onChange={(e) => setNewPartNumber(e.target.value)}
-                        className="px-3 py-1.5 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500 font-mono"
-                      />
-                      <div className="grid grid-cols-2 gap-1.5">
+                  {canExecuteWorkOrders && (
+                    <form onSubmit={handleAddNewPartUsage} className="pt-2 border-t border-slate-200 space-y-2">
+                      <span className="text-[11px] font-bold text-slate-700 block">Record Part Consumed</span>
+                      <div className="grid grid-cols-2 gap-2">
                         <input
-                          type="number"
-                          step="0.01"
-                          min="0.01"
-                          placeholder="Qty"
-                          value={newPartQty}
-                          onChange={(e) => setNewPartQty(e.target.value)}
-                          className="px-2 py-1.5 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500 text-center"
-                          title="Quantity"
+                          type="text"
+                          required
+                          placeholder="Part name (e.g. Oil Filter)"
+                          value={newPartName}
+                          onChange={(e) => setNewPartName(e.target.value)}
+                          className="col-span-2 px-3 py-1.5 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500"
                         />
                         <input
-                          type="number"
-                          step="0.01"
-                          min="0"
-                          placeholder="£ Unit"
-                          value={newPartUnitCost}
-                          onChange={(e) => setNewPartUnitCost(e.target.value)}
-                          className="px-2 py-1.5 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500 text-right"
-                          title="Unit Cost (£)"
+                          type="text"
+                          placeholder="Part # / SKU"
+                          value={newPartNumber}
+                          onChange={(e) => setNewPartNumber(e.target.value)}
+                          className="px-3 py-1.5 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500 font-mono"
                         />
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            placeholder="Qty"
+                            value={newPartQty}
+                            onChange={(e) => setNewPartQty(e.target.value)}
+                            className="px-2 py-1.5 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500 text-center"
+                            title="Quantity"
+                          />
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            placeholder="£ Unit"
+                            value={newPartUnitCost}
+                            onChange={(e) => setNewPartUnitCost(e.target.value)}
+                            className="px-2 py-1.5 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500 text-right"
+                            title="Unit Cost (£)"
+                          />
+                        </div>
                       </div>
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={newPartLoading || !newPartName.trim()}
-                      className="w-full py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold transition flex items-center justify-center gap-1.5 disabled:opacity-50 shadow-xs"
-                    >
-                      {newPartLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
-                      <span>Add Part Consumption</span>
-                    </button>
-                  </form>
+                      <button
+                        type="submit"
+                        disabled={newPartLoading || !newPartName.trim()}
+                        className="w-full py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold transition flex items-center justify-center gap-1.5 disabled:opacity-50 shadow-xs"
+                      >
+                        {newPartLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                        <span>Add Part Consumption</span>
+                      </button>
+                    </form>
+                  )}
                 </div>
               </div>
 
@@ -3946,7 +4720,7 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                       </p>
                     </div>
                   </div>
-                  {selectedWorkOrder.status !== "COMPLETED" && selectedWorkOrder.status !== "CANCELLED" && (
+                  {canManageChangeOrders && selectedWorkOrder.status !== "COMPLETED" && selectedWorkOrder.status !== "CANCELLED" && (
                     <button
                       type="button"
                       onClick={() => setNewCoModalOpen(true)}
@@ -3972,15 +4746,14 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                     {changeOrders.map((co) => (
                       <div
                         key={co.id}
-                        className={`p-3.5 rounded-xl border text-xs space-y-2.5 transition ${
-                          co.status === "SUBMITTED"
-                            ? "bg-amber-50/50 border-amber-200"
-                            : co.status === "APPROVED"
+                        className={`p-3.5 rounded-xl border text-xs space-y-2.5 transition ${co.status === "SUBMITTED"
+                          ? "bg-amber-50/50 border-amber-200"
+                          : co.status === "APPROVED"
                             ? "bg-emerald-50/40 border-emerald-200"
                             : co.status === "REJECTED"
-                            ? "bg-rose-50/40 border-rose-200"
-                            : "bg-slate-50 border-slate-200"
-                        }`}
+                              ? "bg-rose-50/40 border-rose-200"
+                              : "bg-slate-50 border-slate-200"
+                          }`}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div>
@@ -3988,15 +4761,14 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                               <span className="font-mono font-black text-slate-900">{co.change_order_number}</span>
                               <span className="text-[10px] text-slate-500 font-bold">(Rev {co.version})</span>
                               <span
-                                className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
-                                  co.status === "SUBMITTED"
-                                    ? "bg-amber-200/70 text-amber-900 border border-amber-300"
-                                    : co.status === "APPROVED"
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${co.status === "SUBMITTED"
+                                  ? "bg-amber-200/70 text-amber-900 border border-amber-300"
+                                  : co.status === "APPROVED"
                                     ? "bg-emerald-200/70 text-emerald-900 border border-emerald-300"
                                     : co.status === "REJECTED"
-                                    ? "bg-rose-200/70 text-rose-900 border border-rose-300"
-                                    : "bg-slate-200 text-slate-700 border border-slate-300"
-                                }`}
+                                      ? "bg-rose-200/70 text-rose-900 border border-rose-300"
+                                      : "bg-slate-200 text-slate-700 border border-slate-300"
+                                  }`}
                               >
                                 {co.status === "SUBMITTED" ? "Awaiting Customer Approval" : co.status}
                               </span>
@@ -4076,36 +4848,38 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                         )}
 
                         {/* Actions for Draft and Submitted */}
-                        <div className="flex items-center justify-end gap-2 pt-1 border-t border-slate-200">
-                          {co.status === "DRAFT" && (
-                            <button
-                              type="button"
-                              onClick={() => handleSubmitChangeOrder(co.id)}
-                              disabled={coActionLoading}
-                              className="px-3 py-1 rounded-lg bg-purple-600 hover:bg-purple-700 text-white font-bold text-[11px] transition shadow-xs flex items-center gap-1"
-                            >
-                              <Send className="w-3 h-3" />
-                              <span>Submit to Customer</span>
-                            </button>
-                          )}
-                          {(co.status === "DRAFT" || co.status === "SUBMITTED") && (
-                            <button
-                              type="button"
-                              onClick={() => handleCancelChangeOrder(co.id)}
-                              disabled={coActionLoading}
-                              className="px-3 py-1 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold text-[11px] transition"
-                            >
-                              Cancel Request
-                            </button>
-                          )}
-                        </div>
+                        {canManageChangeOrders && (
+                          <div className="flex items-center justify-end gap-2 pt-1 border-t border-slate-200">
+                            {co.status === "DRAFT" && (
+                              <button
+                                type="button"
+                                onClick={() => handleSubmitChangeOrder(co.id)}
+                                disabled={coActionLoading}
+                                className="px-3 py-1 rounded-lg bg-purple-600 hover:bg-purple-700 text-white font-bold text-[11px] transition shadow-xs flex items-center gap-1"
+                              >
+                                <Send className="w-3 h-3" />
+                                <span>Submit to Customer</span>
+                              </button>
+                            )}
+                            {(co.status === "DRAFT" || co.status === "SUBMITTED") && (
+                              <button
+                                type="button"
+                                onClick={() => handleCancelChangeOrder(co.id)}
+                                disabled={coActionLoading}
+                                className="px-3 py-1 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold text-[11px] transition"
+                              >
+                                Cancel Request
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
                 )}
               </div>
 
-                            {/* Notes & Quality Sign-Off Audit */}
+              {/* Notes & Quality Sign-Off Audit */}
               {(selectedWorkOrder.internal_notes || selectedWorkOrder.quality_notes || selectedWorkOrder.cancellation_reason) && (
                 <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200 space-y-2 text-xs">
                   <span className="text-[10px] font-black uppercase text-slate-400 tracking-wider block">
@@ -4162,17 +4936,17 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                   {statusModalTarget === "COMPLETED"
                     ? "Pass Quality Check & Complete"
                     : statusModalTarget === "QUALITY_CHECK"
-                    ? "Submit for Quality Inspection"
-                    : statusModalTarget === "IN_PROGRESS"
-                    ? "Inspection Feedback & Return"
-                    : "Cancel Work Order"}
+                      ? "Submit for Quality Inspection"
+                      : statusModalTarget === "IN_PROGRESS"
+                        ? "Inspection Feedback & Return"
+                        : "Cancel Work Order"}
                 </h3>
                 <span className="text-slate-500">
                   {statusModalTarget === "COMPLETED"
                     ? "Sign off inspection checklist before finishing work order"
                     : statusModalTarget === "CANCELLED"
-                    ? "Provide mandatory cancellation reason"
-                    : "Add notes for workshop audit logging"}
+                      ? "Provide mandatory cancellation reason"
+                      : "Add notes for workshop audit logging"}
                 </span>
               </div>
               <button
@@ -4258,13 +5032,12 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                 type="button"
                 disabled={workOrderActionLoading || (statusModalTarget === "CANCELLED" && !statusModalCancelReason.trim())}
                 onClick={() => handleExecuteStatusUpdate(statusModalTarget)}
-                className={`px-5 py-2 rounded-xl text-white font-bold transition flex items-center gap-1.5 shadow-sm disabled:opacity-50 ${
-                  statusModalTarget === "COMPLETED"
-                    ? "bg-emerald-600 hover:bg-emerald-700"
-                    : statusModalTarget === "CANCELLED"
+                className={`px-5 py-2 rounded-xl text-white font-bold transition flex items-center gap-1.5 shadow-sm disabled:opacity-50 ${statusModalTarget === "COMPLETED"
+                  ? "bg-emerald-600 hover:bg-emerald-700"
+                  : statusModalTarget === "CANCELLED"
                     ? "bg-rose-600 hover:bg-rose-700"
                     : "bg-purple-600 hover:bg-purple-700"
-                }`}
+                  }`}
               >
                 {workOrderActionLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
                 <span>Confirm Transition</span>
@@ -4543,13 +5316,12 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                   </div>
                   <div className="md:text-right">
                     <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">Settlement Status</span>
-                    <span className={`inline-block px-2.5 py-0.5 rounded-full text-xs font-black mt-0.5 ${
-                      settlementDetail.settlement_status === "SETTLED"
-                        ? "bg-emerald-100 text-emerald-800"
-                        : settlementDetail.settlement_status === "PARTIALLY_SETTLED"
+                    <span className={`inline-block px-2.5 py-0.5 rounded-full text-xs font-black mt-0.5 ${settlementDetail.settlement_status === "SETTLED"
+                      ? "bg-emerald-100 text-emerald-800"
+                      : settlementDetail.settlement_status === "PARTIALLY_SETTLED"
                         ? "bg-amber-100 text-amber-800"
                         : "bg-rose-100 text-rose-800"
-                    }`}>
+                      }`}>
                       {settlementDetail.settlement_status}
                     </span>
                   </div>
@@ -4614,11 +5386,10 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                           </div>
                           <div className="text-right">
                             <span className="font-mono font-bold text-slate-900 block">{p.currency} {p.amount}</span>
-                            <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold ${
-                              p.status === "VERIFIED"
-                                ? "bg-emerald-100 text-emerald-800"
-                                : "bg-slate-100 text-slate-700"
-                            }`}>
+                            <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold ${p.status === "VERIFIED"
+                              ? "bg-emerald-100 text-emerald-800"
+                              : "bg-slate-100 text-slate-700"
+                              }`}>
                               {p.status}
                             </span>
                           </div>
@@ -4739,13 +5510,12 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
                       Work Order: <span className="font-mono font-bold">{invoiceDetail.work_order_number}</span>
                     </p>
                     <div className="mt-2">
-                      <span className={`inline-block px-3 py-0.5 rounded-full text-xs font-black ${
-                        invoiceDetail.status === "PAID"
-                          ? "bg-emerald-100 text-emerald-900 border border-emerald-300"
-                          : invoiceDetail.status === "ISSUED"
+                      <span className={`inline-block px-3 py-0.5 rounded-full text-xs font-black ${invoiceDetail.status === "PAID"
+                        ? "bg-emerald-100 text-emerald-900 border border-emerald-300"
+                        : invoiceDetail.status === "ISSUED"
                           ? "bg-blue-100 text-blue-900 border border-blue-300"
                           : "bg-rose-100 text-rose-900 border border-rose-300"
-                      }`}>
+                        }`}>
                         STATUS: {invoiceDetail.status}
                       </span>
                     </div>
@@ -4840,6 +5610,191 @@ export default function WorkshopLandingView({ initialTab }: WorkshopLandingViewP
             ) : null}
           </div>
         </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL: WORKSHOP TEAM MEMBER DETAIL */}
+      {/* ========================================================================= */}
+      {selectedTeamMember && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4 text-xs">
+            <div className="flex items-start justify-between pb-3 border-b border-slate-100">
+              <div>
+                <h3 className="text-base font-black text-slate-900">Team Member Details</h3>
+                <p className="text-slate-500 font-mono text-[11px]">{selectedTeamMember.email}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedTeamMember(null)}
+                className="p-1 text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {teamDetailLoading ? (
+              <div className="py-6 text-center text-slate-500 flex items-center justify-center gap-2">
+                <RefreshCw className="w-4 h-4 animate-spin text-purple-600" />
+                <span>Refreshing details...</span>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="grid grid-cols-2 gap-3 bg-slate-50 p-3.5 rounded-2xl border border-slate-200">
+                  <div>
+                    <span className="text-[10px] uppercase font-bold text-slate-400 block">Full Name</span>
+                    <span className="font-bold text-slate-900">{selectedTeamMember.full_name}</span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] uppercase font-bold text-slate-400 block">Workshop Role</span>
+                    <span className="font-bold text-purple-800">{selectedTeamMember.role_display || selectedTeamMember.role}</span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] uppercase font-bold text-slate-400 block">Membership Status</span>
+                    <span className={`font-bold ${selectedTeamMember.is_active ? "text-emerald-700" : "text-rose-700"}`}>
+                      {selectedTeamMember.is_active ? "Active" : "Inactive"}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] uppercase font-bold text-slate-400 block">Joined</span>
+                    <span className="font-semibold text-slate-700">
+                      {new Date(selectedTeamMember.joined_at).toLocaleDateString()}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="p-2.5 rounded-xl bg-indigo-50 border border-indigo-100">
+                    <span className="text-[10px] font-bold uppercase text-indigo-700 block">Active Jobs</span>
+                    <span className="text-base font-black text-indigo-950">{selectedTeamMember.active_work_orders_count}</span>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-100">
+                    <span className="text-[10px] font-bold uppercase text-emerald-700 block">Completed</span>
+                    <span className="text-base font-black text-emerald-950">{selectedTeamMember.completed_work_orders_count}</span>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                    <span className="text-[10px] font-bold uppercase text-slate-500 block">All-Time Jobs</span>
+                    <span className="text-base font-black text-slate-900">{selectedTeamMember.total_work_orders_count}</span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+              {selectedTeamMember.role === "TECHNICIAN" && selectedTeamMember.is_active && (
+                <button
+                  type="button"
+                  disabled={teamMutationLoading}
+                  onClick={() => {
+                    setDeactivateConfirmMember(selectedTeamMember);
+                    setDeactivateReason("");
+                  }}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold transition disabled:opacity-50"
+                >
+                  Deactivate Technician
+                </button>
+              )}
+              {selectedTeamMember.role === "TECHNICIAN" && !selectedTeamMember.is_active && (
+                <button
+                  type="button"
+                  disabled={teamMutationLoading}
+                  onClick={() => void handleActivateTechnician(selectedTeamMember)}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold transition disabled:opacity-50"
+                >
+                  Activate Technician
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSelectedTeamMember(null)}
+                className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold transition"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL: DEACTIVATE TECHNICIAN CONFIRMATION */}
+      {/* ========================================================================= */}
+      {deactivateConfirmMember && (
+        <div className="fixed inset-0 z-60 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4 text-xs">
+            <div className="flex items-start justify-between pb-3 border-b border-slate-100">
+              <div>
+                <h3 className="text-base font-black text-rose-900 flex items-center gap-2">
+                  <AlertTriangle className="w-5 h-5 text-rose-600" />
+                  <span>Confirm Technician Deactivation</span>
+                </h3>
+                <p className="text-slate-500 mt-0.5">
+                  {deactivateConfirmMember.full_name} ({deactivateConfirmMember.email})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeactivateConfirmMember(null)}
+                className="p-1 text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 space-y-1">
+              <p className="font-bold">What happens upon deactivation:</p>
+              <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-amber-900">
+                <li>Technician immediately loses operational access to this workshop and is excluded from new job assignments.</li>
+                <li>Historical completed work orders and existing records are safely preserved.</li>
+                {deactivateConfirmMember.active_work_orders_count > 0 && (
+                  <li className="font-bold text-rose-800">
+                    Warning: This technician is currently linked to {deactivateConfirmMember.active_work_orders_count} active work order(s). Remember to reassign open work orders to an active technician.
+                  </li>
+                )}
+              </ul>
+            </div>
+
+            <div className="space-y-1">
+              <label className="block font-bold text-slate-700">Reason (Optional, logged in audit trail)</label>
+              <input
+                type="text"
+                value={deactivateReason}
+                onChange={(e) => setDeactivateReason(e.target.value)}
+                placeholder="e.g. On leave, left workshop..."
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-rose-500"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setDeactivateConfirmMember(null)}
+                className="px-4 py-2 rounded-xl text-slate-700 hover:bg-slate-100 font-bold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={teamMutationLoading}
+                onClick={() => void handleConfirmDeactivateTechnician()}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold transition flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {teamMutationLoading && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                <span>Confirm Deactivate</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {chatModalOpen && targetBookingForChat && (
+        <WorkshopChatModal
+          booking={targetBookingForChat}
+          onClose={() => {
+            setChatModalOpen(false);
+            setTargetBookingForChat(null);
+          }}
+          currentUserId={user?.id}
+        />
       )}
 
     </div>

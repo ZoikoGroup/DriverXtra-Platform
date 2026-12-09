@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import {
   api,
   AdvertisingCampaign,
@@ -25,7 +25,11 @@ import {
   RefreshCw,
 } from "lucide-react";
 
-export default function AdminAdvertisingView() {
+export default function AdminAdvertisingView({
+  initialCampaignId,
+}: {
+  initialCampaignId?: string;
+} = {}) {
   const { user } = useAuth();
   const [overview, setOverview] = useState<AdminAdvertisingOverview | null>(null);
   const [campaigns, setCampaigns] = useState<AdvertisingCampaign[]>([]);
@@ -34,8 +38,8 @@ export default function AdminAdvertisingView() {
 
   // Filters
   const [statusFilter, setStatusFilter] = useState<string>("PENDING_APPROVAL");
-  const [countryFilter, setCountryFilter] = useState<string>("ALL");
   const [searchQuery, setSearchQuery] = useState("");
+  const lastHandledCampaignIdRef = useRef<string | null>(null);
 
   // Review Modal State
   const [reviewCampaign, setReviewCampaign] = useState<AdvertisingCampaign | null>(null);
@@ -60,7 +64,6 @@ export default function AdminAdvertisingView() {
         api.marketplace.adminGetAdvertisingOverview(),
         api.marketplace.adminListAdvertisingCampaigns({
           status: statusFilter === "ALL" ? undefined : statusFilter,
-          country: countryFilter === "ALL" ? undefined : countryFilter,
           search: searchQuery || undefined,
         }),
       ]);
@@ -72,11 +75,50 @@ export default function AdminAdvertisingView() {
     } finally {
       setLoading(false);
     }
-  }, [statusFilter, countryFilter, searchQuery]);
+  }, [statusFilter, searchQuery]);
 
   useEffect(() => {
-    fetchData();
+    let ignore = false;
+    Promise.resolve().then(() => {
+      if (!ignore) void fetchData();
+    });
+    return () => {
+      ignore = true;
+    };
   }, [fetchData]);
+
+  useEffect(() => {
+    if (!initialCampaignId || lastHandledCampaignIdRef.current === initialCampaignId) return;
+    let ignore = false;
+    const match = campaigns.find((c) => c.id === initialCampaignId);
+    if (match) {
+      lastHandledCampaignIdRef.current = initialCampaignId;
+      queueMicrotask(() => {
+        if (!ignore) setInspectCampaign(match);
+      });
+      return () => {
+        ignore = true;
+      };
+    }
+    if (loading) {
+      return () => {
+        ignore = true;
+      };
+    }
+    lastHandledCampaignIdRef.current = initialCampaignId;
+    api.marketplace
+      .adminGetAdvertisingCampaign(initialCampaignId)
+      .then((c) => {
+        if (!ignore && c) {
+          setInspectCampaign(c);
+          if (statusFilter !== "ALL") setStatusFilter("ALL");
+        }
+      })
+      .catch(() => {});
+    return () => {
+      ignore = true;
+    };
+  }, [initialCampaignId, campaigns, loading, statusFilter]);
 
   const handleReviewSubmit = async () => {
     if (!reviewCampaign) return;
@@ -315,6 +357,18 @@ export default function AdminAdvertisingView() {
         </div>
       </div>
 
+      {errorMsg && (
+        <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center justify-between gap-3">
+          <span>{errorMsg}</span>
+          <button
+            onClick={() => fetchData()}
+            className="px-3 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 font-bold transition shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       {/* Campaigns Table */}
       {loading ? (
         <div className="py-20 flex flex-col items-center justify-center text-slate-400 gap-3">
@@ -346,7 +400,12 @@ export default function AdminAdvertisingView() {
                   const isOwnCampaign = user?.id === c.seller;
 
                   return (
-                    <tr key={c.id} className="hover:bg-slate-800/40 transition">
+                    <tr
+                      key={c.id}
+                      className={`hover:bg-slate-800/40 transition ${
+                        initialCampaignId === c.id ? "bg-amber-400/10 ring-1 ring-inset ring-amber-400/40" : ""
+                      }`}
+                    >
                       <td className="py-3.5 px-4">
                         <p className="font-bold text-white text-sm line-clamp-1">{c.title}</p>
                         <p className="text-[11px] text-slate-400 flex items-center gap-1.5 mt-0.5">
@@ -539,6 +598,62 @@ export default function AdminAdvertisingView() {
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
                   <span>{reviewAction === "APPROVE" ? "Confirm Approval" : "Confirm Rejection"}</span>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TERMINATE CAMPAIGN MODAL */}
+      {terminateCampaign && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-200">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-lg overflow-hidden shadow-2xl p-6 space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-400 flex items-center justify-center">
+                <XCircle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-white">Force Terminate Campaign</h3>
+                <p className="text-xs text-slate-400">{terminateCampaign.title}</p>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
+                Termination Reason
+              </label>
+              <textarea
+                rows={3}
+                placeholder="Reason for administrative policy termination..."
+                value={terminationReason}
+                onChange={(e) => setTerminationReason(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-white placeholder-slate-600 focus:outline-none focus:border-rose-400 text-xs"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setTerminateCampaign(null);
+                  setTerminationReason("");
+                }}
+                disabled={terminating}
+                className="px-4 py-2 rounded-xl text-slate-400 hover:text-white text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleTerminateSubmit}
+                disabled={terminating}
+                className="px-5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 transition disabled:opacity-50 bg-rose-600 hover:bg-rose-500 text-white"
+              >
+                {terminating ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <span>Confirm Termination</span>
                 )}
               </button>
             </div>

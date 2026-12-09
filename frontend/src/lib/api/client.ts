@@ -4555,6 +4555,23 @@ export const api = {
         requiresAuth: true,
       });
     },
+
+    async getPreferences(): Promise<NotificationPreferencesResponse> {
+      return apiRequest<NotificationPreferencesResponse>("/notifications/preferences/", {
+        method: "GET",
+        requiresAuth: true,
+      });
+    },
+
+    async updatePreferences(
+      categories: Record<string, { in_app?: boolean; email?: boolean }>
+    ): Promise<NotificationPreferencesResponse> {
+      return apiRequest<NotificationPreferencesResponse>("/notifications/preferences/", {
+        method: "PATCH",
+        requiresAuth: true,
+        body: JSON.stringify({ categories }),
+      });
+    },
   },
 
   workshops: {
@@ -4989,6 +5006,69 @@ export const api = {
       },
     },
 
+    manageTeam: {
+      async list(params?: {
+        status?: "ALL" | "ACTIVE" | "INACTIVE";
+        role?: string;
+        q?: string;
+      }): Promise<WorkshopTeamListResponse> {
+        const query = new URLSearchParams();
+        if (params?.status && params.status !== "ALL") query.set("status", params.status);
+        if (params?.role && params.role !== "ALL") query.set("role", params.role);
+        if (params?.q && params.q.trim()) query.set("q", params.q.trim());
+        const qs = query.toString();
+        return apiRequest<WorkshopTeamListResponse>(
+          `/workshops/manage/team/${qs ? `?${qs}` : ""}`,
+          {
+            method: "GET",
+            requiresAuth: true,
+          }
+        );
+      },
+
+      async searchEligibleUser(email: string): Promise<WorkshopEligibleUserLookupResponse> {
+        const query = new URLSearchParams({ email: email.trim().toLowerCase() });
+        return apiRequest<WorkshopEligibleUserLookupResponse>(
+          `/workshops/manage/team/search-user/?${query.toString()}`,
+          {
+            method: "GET",
+            requiresAuth: true,
+          }
+        );
+      },
+
+      async addTechnician(payload: { email: string }): Promise<WorkshopTeamMutationResponse> {
+        return apiRequest<WorkshopTeamMutationResponse>("/workshops/manage/team/", {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify({ email: payload.email.trim().toLowerCase() }),
+        });
+      },
+
+      async get(membershipId: string): Promise<WorkshopTeamMember> {
+        return apiRequest<WorkshopTeamMember>(`/workshops/manage/team/${membershipId}/`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+
+      async activate(membershipId: string): Promise<WorkshopTeamMutationResponse> {
+        return apiRequest<WorkshopTeamMutationResponse>(`/workshops/manage/team/${membershipId}/activate/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify({}),
+        });
+      },
+
+      async deactivate(membershipId: string, reason?: string): Promise<WorkshopTeamMutationResponse> {
+        return apiRequest<WorkshopTeamMutationResponse>(`/workshops/manage/team/${membershipId}/deactivate/`, {
+          method: "POST",
+          requiresAuth: true,
+          body: JSON.stringify({ reason: reason || "" }),
+        });
+      },
+    },
+
     manageSettlements: {
       async list(params?: {
         page?: number;
@@ -5040,20 +5120,36 @@ export const api = {
     },
 
     technician: {
-      async listWorkOrders(params?: { status?: string; q?: string; all?: boolean }): Promise<{ results: WorkOrderSummary[]; count: number }> {
+      async getDashboard(): Promise<TechnicianDashboardResponse> {
+        return apiRequest<TechnicianDashboardResponse>(`/workshops/technician/dashboard/`, {
+          method: "GET",
+          requiresAuth: true,
+        });
+      },
+      async listInventory(params?: { q?: string; in_stock?: boolean }): Promise<{ results: TechnicianInventoryPartItem[]; count: number }> {
+        const qs = new URLSearchParams();
+        if (params?.q) qs.set("q", params.q);
+        if (params?.in_stock) qs.set("in_stock", "true");
+        const query = qs.toString();
+        return apiRequest<{ results: TechnicianInventoryPartItem[]; count: number }>(
+          `/workshops/technician/inventory/${query ? `?${query}` : ""}`,
+          { method: "GET", requiresAuth: true }
+        );
+      },
+      async listWorkOrders(params?: { status?: string; q?: string; all?: boolean }): Promise<{ results: TechnicianWorkOrderSummary[]; count: number }> {
         const qs = new URLSearchParams();
         if (params?.status) qs.set("status", params.status);
         if (params?.q) qs.set("q", params.q);
         if (params?.all) qs.set("all", "true");
         const query = qs.toString();
-        const res = await apiRequest<{ results: WorkOrderSummary[]; count: number } | WorkOrderSummary[]>(
+        const res = await apiRequest<{ results: TechnicianWorkOrderSummary[]; count: number } | TechnicianWorkOrderSummary[]>(
           `/workshops/technician/work-orders/${query ? `?${query}` : ""}`,
           { method: "GET", requiresAuth: true }
         );
         return Array.isArray(res) ? { results: res, count: res.length } : res;
       },
-      async getWorkOrder(id: string): Promise<WorkOrderDetail & { customer_notes?: string; reported_faults?: string; available_transitions?: string[] }> {
-        return apiRequest<WorkOrderDetail & { customer_notes?: string; reported_faults?: string; available_transitions?: string[] }>(
+      async getWorkOrder(id: string): Promise<TechnicianWorkOrderDetail> {
+        return apiRequest<TechnicianWorkOrderDetail>(
           `/workshops/technician/work-orders/${id}/`,
           { method: "GET", requiresAuth: true }
         );
@@ -5061,13 +5157,14 @@ export const api = {
       async updateStatus(
         id: string,
         data: {
-          status: "ASSIGNED" | "IN_PROGRESS" | "AWAITING_PARTS" | "QUALITY_CHECK" | "COMPLETED" | "CANCELLED";
+          status: WorkOrderStatus;
+          progress_notes?: string;
           internal_notes?: string;
           quality_notes?: string;
           cancellation_reason?: string;
         }
-      ): Promise<WorkOrderStatusUpdateResponse> {
-        return apiRequest<WorkOrderStatusUpdateResponse>(
+      ): Promise<TechnicianWorkOrderStatusUpdateResponse> {
+        return apiRequest<TechnicianWorkOrderStatusUpdateResponse>(
           `/workshops/technician/work-orders/${id}/status/`,
           { method: "POST", requiresAuth: true, body: JSON.stringify(data) }
         );
@@ -5080,10 +5177,52 @@ export const api = {
           actual_labour_minutes?: number;
           notes?: string;
         }
-      ): Promise<WorkOrderTaskItem> {
-        return apiRequest<WorkOrderTaskItem>(
+      ): Promise<TechnicianWorkOrderTask> {
+        return apiRequest<TechnicianWorkOrderTask>(
           `/workshops/technician/work-orders/${id}/tasks/${taskId}/`,
           { method: "PATCH", requiresAuth: true, body: JSON.stringify(data) }
+        );
+      },
+      async listLabour(id: string): Promise<{ results: TechnicianWorkOrderLabourEntry[]; count: number }> {
+        return apiRequest<{ results: TechnicianWorkOrderLabourEntry[]; count: number }>(
+          `/workshops/technician/work-orders/${id}/labour/`,
+          { method: "GET", requiresAuth: true }
+        );
+      },
+      async logLabour(
+        id: string,
+        data: {
+          description: string;
+          minutes_spent: number;
+          task_id?: string | null;
+          performed_at?: string | null;
+          notes?: string;
+        }
+      ): Promise<TechnicianWorkOrderLabourEntry> {
+        return apiRequest<TechnicianWorkOrderLabourEntry>(
+          `/workshops/technician/work-orders/${id}/labour/`,
+          { method: "POST", requiresAuth: true, body: JSON.stringify(data) }
+        );
+      },
+      async updateLabour(
+        id: string,
+        entryId: string,
+        data: {
+          description?: string;
+          minutes_spent?: number;
+          performed_at?: string | null;
+          notes?: string;
+        }
+      ): Promise<TechnicianWorkOrderLabourEntry> {
+        return apiRequest<TechnicianWorkOrderLabourEntry>(
+          `/workshops/technician/work-orders/${id}/labour/${entryId}/`,
+          { method: "PATCH", requiresAuth: true, body: JSON.stringify(data) }
+        );
+      },
+      async deleteLabour(id: string, entryId: string): Promise<{ status: string; message: string }> {
+        return apiRequest<{ status: string; message: string }>(
+          `/workshops/technician/work-orders/${id}/labour/${entryId}/`,
+          { method: "DELETE", requiresAuth: true }
         );
       },
       async recordPartUsage(
@@ -5091,14 +5230,15 @@ export const api = {
         data: {
           part_name: string;
           quantity: string | number;
-          unit_cost: string | number;
+          unit_cost?: string | number;
           part_number?: string;
           description?: string;
           inventory_item_id?: string | null;
           catalogue_part_id?: string | null;
+          idempotency_key?: string | null;
         }
-      ): Promise<WorkOrderPartUsageItem> {
-        return apiRequest<WorkOrderPartUsageItem>(
+      ): Promise<TechnicianWorkOrderPartUsage> {
+        return apiRequest<TechnicianWorkOrderPartUsage>(
           `/workshops/technician/work-orders/${id}/parts/`,
           { method: "POST", requiresAuth: true, body: JSON.stringify(data) }
         );
@@ -7547,6 +7687,21 @@ export interface PaginatedNotificationsResponse {
   results: PlatformNotification[];
 }
 
+export interface NotificationPreferenceCategory {
+  key: string;
+  label: string;
+  description: string;
+  critical_note: string;
+  in_app: boolean;
+  email: boolean;
+}
+
+export interface NotificationPreferencesResponse {
+  status: string;
+  email_delivery_available: boolean;
+  categories: NotificationPreferenceCategory[];
+}
+
 // ==========================================
 // Phase 5 Task 3: Returns, Refunds & Disputes
 // ==========================================
@@ -8688,6 +8843,10 @@ export interface WorkshopConversation {
   booking_number: string;
   workshop_id: string;
   workshop_name: string;
+  vehicle_make?: string;
+  vehicle_model?: string;
+  vehicle_year?: number | null;
+  vehicle_registration_plate?: string;
   buyer_id: string;
   buyer_name: string;
   last_message?: {
@@ -8801,6 +8960,8 @@ export interface CreateChangeOrderPayload {
   }>;
 }
 
+export type WorkOrderStatus = "ASSIGNED" | "IN_PROGRESS" | "AWAITING_PARTS" | "QUALITY_CHECK" | "COMPLETED" | "CANCELLED";
+
 export interface WorkOrderSummary {
   id: string;
   work_order_number: string;
@@ -8814,7 +8975,8 @@ export interface WorkOrderSummary {
   vehicle_registration_plate: string;
   lead_technician?: string | null;
   lead_technician_name?: string | null;
-  status: "ASSIGNED" | "IN_PROGRESS" | "AWAITING_PARTS" | "QUALITY_CHECK" | "COMPLETED" | "CANCELLED";
+  lead_technician_is_active?: boolean;
+  status: WorkOrderStatus;
   status_display: string;
   started_at?: string | null;
   completed_at?: string | null;
@@ -8822,6 +8984,7 @@ export interface WorkOrderSummary {
   total_actual_labour_minutes: number;
   total_estimated_labour_minutes: number;
   task_count: number;
+  assigned_technician_ids?: string[];
   authorized_total_amount?: string;
   approved_change_orders_amount?: string;
   has_pending_change_orders?: boolean;
@@ -8877,13 +9040,263 @@ export interface WorkOrderDetail extends WorkOrderSummary {
   invoice_number?: string | null;
 }
 
+export interface TechnicianDashboardSummary {
+  total_assigned_work_orders: number;
+  assigned_count: number;
+  in_progress_count: number;
+  awaiting_parts_count: number;
+  quality_check_count: number;
+  completed_count: number;
+  pending_tasks_count: number;
+  in_progress_tasks_count: number;
+  blocked_tasks_count: number;
+  completed_tasks_count: number;
+  total_labour_minutes_logged: number;
+}
+
+export interface TechnicianDashboardResponse {
+  status: string;
+  workshop: {
+    id: string;
+    business_name: string;
+    city: string;
+  };
+  summary: TechnicianDashboardSummary;
+}
+
+export interface TechnicianInventoryPartItem {
+  id: string;
+  name: string;
+  brand: string;
+  mpn: string;
+  category_name: string;
+  stock_quantity: number;
+  status: string;
+  is_in_stock: boolean;
+}
+
+export interface TechnicianWorkOrderTask {
+  id: string;
+  work_order: string;
+  description: string;
+  assigned_technician?: string | null;
+  assigned_technician_name?: string | null;
+  estimated_labour_minutes: number;
+  actual_labour_minutes: number;
+  status: "PENDING" | "IN_PROGRESS" | "COMPLETED" | "BLOCKED";
+  status_display?: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+  notes?: string;
+  order_index: number;
+  can_current_user_edit: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface TechnicianWorkOrderPartUsage {
+  id: string;
+  work_order: string;
+  part_name: string;
+  part_number?: string;
+  description?: string;
+  catalogue_part?: string | null;
+  inventory_item?: string | null;
+  is_stock_deducted: boolean;
+  quantity: string;
+  usage_date: string;
+  added_by?: string | null;
+  added_by_name?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface TechnicianWorkOrderLabourEntry {
+  id: string;
+  work_order: string;
+  task?: string | null;
+  task_description?: string | null;
+  technician: string;
+  technician_name?: string | null;
+  description: string;
+  minutes_spent: number;
+  performed_at: string;
+  notes?: string;
+  can_edit: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface TechnicianApprovedScopeItem {
+  id: string;
+  item_type: string;
+  description: string;
+  part_number?: string;
+  quantity: string;
+  estimated_labour_minutes?: number | null;
+}
+
+export interface TechnicianRepairActivityItem {
+  id: string;
+  event_type: string;
+  action: string;
+  created_at: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+export interface TechnicianVehicleServiceHistoryItem {
+  id: string;
+  service_title: string;
+  description: string;
+  service_date: string | null;
+  odometer_reading?: number | null;
+  odometer_unit?: string | null;
+  service_centre_name?: string;
+  source?: string;
+}
+
+export interface TechnicianWorkOrderSummary {
+  id: string;
+  work_order_number: string;
+  booking: string;
+  booking_number: string;
+  quotation_number: string;
+  workshop: string;
+  workshop_name: string;
+  workshop_city?: string;
+  buyer_name: string;
+  vehicle?: string | null;
+  vehicle_make: string;
+  vehicle_model: string;
+  vehicle_year: number | null;
+  vehicle_registration_plate: string;
+  vehicle_vin?: string;
+  current_odometer?: number | null;
+  odometer_unit?: string | null;
+  vehicle_odometer_unit?: string | null;
+  odometer_unit_mismatch?: boolean;
+  lead_technician?: string | null;
+  lead_technician_name?: string | null;
+  lead_technician_is_active?: boolean;
+  is_lead_technician: boolean;
+  assigned_technician_ids: string[];
+  my_assigned_tasks_count: number;
+  status: WorkOrderStatus;
+  status_display: string;
+  preferred_date?: string | null;
+  preferred_time_slot?: string;
+  scheduled_appointment_start?: string | null;
+  scheduled_appointment_end?: string | null;
+  schedule_urgency?: "OVERDUE" | "DUE_TODAY" | "DUE_SOON" | "NORMAL" | string;
+  service_summary?: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+  total_actual_labour_minutes: number;
+  total_estimated_labour_minutes: number;
+  task_count: number;
+  completed_task_count: number;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface TechnicianWorkOrderDetail extends TechnicianWorkOrderSummary {
+  buyer_phone?: string;
+  customer_notes?: string;
+  reported_faults?: string;
+  assigned_by_name?: string | null;
+  assigned_at?: string | null;
+  quality_inspected_at?: string | null;
+  quality_inspected_by_name?: string | null;
+  quality_notes?: string;
+  requested_services?: Array<{ id: string; service_name: string; estimated_duration_minutes: number }>;
+  approved_scope_items?: TechnicianApprovedScopeItem[];
+  planned_parts?: TechnicianApprovedScopeItem[];
+  approved_additional_work?: Array<{
+    id: string;
+    change_order_number: string;
+    reason: string;
+    items: Array<{
+      id: string;
+      item_type: string;
+      description: string;
+      part_number?: string;
+      quantity: string;
+    }>;
+  }>;
+  tasks: TechnicianWorkOrderTask[];
+  parts_used: TechnicianWorkOrderPartUsage[];
+  labour_entries: TechnicianWorkOrderLabourEntry[];
+  repair_activity?: TechnicianRepairActivityItem[];
+  vehicle_service_history?: TechnicianVehicleServiceHistoryItem[];
+  available_transitions?: string[];
+}
+
+export interface TechnicianWorkOrderStatusUpdateResponse {
+  status: string;
+  message: string;
+  work_order: TechnicianWorkOrderDetail;
+  warnings?: WorkOrderStatusUpdateWarning[];
+}
+
 export interface WorkshopTechnicianMember {
   id: string;
+  membership_id?: string;
   email: string;
   full_name: string;
   role: string;
   role_display?: string;
   is_active?: boolean;
+  joined_at?: string;
+}
+
+export interface WorkshopTeamMember {
+  id: string;
+  user_id: string;
+  email: string;
+  full_name: string;
+  role: "OWNER" | "ADMIN" | "TECHNICIAN" | "ANALYST" | "MEMBER" | string;
+  role_display: string;
+  is_active: boolean;
+  joined_at: string;
+  updated_at?: string;
+  active_work_orders_count: number;
+  completed_work_orders_count: number;
+  total_work_orders_count: number;
+}
+
+export interface WorkshopTeamSummary {
+  total_count: number;
+  active_technicians_count: number;
+  inactive_technicians_count: number;
+  managers_count: number;
+}
+
+export interface WorkshopTeamListResponse {
+  status: string;
+  summary: WorkshopTeamSummary;
+  results: WorkshopTeamMember[];
+}
+
+export interface WorkshopEligibleUserLookup {
+  user_id: string;
+  email: string;
+  full_name: string;
+  account_active: boolean;
+  membership_id: string | null;
+  current_workshop_role: string | null;
+  current_workshop_status: "NONE" | "ACTIVE" | "INACTIVE";
+  eligible_to_add: boolean;
+}
+
+export interface WorkshopEligibleUserLookupResponse {
+  status: string;
+  user: WorkshopEligibleUserLookup;
+}
+
+export interface WorkshopTeamMutationResponse {
+  status: string;
+  message: string;
+  member: WorkshopTeamMember;
 }
 
 // ==========================================

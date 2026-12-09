@@ -29,7 +29,7 @@ export default function AdminWorkshopManagementView() {
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [verificationFilter, setVerificationFilter] = useState<string>("ALL");
   const [bookingFilter, setBookingFilter] = useState<string>("ALL");
-  const [ordering, setOrdering] = useState<string>("-created_at");
+  const ordering = "-created_at";
 
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
@@ -88,7 +88,13 @@ export default function AdminWorkshopManagementView() {
   }, [currentPage, pageSize, searchQuery, verificationFilter, bookingFilter, ordering]);
 
   useEffect(() => {
-    fetchWorkshops();
+    let ignore = false;
+    Promise.resolve().then(() => {
+      if (!ignore) void fetchWorkshops();
+    });
+    return () => {
+      ignore = true;
+    };
   }, [fetchWorkshops]);
 
   const openDetailDrawer = async (id: string) => {

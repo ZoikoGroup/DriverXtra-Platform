@@ -1,9 +1,13 @@
+from functools import partial
+from django.db import transaction
 from django.utils import timezone
 from rest_framework import generics, permissions, status, views
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.response import Response
 
-from apps.notifications.models import Notification
+from apps.notifications.models import Notification, NotificationPreference
+from apps.notifications.preferences import PREFERENCE_CATEGORIES, merge_category_settings
+from apps.notifications.services import broadcast_unread_count, email_enabled
 from apps.notifications.serializers import NotificationSerializer
 
 TRUE_VALUES = {'true', '1', 'yes'}
@@ -11,8 +15,8 @@ FALSE_VALUES = {'false', '0', 'no'}
 
 
 def recipient_notifications(user):
-    """All notification queries are scoped to the authenticated recipient."""
-    return Notification.objects.filter(recipient=user)
+    """All notification queries are scoped to the authenticated recipient's visible inbox."""
+    return Notification.objects.filter(recipient=user, in_app_suppressed=False)
 
 
 class NotificationListView(generics.ListAPIView):
@@ -64,6 +68,7 @@ class NotificationMarkReadView(views.APIView):
             notification.is_read = True
             notification.read_at = timezone.now()
             notification.save(update_fields=['is_read', 'read_at', 'updated_at'])
+            transaction.on_commit(partial(broadcast_unread_count, request.user.id), robust=True)
         return Response(
             {
                 "status": "success",
@@ -88,6 +93,8 @@ class NotificationMarkAllReadView(views.APIView):
             read_at=now,
             updated_at=now,
         )
+        if updated:
+            transaction.on_commit(partial(broadcast_unread_count, request.user.id), robust=True)
         return Response(
             {
                 "status": "success",
@@ -107,8 +114,70 @@ class NotificationDeleteView(views.APIView):
 
     def delete(self, request, id):
         notification = generics.get_object_or_404(recipient_notifications(request.user), id=id)
+        was_unread = not notification.is_read
         notification.delete()
+        if was_unread:
+            transaction.on_commit(partial(broadcast_unread_count, request.user.id), robust=True)
         return Response(
             {"status": "success", "message": "Notification deleted."},
             status=status.HTTP_200_OK,
         )
+
+
+def _serialize_preferences_payload(pref: NotificationPreference) -> dict:
+    merged = merge_category_settings(pref.category_settings)
+    categories = [
+        {
+            "key": cat.key,
+            "label": cat.label,
+            "description": cat.description,
+            "critical_note": cat.critical_note,
+            "in_app": merged[cat.key]["in_app"],
+            "email": merged[cat.key]["email"],
+        }
+        for cat in PREFERENCE_CATEGORIES
+    ]
+    return {
+        "status": "success",
+        "email_delivery_available": email_enabled(),
+        "categories": categories,
+    }
+
+
+class NotificationPreferenceView(views.APIView):
+    """Retrieve or update the authenticated user's notification channel preferences.
+
+    GET /api/v1/notifications/preferences/
+    PATCH /api/v1/notifications/preferences/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        pref, _ = NotificationPreference.objects.get_or_create(user=request.user)
+        return Response(_serialize_preferences_payload(pref), status=status.HTTP_200_OK)
+
+    def patch(self, request):
+        updates = request.data.get("categories")
+        if not isinstance(updates, dict) or not updates:
+            raise DRFValidationError({"categories": "Must be a non-empty object keyed by category."})
+
+        pref, _ = NotificationPreference.objects.get_or_create(user=request.user)
+        merged = merge_category_settings(pref.category_settings)
+        valid_keys = {cat.key for cat in PREFERENCE_CATEGORIES}
+
+        for key, value in updates.items():
+            if key not in valid_keys:
+                raise DRFValidationError({"categories": f"Unknown notification category '{key}'."})
+            if not isinstance(value, dict):
+                raise DRFValidationError({"categories": f"Channel settings for '{key}' must be an object."})
+            for channel in ("in_app", "email"):
+                if channel in value:
+                    if not isinstance(value[channel], bool):
+                        raise DRFValidationError(
+                            {"categories": f"'{key}.{channel}' must be a boolean."}
+                        )
+                    merged[key][channel] = value[channel]
+
+        pref.category_settings = merged
+        pref.save(update_fields=["category_settings", "updated_at"])
+        return Response(_serialize_preferences_payload(pref), status=status.HTTP_200_OK)

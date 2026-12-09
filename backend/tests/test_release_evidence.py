@@ -519,5 +519,8 @@ def test_existing_workflow_uploads_evidence_and_fails_on_unsuccessful_checks():
     assert "steps.primary_upload.outputs.artifact-digest" in contents
     assert "retention-days: 90" in contents
     assert "release-evidence-final.json" in contents
+    assert 'if [[ "${EVIDENCE_OUTCOME}" != "success"' in contents
+    assert 'exit 1' in contents
     deploy_job = contents.split("\n  deploy:\n", 1)[1]
-    assert "needs:" not in deploy_job
+    assert "needs: [technical-evidence]" in deploy_job
+    assert "needs.technical-evidence.result == 'success'" in deploy_job

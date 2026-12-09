@@ -31,6 +31,14 @@ from apps.workshops.models import (
 )
 from platform_core.audit.writer import record_audit_entry
 from apps.notifications.services import create_notification
+from apps.workshops.notification_helpers import (
+    buyer_workshop_booking_link,
+    dispatch_notifications,
+    get_work_order_assigned_technicians,
+    get_workshop_manager_recipients,
+    technician_work_order_link,
+    workshop_manager_booking_link,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -200,16 +208,11 @@ class WorkshopRefundService:
 
         clean_reason = reason.strip()
 
-        # Enforce permission: Buyer, workshop staff, or platform admin
+        # Enforce permission: Buyer, workshop manager (OWNER/ADMIN), or effective platform oversight/admin
+        from apps.workshops.permissions import is_workshop_manager
         is_owner = (actor.id == booking.buyer_id)
-        is_staff = getattr(actor, 'is_staff', False) or getattr(actor, 'is_superuser', False)
-        if not is_owner and not is_staff:
-            org = getattr(booking.workshop, 'organisation', None)
-            is_org_member = False
-            if org and hasattr(org, 'memberships'):
-                is_org_member = org.memberships.filter(user=actor, is_active=True).exists()
-            if not is_org_member:
-                raise DjangoValidationError("You do not have permission to cancel this booking.")
+        if not is_owner and not is_workshop_manager(actor, booking.workshop):
+            raise DjangoValidationError("You do not have permission to cancel this booking.")
 
         created_refund_jobs: List[Tuple[WorkshopRefund, str, Any]] = []
 
@@ -359,18 +362,61 @@ class WorkshopRefundService:
             )
 
             try:
-                recipient = locked_booking.workshop.organisation.created_by if actor == locked_booking.buyer else locked_booking.buyer
-                if recipient and audit:
-                    create_notification(
-                        recipient=recipient,
-                        audit_entry=audit,
-                        title=f"Booking Cancelled #{locked_booking.booking_number}",
-                        message=f"Booking #{locked_booking.booking_number} was cancelled by {actor.full_name or actor.email}. Reason: {clean_reason}",
-                        link="/platform",
-                        resource_type="WorkshopBooking",
-                        resource_id=str(locked_booking.id),
-                        event_type="workshop.booking.cancelled",
-                    )
+                if audit:
+                    if actor.id == locked_booking.buyer_id:
+                        managers = get_workshop_manager_recipients(
+                            locked_booking.workshop,
+                            exclude_user_id=actor.id,
+                        )
+                        dispatch_notifications(
+                            managers,
+                            audit_entry=audit,
+                            title=f"Booking Cancelled #{locked_booking.booking_number}",
+                            message=f"Booking #{locked_booking.booking_number} was cancelled by {actor.full_name or actor.email}. Reason: {clean_reason}",
+                            link=workshop_manager_booking_link(locked_booking.id),
+                            resource_type="WorkshopBooking",
+                            resource_id=str(locked_booking.id),
+                            event_type="workshop.booking.cancelled",
+                        )
+                    else:
+                        create_notification(
+                            recipient=locked_booking.buyer,
+                            audit_entry=audit,
+                            title=f"Booking Cancelled #{locked_booking.booking_number}",
+                            message=f"Booking #{locked_booking.booking_number} was cancelled by {actor.full_name or actor.email}. Reason: {clean_reason}",
+                            link=buyer_workshop_booking_link(locked_booking.id),
+                            resource_type="WorkshopBooking",
+                            resource_id=str(locked_booking.id),
+                            event_type="workshop.booking.cancelled",
+                        )
+
+                if locked_wo:
+                    assigned_techs = get_work_order_assigned_technicians(locked_wo, exclude_user_id=actor.id)
+                    if assigned_techs:
+                        wo_cancel_audit = record_audit_entry(
+                            event_type="workshop.workorder.cancelled",
+                            action="workshop:workorder.status_update",
+                            resource_type="WorkOrder",
+                            resource_id=str(locked_wo.id),
+                            actor_id=actor.id,
+                            metadata={
+                                "work_order_number": locked_wo.work_order_number,
+                                "booking_number": locked_booking.booking_number,
+                                "previous_status": getattr(work_order, "status", None),
+                                "new_status": WorkOrderStatusChoices.CANCELLED,
+                                "reason": clean_reason,
+                            },
+                        )
+                        dispatch_notifications(
+                            assigned_techs,
+                            audit_entry=wo_cancel_audit,
+                            title=f"Work Order Cancelled #{locked_wo.work_order_number}",
+                            message=f"Work Order #{locked_wo.work_order_number} (Booking #{locked_booking.booking_number}) was cancelled. Reason: {clean_reason}",
+                            link=technician_work_order_link(locked_wo.id),
+                            resource_type="WorkOrder",
+                            resource_id=str(locked_wo.id),
+                            event_type="workshop.workorder.cancelled",
+                        )
             except Exception as e:
                 logger.warning("Failed to dispatch cancellation notification: %s", e)
 
