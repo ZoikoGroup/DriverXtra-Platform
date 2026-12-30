@@ -7,12 +7,87 @@ import urllib.parse
 import urllib.request
 import uuid
 from decimal import Decimal
-from typing import Dict, Any, Tuple, Optional
+from typing import Dict, Any, Tuple, Optional, List
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from apps.marketplace.payments.base import BasePaymentProvider
 from apps.marketplace.payments.currency_registry import SUPPORTED_STRIPE_CURRENCIES, get_currency_symbol
+from common.security import is_placeholder_secret
 
 logger = logging.getLogger(__name__)
+
+
+# Authoritative Stripe Checkout payment method capability specs.
+# Existence in a country catalog does NOT imply merchant capability; each non-card method also requires
+# currency compatibility AND explicit merchant-account activation via settings/config.
+STRIPE_PAYMENT_METHOD_SPECS: Dict[str, Dict[str, Any]] = {
+    'CARDS': {
+        'stripe_type': 'card',
+        'currencies': None,  # valid across all supported Stripe currencies
+        'deprecated': False,
+        'async_settlement': False,
+    },
+    'WALLETS': {
+        'stripe_type': 'card',  # Apple Pay / Google Pay operate via Stripe Checkout card presentment
+        'currencies': None,
+        'deprecated': False,
+        'async_settlement': False,
+    },
+    'BACS_DIRECT_DEBIT': {
+        'stripe_type': 'bacs_debit',
+        'currencies': frozenset({'GBP'}),
+        'deprecated': False,
+        'async_settlement': True,
+    },
+    'SEPA_DEBIT': {
+        'stripe_type': 'sepa_debit',
+        'currencies': frozenset({'EUR'}),
+        'deprecated': False,
+        'async_settlement': True,
+    },
+    'IDEAL': {
+        'stripe_type': 'ideal',
+        'currencies': frozenset({'EUR'}),
+        'deprecated': False,
+        'async_settlement': False,
+    },
+    'KLARNA': {
+        'stripe_type': 'klarna',
+        'currencies': frozenset({'GBP', 'EUR', 'AUD', 'USD'}),
+        'deprecated': False,
+        'async_settlement': False,
+    },
+    'CARTES_BANCAIRES': {
+        'stripe_type': 'card',  # French co-badged card routing handled by Stripe card presentment
+        'currencies': frozenset({'EUR'}),
+        'deprecated': False,
+        'async_settlement': False,
+    },
+    'BECS_DEBIT': {
+        'stripe_type': 'au_becs_debit',
+        'currencies': frozenset({'AUD'}),
+        'deprecated': False,
+        'async_settlement': True,
+    },
+    'PAYNOW': {
+        'stripe_type': 'paynow',
+        'currencies': frozenset({'SGD'}),
+        'deprecated': False,
+        'async_settlement': True,
+    },
+    'ACH_DEBIT': {
+        'stripe_type': 'us_bank_account',
+        'currencies': frozenset({'USD'}),
+        'deprecated': False,
+        'async_settlement': True,
+    },
+    'SOFORT': {
+        'stripe_type': None,
+        'currencies': frozenset(),
+        'deprecated': True,
+        'async_settlement': True,
+    },
+}
 
 
 class StripePaymentProvider(BasePaymentProvider):
@@ -35,6 +110,201 @@ class StripePaymentProvider(BasePaymentProvider):
         self.secret_key = secret_key if secret_key is not None else getattr(settings, 'STRIPE_SECRET_KEY', 'sk_test_placeholder_secret')
         self.webhook_secret = webhook_secret if webhook_secret is not None else getattr(settings, 'STRIPE_WEBHOOK_SECRET', 'whsec_test_placeholder_secret')
         self.test_mode = test_mode if test_mode is not None else self._is_test_mode_allowed()
+
+        # Enforce matching test / live key pair consistency when explicit pair is supplied or outside unit tests
+        clean_pub = (self.publishable_key or '').strip()
+        clean_sec = (self.secret_key or '').strip()
+        strict_pair_check = (publishable_key is not None and secret_key is not None) or not getattr(settings, 'IS_TESTING', False)
+        if strict_pair_check:
+            if clean_pub.startswith('pk_test_') and not is_placeholder_secret(clean_pub):
+                if clean_sec.startswith('sk_live_'):
+                    raise ValidationError(
+                        "Stripe configuration mismatch: test Publishable Key ('pk_test_...') cannot be paired with a live Secret Key."
+                    )
+            elif clean_pub.startswith('pk_live_'):
+                if clean_sec.startswith(('sk_test_', 'sk_test_placeholder')):
+                    raise ValidationError(
+                        "Stripe configuration mismatch: live Publishable Key ('pk_live_...') cannot be paired with a test Secret Key."
+                    )
+
+    def supports_currency(self, currency: Optional[str]) -> bool:
+        """True if in default Stripe currency set or explicitly activated in an ENABLED CountryGate."""
+        clean = (currency or '').strip().upper()
+        if not clean or clean == 'INR':
+            return False
+        if clean in self.supported_currencies:
+            return True
+        from platform_core.regional.specs import get_country_gate_status, is_supported_country
+        from platform_core.regional.specs import resolve_currency_to_default_country
+
+        default_country = resolve_currency_to_default_country(clean)
+        if default_country and is_supported_country(default_country):
+            gate = get_country_gate_status(default_country)
+            return bool(gate and gate['status'] == 'ENABLED')
+        return False
+
+    def get_verified_enabled_methods(self, country_code: Optional[str] = None) -> List[str]:
+        """Returns logical payment methods explicitly enabled on this Stripe merchant account.
+
+        Defaults strictly to ['CARDS'] so local payment rails (SEPA_DEBIT, BECS_DEBIT, PAYNOW, etc.)
+        are never assumed available solely from country catalog metadata.
+        """
+        by_country = getattr(settings, 'STRIPE_ENABLED_PAYMENT_METHODS_BY_COUNTRY', None)
+        clean_country = (country_code or '').strip().upper()
+        configured_list = None
+        if isinstance(by_country, dict) and clean_country in by_country:
+            configured_list = by_country.get(clean_country)
+        else:
+            global_methods = getattr(settings, 'STRIPE_ENABLED_PAYMENT_METHODS', None)
+            if global_methods is not None:
+                configured_list = global_methods
+
+        if not configured_list:
+            return ['CARDS']
+
+        out: List[str] = []
+        for item in configured_list:
+            m = str(item or '').strip().upper()
+            spec = STRIPE_PAYMENT_METHOD_SPECS.get(m)
+            if spec and not spec.get('deprecated') and m not in out:
+                out.append(m)
+        if 'CARDS' not in out:
+            out.insert(0, 'CARDS')
+        return out
+
+    def resolve_checkout_payment_methods(
+        self,
+        currency: str,
+        country_code: Optional[str] = None,
+        requested_methods: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Validates and maps regional payment methods to Stripe Checkout `payment_method_types`."""
+        from platform_core.regional.specs import get_global_country_config, normalize_global_country_code
+
+        curr_clean = str(currency or '').strip().upper()
+        if not self.supports_currency(curr_clean):
+            supported = ', '.join(sorted(self.supported_currencies))
+            raise ValueError(
+                f"Stripe international provider does not support currency '{curr_clean}'; supported: {supported}."
+            )
+
+        norm_country = normalize_global_country_code(country_code) if country_code else None
+        spec = get_global_country_config(norm_country) if norm_country else None
+        if spec and spec.default_currency.value != curr_clean:
+            raise ValueError(
+                f"Currency '{curr_clean}' does not match country '{norm_country}' "
+                f"(expected '{spec.default_currency.value}')."
+            )
+
+        catalog_methods = list(spec.payment_config.get_payment_summary().get('domestic_methods', ['CARDS'])) if spec else ['CARDS']
+        verified_methods = self.get_verified_enabled_methods(norm_country)
+
+        def _is_currency_compatible(method_code: str) -> bool:
+            pm_spec = STRIPE_PAYMENT_METHOD_SPECS.get(method_code)
+            if not pm_spec or pm_spec.get('deprecated') or not pm_spec.get('stripe_type'):
+                return False
+            allowed_currencies = pm_spec.get('currencies')
+            return allowed_currencies is None or curr_clean in allowed_currencies
+
+        currency_compatible = [m for m in catalog_methods if _is_currency_compatible(m)]
+        enabled_compatible = [
+            m for m in verified_methods
+            if _is_currency_compatible(m) and (not spec or m in catalog_methods or m == 'CARDS')
+        ]
+        unverified_methods = [m for m in catalog_methods if m not in enabled_compatible]
+
+        if requested_methods is not None:
+            if not requested_methods:
+                raise ValueError("At least one supported payment method must be specified.")
+            chosen_logical: List[str] = []
+            for raw_m in requested_methods:
+                m_up = str(raw_m or '').strip().upper()
+                pm_spec = STRIPE_PAYMENT_METHOD_SPECS.get(m_up)
+                if not pm_spec or pm_spec.get('deprecated') or not pm_spec.get('stripe_type'):
+                    raise ValueError(f"Payment method '{raw_m}' is not supported by Stripe Checkout.")
+                if not _is_currency_compatible(m_up):
+                    raise ValueError(
+                        f"Payment method '{m_up}' is not supported for currency '{curr_clean}'."
+                    )
+                if m_up not in enabled_compatible:
+                    raise ValueError(
+                        f"Payment method '{m_up}' is not enabled on the merchant Stripe account for "
+                        f"{norm_country or curr_clean}."
+                    )
+                if m_up not in chosen_logical:
+                    chosen_logical.append(m_up)
+        else:
+            chosen_logical = list(enabled_compatible) or ['CARDS']
+
+        stripe_types: List[str] = []
+        for m_code in chosen_logical:
+            st_type = STRIPE_PAYMENT_METHOD_SPECS[m_code]['stripe_type']
+            if st_type and st_type not in stripe_types:
+                stripe_types.append(st_type)
+
+        return {
+            'country_code': norm_country,
+            'currency': curr_clean,
+            'configured_methods': catalog_methods,
+            'currency_compatible_methods': currency_compatible,
+            'verified_enabled_methods': enabled_compatible,
+            'unverified_configured_methods': unverified_methods,
+            'selected_methods': chosen_logical,
+            'stripe_payment_method_types': stripe_types or ['card'],
+        }
+
+    def get_account_capabilities(self, country_code: Optional[str] = None, currency: Optional[str] = None) -> Dict[str, Any]:
+        """Returns Stripe presentment currency & verified method capabilities from regional config + key readiness."""
+        from platform_core.regional.specs import get_global_country_config, normalize_global_country_code
+
+        norm_country = normalize_global_country_code(country_code) if country_code else None
+        spec = get_global_country_config(norm_country) if norm_country else None
+        curr_clean = (currency or (spec.default_currency.value if spec else '')).strip().upper()
+        payment_summary = spec.payment_config.get_payment_summary() if spec else {}
+        catalog_methods = list(payment_summary.get('domestic_methods', ['CARDS']))
+        provider_ready = bool(spec.provider_ready) if spec else False
+        merchant_eligible = bool(payment_summary.get('merchant_eligible', provider_ready)) if spec else False
+        live_eligible = bool(provider_ready and merchant_eligible)
+        currency_supported = self.supports_currency(curr_clean) if curr_clean else True
+
+        verified_methods: List[str] = []
+        currency_compatible: List[str] = []
+        unverified_methods: List[str] = list(catalog_methods)
+        stripe_pm_types: List[str] = ['card']
+
+        if curr_clean and currency_supported and (not spec or spec.default_currency.value == curr_clean):
+            resolved = self.resolve_checkout_payment_methods(curr_clean, norm_country)
+            verified_methods = resolved['verified_enabled_methods']
+            currency_compatible = resolved['currency_compatible_methods']
+            unverified_methods = resolved['unverified_configured_methods']
+            stripe_pm_types = resolved['stripe_payment_method_types']
+
+        return {
+            'provider': self.provider_name,
+            'is_ready': self.is_ready and (self.test_mode or live_eligible),
+            'currency_supported': currency_supported,
+            'configured_methods': catalog_methods,
+            'currency_compatible_methods': currency_compatible,
+            'verified_enabled_methods': verified_methods,
+            'supported_methods': verified_methods,
+            'unverified_configured_methods': unverified_methods,
+            'stripe_payment_method_types': stripe_pm_types,
+            'provider_ready': provider_ready,
+            'merchant_eligible': merchant_eligible,
+            'live_eligible': live_eligible,
+            'test_mode': self.test_mode,
+        }
+
+    @property
+    def has_valid_webhook_secret(self) -> bool:
+        """True when webhook_secret is present, non-placeholder, starts with whsec_, and matches live mode."""
+        clean = (self.webhook_secret or '').strip()
+        if not clean or is_placeholder_secret(clean) or not clean.startswith('whsec_') or len(clean) < 12:
+            return False
+        clean_sec = (self.secret_key or '').strip().lower()
+        if not self.test_mode and clean_sec.startswith('sk_live_') and clean.lower().startswith('whsec_test_'):
+            return False
+        return True
 
     @property
     def is_configured(self) -> bool:
@@ -70,8 +340,10 @@ class StripePaymentProvider(BasePaymentProvider):
         )
 
     def _to_minor_units(self, amount: Decimal, currency: str = 'GBP') -> int:
-        """Converts decimal amount to integer minor units (e.g. 1 GBP = 100 pence, 1 USD = 100 cents)."""
-        return int(round(Decimal(str(amount)) * 100))
+        """Converts decimal amount to Stripe integer presentment units (0, 2, or 3-decimal aware)."""
+        from platform_core.regional.money import to_stripe_presentment_amount
+
+        return to_stripe_presentment_amount(Decimal(str(amount)), currency or 'GBP')
 
     def _to_pence(self, amount: Decimal) -> int:
         return self._to_minor_units(amount)
@@ -81,6 +353,7 @@ class StripePaymentProvider(BasePaymentProvider):
         order: Any,
         return_url: Optional[str] = None,
         cancel_url: Optional[str] = None,
+        payment_methods: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         Creates a Stripe Checkout session for hosted payment redirection.
@@ -88,9 +361,27 @@ class StripePaymentProvider(BasePaymentProvider):
         In test mode or mock settings, creates a deterministic test Checkout session with checkout_url.
         """
         order_currency = str(getattr(order, 'currency', '') or '').strip().upper()
-        if not self.supports_currency(order_currency):
-            supported = ', '.join(sorted(self.supported_currencies))
-            raise ValueError(f"Stripe international provider does not support currency '{order_currency}'; supported: {supported}.")
+        from platform_core.regional.specs import normalize_global_country_code
+
+        raw_code = getattr(order, 'country_code', None)
+        raw_shipping = getattr(order, 'shipping_country', None)
+        code_str = raw_code.strip() if isinstance(raw_code, str) and raw_code.strip() else None
+        ship_str = raw_shipping.strip() if isinstance(raw_shipping, str) and raw_shipping.strip() else None
+
+        norm_code = normalize_global_country_code(code_str) if code_str else None
+        norm_ship = normalize_global_country_code(ship_str) if ship_str else None
+        if norm_code and norm_ship and norm_code != norm_ship:
+            raise ValueError(
+                f"Order country_code '{norm_code}' conflicts with shipping_country '{ship_str}'."
+            )
+        country_str = norm_code or norm_ship or code_str or ship_str
+
+        pm_resolution = self.resolve_checkout_payment_methods(
+            currency=order_currency,
+            country_code=country_str,
+            requested_methods=payment_methods,
+        )
+        stripe_pm_types = pm_resolution['stripe_payment_method_types']
 
         amount_minor = self._to_minor_units(order.total_amount, order_currency)
         if amount_minor <= 0:
@@ -149,6 +440,8 @@ class StripePaymentProvider(BasePaymentProvider):
             }
             if buyer_email:
                 params["customer_email"] = buyer_email
+            for idx, pm_type in enumerate(stripe_pm_types):
+                params[f"payment_method_types[{idx}]"] = pm_type
 
             encoded_data = urllib.parse.urlencode(params).encode('utf-8')
             req = urllib.request.Request(
@@ -184,6 +477,7 @@ class StripePaymentProvider(BasePaymentProvider):
                         "amount": str(order.total_amount),
                         "amount_minor": amount_minor,
                         "currency": order_currency,
+                        "payment_method_types": stripe_pm_types,
                         "publishable_key": self.publishable_key,
                         "metadata": {
                             "order_number": order_number,
@@ -236,6 +530,7 @@ class StripePaymentProvider(BasePaymentProvider):
                 "amount": str(order.total_amount),
                 "amount_minor": amount_minor,
                 "currency": order_currency,
+                "payment_method_types": stripe_pm_types,
                 "publishable_key": self.publishable_key,
                 "metadata": {
                     "order_number": order_number,
@@ -264,8 +559,8 @@ class StripePaymentProvider(BasePaymentProvider):
         """
         order_num = str(getattr(order, 'order_number', '') or getattr(order, 'id', ''))
         order_currency = str(getattr(order, 'currency', '') or '').strip().upper()
-        # Strict currency enforcement
-        if order_currency not in self.supported_currencies:
+        # Strict currency enforcement (checks static Stripe set + CountryGate enabled currencies)
+        if not self.supports_currency(order_currency):
             supported = ', '.join(sorted(self.supported_currencies))
             return False, f"Stripe provider does not support currency '{order_currency}'; supported: {supported}.", {}
 
@@ -630,8 +925,8 @@ class StripePaymentProvider(BasePaymentProvider):
         POST https://api.stripe.com/v1/refunds
         Falls back to deterministic test mode when test_mode is enabled.
         """
-        curr_clean = str(currency or 'GBP').strip().upper()
-        if curr_clean not in self.supported_currencies:
+        curr_clean = str(currency or '').strip().upper()
+        if not self.supports_currency(curr_clean):
             supported = ', '.join(sorted(self.supported_currencies))
             return False, f"Stripe provider does not support currency '{currency}' for refunds; supported: {supported}.", {}
 

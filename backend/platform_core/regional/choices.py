@@ -28,4 +28,7 @@ class TaxScheme(models.TextChoices):
     """Sovereign indirect tax schemes."""
     GST = 'GST', 'Goods and Services Tax'
     VAT = 'VAT', 'Value Added Tax'
+    SALES_TAX = 'SALES_TAX', 'Sales Tax'
+    NONE = 'NONE', 'No Indirect Tax Configured'
+    OTHER = 'OTHER', 'Other Indirect Tax'
 

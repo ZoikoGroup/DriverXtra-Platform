@@ -29,7 +29,10 @@ from django.utils import timezone
 from .choices import SupplierRegistrationState
 from .models_data import TaxTransactionContext
 from platform_core.regional.validators import (
+    validate_au_abn_format,
     validate_gstin_format,
+    validate_ie_vat_format,
+    validate_sg_gst_format,
     validate_uk_vat_format,
     normalize_country_code,
 )
@@ -37,8 +40,13 @@ from platform_core.regional.validators import (
 
 def _normalize_jurisdiction(jur: Optional[str], country_code: str) -> str:
     """Normalizes state/subdivision string to canonical ISO 3166-2 format."""
+    from platform_core.regional.specs import get_global_country_config
+
     if not jur or not str(jur).strip():
-        return "GB-ENG" if country_code == "GB" else "IN-MH"
+        spec = get_global_country_config(country_code)
+        if spec:
+            return spec.default_jurisdiction
+        return "GB-ENG" if country_code == "GB" else ("IN-MH" if country_code == "IN" else f"{country_code}-01")
 
     clean = str(jur).strip().upper()
     if country_code == "IN":
@@ -62,7 +70,9 @@ def _normalize_jurisdiction(jur: Optional[str], country_code: str) -> str:
             return "GB-NIR"
         return "GB-ENG"
 
-    return clean
+    if clean.startswith(f"{country_code}-"):
+        return clean
+    return f"{country_code}-{clean}"
 
 
 def resolve_marketplace_supplier_tax_context(
@@ -81,10 +91,18 @@ def resolve_marketplace_supplier_tax_context(
     5. Direct seller / organisation tax attributes
     6. Default unverified or below-threshold fallback (catalogue classification never implies supplier registration)
     """
-    country_clean = (normalize_country_code(country_code) or "IN").upper()
-    currency = "GBP" if country_clean == "GB" else "INR"
+    from platform_core.regional.specs import get_global_country_config
+    from .exceptions import TaxEngineError
+
+    country_clean = (normalize_country_code(country_code) or "").upper()
+    if not country_clean:
+        raise TaxEngineError("Country code is required to resolve supplier tax context.")
+    spec = get_global_country_config(country_clean)
+    currency = spec.default_currency.value if spec else ("GBP" if country_clean == "GB" else ("INR" if country_clean == "IN" else ""))
+    if not currency:
+        raise TaxEngineError(f"Unsupported country '{country_code}' for supplier tax context.")
     deliv_jur = _normalize_jurisdiction(delivery_jurisdiction, country_clean)
-    default_supp_jur = "GB-ENG" if country_clean == "GB" else "IN-MH"
+    default_supp_jur = deliv_jur or (spec.default_jurisdiction if spec else ("GB-ENG" if country_clean == "GB" else "IN-MH"))
     tx_date = timezone.now().strftime("%Y-%m-%d")
 
     seller = getattr(listing, "seller", None)
@@ -184,8 +202,20 @@ def resolve_marketplace_supplier_tax_context(
     # Note: Trade approval of SellerApplication is NOT proof of active government tax registration.
     # Syntactic format validation of a claimed tax ID confirms syntax only, not portal validity.
     app = None
-    if seller and hasattr(seller, "seller_applications"):
-        app = seller.seller_applications.filter(status="APPROVED").order_by("-created_at").first()
+    if seller:
+        if hasattr(seller, "_prefetched_approved_seller_apps"):
+            prefetched_apps = seller._prefetched_approved_seller_apps
+            app = prefetched_apps[0] if prefetched_apps else None
+        elif hasattr(seller, "_prefetched_objects_cache") and "seller_applications" in seller._prefetched_objects_cache:
+            approved_apps = [
+                candidate
+                for candidate in seller._prefetched_objects_cache["seller_applications"]
+                if getattr(candidate, "status", None) == "APPROVED"
+            ]
+            approved_apps.sort(key=lambda candidate: getattr(candidate, "created_at", None) or "", reverse=True)
+            app = approved_apps[0] if approved_apps else None
+        elif hasattr(seller, "seller_applications"):
+            app = seller.seller_applications.filter(status="APPROVED").order_by("-created_at").first()
 
     if app is not None:
         raw_tax_id = (getattr(app, "tax_id", "") or "").strip()
@@ -202,7 +232,18 @@ def resolve_marketplace_supplier_tax_context(
         )
 
         if raw_tax_id:
-            valid_format = validate_gstin_format(raw_tax_id) if country_clean == "IN" else validate_uk_vat_format(raw_tax_id)
+            if country_clean == "IN":
+                valid_format = validate_gstin_format(raw_tax_id)
+            elif country_clean == "GB":
+                valid_format = validate_uk_vat_format(raw_tax_id)
+            elif country_clean == "IE":
+                valid_format = validate_ie_vat_format(raw_tax_id)
+            elif country_clean == "AU":
+                valid_format = validate_au_abn_format(raw_tax_id)
+            elif country_clean == "SG":
+                valid_format = validate_sg_gst_format(raw_tax_id)
+            else:
+                valid_format = len(raw_tax_id.strip()) >= 4
 
             if not valid_format:
                 # Claimed tax ID is syntactically invalid
@@ -314,8 +355,12 @@ def resolve_marketplace_supplier_tax_context(
             # 0% GST or non-taxable part: supplier operates below registration threshold
             supp_state = SupplierRegistrationState.NOT_LIABLE_TO_REGISTER
             can_collect = False
-    else:
+    elif country_clean == "GB":
         # UK: Supplier operates below the £90,000 threshold without verified VAT registration on file.
+        supp_state = SupplierRegistrationState.NOT_LIABLE_TO_REGISTER
+        can_collect = False
+    else:
+        # Global configured markets: non-collecting unless verified registration is on record
         supp_state = SupplierRegistrationState.NOT_LIABLE_TO_REGISTER
         can_collect = False
 

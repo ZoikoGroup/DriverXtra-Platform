@@ -44,6 +44,7 @@ from apps.marketplace.models import (
 from apps.marketplace.advertising_pricing import (
     calculate_campaign_pricing,
     calculate_pro_rata_refund,
+    get_advertising_country_readiness,
     normalize_advertising_country,
     is_live_advertising_payment_authorized,
     is_live_advertising_charge_authorized,
@@ -51,6 +52,15 @@ from apps.marketplace.advertising_pricing import (
 )
 from apps.notifications.services import create_notification, get_platform_staff_recipients
 from platform_core.audit.writer import record_audit_entry
+from platform_core.regional import (
+    derive_country_from_jurisdiction,
+    derive_regional_context_for_vehicle_and_buyer,
+    get_default_currency_for_country,
+    is_supported_country,
+    normalize_country_code,
+)
+
+from platform_core.regional.money import from_minor_units, is_valid_iso_currency_code
 
 logger = logging.getLogger(__name__)
 
@@ -78,10 +88,15 @@ def _is_advertising_manager(user) -> bool:
 class AdvertisingOrderAdapter:
     """Adapter class presenting an AdvertisingCampaign as an Order-compatible object for payment providers."""
     def __init__(self, campaign: AdvertisingCampaign):
+        from platform_core.regional.money import from_minor_units, is_valid_iso_currency_code
+
         self.id = campaign.id
         self.order_number = f"AD-{campaign.id.hex[:12].upper()}"
         self.currency = campaign.currency
-        self.total_amount = Decimal(campaign.total_budget_minor) / Decimal(100)
+        if is_valid_iso_currency_code(campaign.currency):
+            self.total_amount = from_minor_units(int(campaign.total_budget_minor), campaign.currency)
+        else:
+            self.total_amount = Decimal(campaign.total_budget_minor) / Decimal(100)
         self.buyer = campaign.seller
         first_name = getattr(campaign.seller, 'first_name', '') or ''
         last_name = getattr(campaign.seller, 'last_name', '') or ''
@@ -92,6 +107,14 @@ class AdvertisingOrderAdapter:
         self.created_at = campaign.created_at
         self.status = 'PENDING'
         self.payment_reference = campaign.payment_reference or ''
+        from platform_core.regional.specs import resolve_currency_to_default_country
+        resolved_country = (
+            getattr(getattr(campaign, 'organisation', None), 'country', None)
+            or resolve_currency_to_default_country(campaign.currency)
+            or ''
+        )
+        self.country_code = str(resolved_country).strip() if isinstance(resolved_country, str) else ''
+        self.shipping_country = self.country_code
 
 
 class AdvertisingCampaignService:
@@ -185,23 +208,89 @@ class AdvertisingCampaignService:
             raise ValidationError({"end_date": "Campaign end_date cannot be earlier than start_date."})
 
         # 4. Currency & Pricing Calculation
+        from platform_core.regional import resolve_organisation_currency
+        from platform_core.regional.validators import normalize_country_code
+
+        org_currency = resolve_organisation_currency(org_obj) if org_obj else None
+        org_country = (
+            normalize_country_code(getattr(org_obj, 'country', None))
+            if org_obj and getattr(org_obj, 'country', None)
+            else None
+        )
+
         final_currency = currency or data.get('currency')
         if not final_currency:
-            final_currency = 'INR' if (org_obj and org_obj.country == 'IN') else 'GBP'
+            if org_currency:
+                final_currency = org_currency
+            elif seller is not None:
+                active_mem = (
+                    OrganisationMembership.objects.filter(
+                        user=seller,
+                        is_active=True,
+                        role__in=(OrganisationRoleChoices.OWNER, OrganisationRoleChoices.ADMIN),
+                    )
+                    .select_related('organisation')
+                    .order_by('-created_at')
+                    .first()
+                )
+                inferred_currency = (
+                    resolve_organisation_currency(active_mem.organisation)
+                    if active_mem and active_mem.organisation
+                    else None
+                )
+                if not inferred_currency:
+                    raise ValidationError(
+                        {"currency": "Campaign currency is required when no dealership organisation country is resolved."}
+                    )
+                final_currency = inferred_currency
+            else:
+                raise ValidationError(
+                    {"currency": "Campaign currency is required when no dealership organisation country is resolved."}
+                )
         final_currency = str(final_currency).strip().upper()
+
+        if org_currency and final_currency != org_currency:
+            raise ValidationError(
+                {"currency": f"Campaign currency '{final_currency}' must match dealership organisation currency '{org_currency}'."}
+            )
 
         country_code = target_country or data.get('target_country')
         if not country_code:
-            country_code = org_obj.country if org_obj else ('IN' if final_currency == 'INR' else 'GB')
+            from platform_core.regional.specs import resolve_currency_to_default_country
 
-        pricing = calculate_campaign_pricing(
-            start_date=final_start_date,
-            end_date=final_end_date,
-            currency=final_currency,
-            package_code=final_package_code,
-            country_code=country_code,
-            duration_days=final_duration_days,
-        )
+            country_code = org_country or resolve_currency_to_default_country(final_currency)
+            if not country_code:
+                raise ValidationError(
+                    {"target_country": "An authoritative organisation country or target_country is required for advertising."}
+                )
+        try:
+            norm_country = normalize_advertising_country(country_code, final_currency)
+        except ValueError as exc:
+            raise ValidationError({"target_country": str(exc)})
+        if org_country and norm_country != org_country:
+            raise ValidationError(
+                {"target_country": f"Target country '{norm_country}' must match dealership organisation country '{org_country}'."}
+            )
+        country_code = norm_country
+
+        adv_readiness = get_advertising_country_readiness(country_code)
+        if not adv_readiness.get('advertising_ready'):
+            reasons = adv_readiness.get('blocking_reasons') or [
+                f"Advertising is not currently enabled for country '{country_code}'."
+            ]
+            raise ValidationError({"target_country": reasons[0]})
+
+        try:
+            pricing = calculate_campaign_pricing(
+                start_date=final_start_date,
+                end_date=final_end_date,
+                currency=final_currency,
+                package_code=final_package_code,
+                country_code=country_code,
+                duration_days=final_duration_days,
+            )
+        except ValueError as exc:
+            raise ValidationError({"pricing": str(exc)})
 
         final_description = description if description is not None else data.get('description', '')
 
@@ -288,6 +377,10 @@ class AdvertisingCampaignService:
                     if campaign.organisation_id:
                         if v_listing.organisation_id != campaign.organisation_id:
                             raise PermissionDenied(f"Vehicle {lid} does not belong to dealership {campaign.organisation.name}.")
+                        if str(v_listing.currency or '').strip().upper() != str(campaign.currency or '').strip().upper():
+                            raise ValidationError(
+                                f"Vehicle '{v_listing.title}' currency ({v_listing.currency}) does not match campaign currency ({campaign.currency})."
+                            )
                     elif v_listing.seller_id != acting_user.id and not _is_advertising_manager(acting_user):
                         raise PermissionDenied(f"You do not own vehicle listing {lid}.")
 
@@ -308,6 +401,10 @@ class AdvertisingCampaignService:
                     if campaign.organisation_id:
                         if p_listing.organisation_id != campaign.organisation_id:
                             raise PermissionDenied(f"Part {lid} does not belong to dealership {campaign.organisation.name}.")
+                        if str(p_listing.currency or '').strip().upper() != str(campaign.currency or '').strip().upper():
+                            raise ValidationError(
+                                f"Part '{p_listing.name}' currency ({p_listing.currency}) does not match campaign currency ({campaign.currency})."
+                            )
                     elif p_listing.seller_id != acting_user.id and not _is_advertising_manager(acting_user):
                         raise PermissionDenied(f"You do not own spare part listing {lid}.")
 
@@ -507,19 +604,50 @@ class AdvertisingCampaignService:
 
         from apps.marketplace.payments.stripe_provider import StripePaymentProvider
         from apps.marketplace.payments.razorpay_provider import RazorpayPaymentProvider
+        from platform_core.regional.money import is_valid_iso_currency_code
+        from platform_core.regional.specs import (
+            get_global_country_config,
+            is_country_gate_enabled,
+            resolve_currency_to_default_country,
+        )
 
         order_adapter = AdvertisingOrderAdapter(campaign)
+        curr_upper = (campaign.currency or '').strip().upper()
+        org_country = getattr(getattr(campaign, 'organisation', None), 'country', None) or resolve_currency_to_default_country(curr_upper)
+        if not org_country:
+            raise ValidationError("Authoritative market country could not be determined for this advertising campaign.")
 
-        if campaign.currency.upper() == 'INR':
-            provider = RazorpayPaymentProvider()
-        elif campaign.currency.upper() == 'GBP':
-            provider = StripePaymentProvider()
-        else:
+        gate_ok, gate_reason = is_country_gate_enabled(
+            org_country,
+            vertical='ADVERTISING',
+            capability='BINDING_QUOTE',
+            currency=curr_upper,
+        )
+        if not gate_ok:
+            raise ValidationError(gate_reason or f"Advertising payments are not enabled in '{org_country}'.")
+
+        adv_readiness = get_advertising_country_readiness(org_country)
+        if not adv_readiness.get('advertising_ready'):
+            reasons = adv_readiness.get('blocking_reasons') or [
+                f"Advertising payments are blocked for country '{org_country}'."
+            ]
+            raise ValidationError(reasons[0])
+
+        from apps.marketplace.payments.service import PaymentService
+
+        provider = PaymentService.get_provider_for_currency_and_country(curr_upper, org_country)
+        if not provider.supports_currency(curr_upper):
             raise ValidationError(f"Unsupported currency for advertising payment: '{campaign.currency}'.")
+        eligibility_err = PaymentService.check_country_payment_eligibility(org_country, curr_upper, provider)
+        if eligibility_err:
+            raise ValidationError(eligibility_err[1])
 
         is_live = not getattr(provider, 'test_mode', True)
         if is_live and not is_live_advertising_charge_authorized():
             raise ValidationError("Live commercial advertising payments are disabled pending formal tax and compliance signoff.")
+
+        if not provider.is_ready:
+            raise ValidationError(f"Payment provider '{provider.provider_name}' is not configured securely for advertising payments.")
 
         session_data = provider.create_payment_session(order_adapter, return_url=return_url, cancel_url=cancel_url)
 
@@ -562,7 +690,24 @@ class AdvertisingCampaignService:
             if not campaign:
                 raise ValidationError(f"Campaign {campaign_id} not found.")
 
-            # Idempotency check: if payment with this gateway_payment_id already exists and is PAID, return early
+            # Idempotency check: prevent duplicate CampaignPayment verification on same campaign or gateway_payment_id
+            if campaign.payment_status == CampaignPaymentStatusChoices.PAID:
+                existing_campaign_payment = (
+                    CampaignPayment.objects.filter(
+                        campaign=campaign,
+                        payment_status=CampaignPaymentStatusChoices.PAID,
+                    )
+                    .order_by('-paid_at', '-created_at')
+                    .first()
+                )
+                if existing_campaign_payment:
+                    logger.info(
+                        "Campaign %s already has confirmed payment %s. Skipping duplicate.",
+                        campaign_id,
+                        existing_campaign_payment.gateway_payment_id,
+                    )
+                    return existing_campaign_payment
+
             existing_payment = CampaignPayment.objects.filter(
                 gateway_payment_id=gateway_payment_id,
                 payment_status=CampaignPaymentStatusChoices.PAID,
@@ -572,8 +717,17 @@ class AdvertisingCampaignService:
                 return existing_payment
 
             # Validate currency and amount
-            if currency.strip().upper() != campaign.currency.strip().upper():
-                raise ValidationError(f"Payment currency mismatch: expected '{campaign.currency}', received '{currency}'.")
+            from platform_core.regional.money import get_currency_exponent, is_valid_iso_currency_code
+
+            clean_currency = (currency or "").strip().upper()
+            if not clean_currency:
+                raise ValidationError("Gateway payment currency is required.")
+            if not is_valid_iso_currency_code(clean_currency):
+                raise ValidationError(
+                    f"Unsupported payment currency '{clean_currency}'."
+                )
+            if clean_currency != campaign.currency.strip().upper():
+                raise ValidationError(f"Payment currency mismatch: expected '{campaign.currency}', received '{clean_currency}'.")
 
             if amount_minor < campaign.total_budget_minor:
                 raise ValidationError(
@@ -587,7 +741,8 @@ class AdvertisingCampaignService:
                 gateway_reference=gateway_reference,
                 gateway_payment_id=gateway_payment_id,
                 amount_minor=amount_minor,
-                currency=currency.strip().upper(),
+                currency=clean_currency,
+                currency_minor_exponent=get_currency_exponent(clean_currency),
                 payment_status=CampaignPaymentStatusChoices.PAID,
                 idempotency_key=idempotency_key or str(uuid.uuid4()),
                 paid_at=timezone.now(),
@@ -640,11 +795,16 @@ class AdvertisingCampaignService:
                 if not activation_held
                 else "advertising.payment.confirmed_activation_held"
             )
+            display_paid = (
+                str(from_minor_units(amount_minor, currency))
+                if is_valid_iso_currency_code(currency)
+                else f"{amount_minor / 100:.2f}"
+            )
             create_notification(
                 recipient=campaign.seller,
                 audit_entry=audit_entry,
                 title="Advertising Payment Confirmed",
-                message=f"Payment of {currency} {amount_minor / 100:.2f} confirmed for campaign '{campaign.title}'. Status: {campaign.get_status_display()}.",
+                message=f"Payment of {currency} {display_paid} confirmed for campaign '{campaign.title}'. Status: {campaign.get_status_display()}.",
                 link=_seller_advertising_link(campaign.id),
                 resource_type="AdvertisingCampaign",
                 resource_id=str(campaign.id),
@@ -810,11 +970,16 @@ class AdvertisingCampaignService:
         )
 
         if campaign.seller:
+            display_refund = (
+                str(from_minor_units(refund_minor, campaign.currency))
+                if is_valid_iso_currency_code(campaign.currency)
+                else f"{refund_minor / 100:.2f}"
+            )
             create_notification(
                 recipient=campaign.seller,
                 audit_entry=audit_entry,
                 title="Advertising Campaign Cancelled",
-                message=f"Campaign '{campaign.title}' has been cancelled. Refund due: {campaign.currency} {refund_minor / 100:.2f}.",
+                message=f"Campaign '{campaign.title}' has been cancelled. Refund due: {campaign.currency} {display_refund}.",
                 link=_seller_advertising_link(campaign.id),
                 resource_type="AdvertisingCampaign",
                 resource_id=str(campaign.id),
@@ -930,7 +1095,9 @@ class AdvertisingCampaignService:
         # Determine gateway provider
         provider_name = (payment.provider or '').upper()
         if not provider_name:
-            provider_name = 'STRIPE' if payment.currency == 'GBP' else 'RAZORPAY'
+            from apps.marketplace.payments.service import PaymentService
+
+            provider_name = PaymentService.get_provider_for_currency_and_country(payment.currency).provider_name
 
         provider = None
         if provider_name == 'STRIPE':
@@ -950,7 +1117,13 @@ class AdvertisingCampaignService:
 
         payment_ref = (payment.gateway_payment_id or payment.gateway_reference or '').strip()
         refund_num = cls.generate_refund_gateway_key(payment.id, ref_op.operation_id)
-        amount_decimal = Decimal(refund_minor) / Decimal(100)
+        from platform_core.regional.money import from_minor_units, is_valid_iso_currency_code
+
+        amount_decimal = (
+            from_minor_units(int(refund_minor), payment.currency)
+            if is_valid_iso_currency_code(payment.currency)
+            else Decimal(refund_minor) / Decimal(100)
+        )
         notes = {
             "campaign_id": str(campaign.id),
             "payment_id": str(payment.id),
@@ -1534,6 +1707,112 @@ class AdvertisingCampaignService:
     # SPONSORED INVENTORY FEED (PUBLIC BROWSE INTEGRATION)
     # =========================================================================
 
+    @staticmethod
+    def _currency_to_supported_country(currency: Optional[str]) -> Optional[str]:
+        clean = (currency or '').strip().upper()
+        if clean == 'INR':
+            return 'IN'
+        if clean == 'GBP':
+            return 'GB'
+        return None
+
+    @classmethod
+    def _resolve_entity_country(cls, organisation=None, currency: Optional[str] = None) -> Optional[str]:
+        """Resolves a supported country code ('IN' or 'GB') from an authoritative org or currency."""
+        if organisation is not None:
+            org_country = normalize_country_code(getattr(organisation, 'country', None))
+            if not org_country:
+                org_country = derive_country_from_jurisdiction(getattr(organisation, 'jurisdiction', None))
+            return org_country if is_supported_country(org_country) else None
+        return cls._currency_to_supported_country(currency)
+
+    @classmethod
+    def _resolve_sponsored_entry_country(cls, entry: SponsoredListing, listing) -> Optional[str]:
+        """Returns the authoritative supported country ('IN' or 'GB') for a sponsored entry, or None."""
+        listing_country = cls._resolve_entity_country(
+            getattr(listing, 'organisation', None),
+            getattr(listing, 'currency', None),
+        )
+        campaign_country = cls._resolve_entity_country(
+            getattr(entry.campaign, 'organisation', None),
+            getattr(entry.campaign, 'currency', None),
+        )
+        if not listing_country or not campaign_country or listing_country != campaign_country:
+            return None
+        return listing_country
+
+    @classmethod
+    def resolve_sponsored_feed_country(
+        cls,
+        user=None,
+        explicit_country: Optional[str] = None,
+    ) -> Optional[str]:
+        """Resolves the target country ('IN' or 'GB') for sponsored-feed requests without inventing a default.
+
+        Priority:
+        1. Explicit `country` query parameter (normalized; raises ValidationError if unsupported/invalid).
+        2. Authenticated user's active organisation country or jurisdiction.
+        3. Authenticated user's saved delivery addresses (default address prioritized).
+        4. Authenticated user's jurisdiction or historical regional buyer context.
+        Returns None when indeterminate (never invents 'GB' or 'IN').
+        """
+        if explicit_country is not None and str(explicit_country).strip():
+            normalized = normalize_country_code(str(explicit_country))
+            if not is_supported_country(normalized):
+                raise ValidationError({
+                    'country': f"Unsupported country '{explicit_country}'. Supported countries are: IN, GB."
+                })
+            return normalized
+
+        if not (user and getattr(user, 'is_authenticated', False)):
+            return None
+
+        # 1. Active organisation membership country or jurisdiction
+        if hasattr(user, 'organisation_memberships'):
+            memberships = (
+                user.organisation_memberships.filter(is_active=True, organisation__is_active=True)
+                .select_related('organisation')
+                .order_by('-created_at', '-id')
+            )
+            org_countries = set()
+            for membership in memberships:
+                org = getattr(membership, 'organisation', None)
+                if not org:
+                    continue
+                org_country = normalize_country_code(getattr(org, 'country', None))
+                if not org_country:
+                    org_country = derive_country_from_jurisdiction(getattr(org, 'jurisdiction', None))
+                if is_supported_country(org_country):
+                    org_countries.add(org_country)
+            if len(org_countries) == 1:
+                return next(iter(org_countries))
+            if len(org_countries) > 1:
+                return None
+
+        # 2. Saved delivery addresses (default address prioritized)
+        if hasattr(user, 'delivery_addresses'):
+            addresses = user.delivery_addresses.order_by('-is_default', '-created_at', '-id')
+            for addr in addresses:
+                addr_country = normalize_country_code(
+                    getattr(addr, 'country_code', None) or getattr(addr, 'country', None)
+                )
+                if is_supported_country(addr_country):
+                    return addr_country
+
+        # 3. Direct user jurisdiction (if present) or stored regional buyer context
+        user_jurisdiction = getattr(user, 'jurisdiction', None)
+        if user_jurisdiction:
+            j_country = derive_country_from_jurisdiction(user_jurisdiction)
+            if is_supported_country(j_country):
+                return j_country
+
+        buyer_ctx = derive_regional_context_for_vehicle_and_buyer(buyer=user)
+        ctx_country = normalize_country_code(buyer_ctx.get('country'))
+        if is_supported_country(ctx_country):
+            return ctx_country
+
+        return None
+
     @classmethod
     def get_sponsored_feed(
         cls,
@@ -1549,14 +1828,25 @@ class AdvertisingCampaignService:
         """
         Fetches up to `limit` active sponsored items for search result placement.
         Strictly guarantees:
+        - Explicit/resolved supported target country is required (never invents 'GB' or 'IN').
         - Campaign is ACTIVE and PAID.
         - Start and end dates are valid (start_date <= today <= end_date).
-        - Underlying inventory is APPROVED and is_active=True.
+        - Underlying inventory is APPROVED, active, and matches target_country safely.
+        - Unknown-country or cross-country mismatched sponsored listings are excluded.
         - Prevents duplicate items.
         Returns a list of eligible SponsoredListing instances.
         """
+        raw_country = target_country if target_country is not None else country
+        if not raw_country or not str(raw_country).strip():
+            return []
+
+        norm_country = normalize_country_code(str(raw_country))
+        if not is_supported_country(norm_country):
+            return []
+
         today = timezone.localdate()
         eff_type = (campaign_type or listing_type or CampaignTypeChoices.VEHICLES).strip().upper()
+        expected_currency = get_default_currency_for_country(norm_country)
 
         active_campaigns = AdvertisingCampaign.objects.filter(
             status=CampaignStatusChoices.ACTIVE,
@@ -1564,6 +1854,10 @@ class AdvertisingCampaignService:
             start_date__lte=today,
             end_date__gte=today,
             campaign_type=eff_type,
+        ).filter(
+            models.Q(organisation__country=norm_country)
+            | models.Q(organisation__isnull=True, currency=expected_currency)
+            | models.Q(organisation__country='', organisation__jurisdiction__startswith=f"{norm_country}-")
         )
 
         entries = (
@@ -1573,13 +1867,16 @@ class AdvertisingCampaignService:
             )
             .select_related(
                 'campaign',
+                'campaign__organisation',
                 'vehicle_listing',
+                'vehicle_listing__organisation',
                 'vehicle_listing__make',
                 'vehicle_listing__model',
                 'part_listing',
+                'part_listing__organisation',
                 'part_listing__category',
             )
-            .order_by('?')[:limit * 3]
+            .order_by('?')
         )
 
         valid_entries = []
@@ -1593,6 +1890,8 @@ class AdvertisingCampaignService:
                 v = entry.vehicle_listing
                 if not v or v.status != ListingStatusChoices.APPROVED or not v.is_active:
                     continue
+                if cls._resolve_sponsored_entry_country(entry, v) != norm_country:
+                    continue
                 if make_name and v.make and v.make.name.lower() != make_name.lower():
                     continue
                 if v.id in seen_listing_ids:
@@ -1603,6 +1902,8 @@ class AdvertisingCampaignService:
             elif eff_type == CampaignTypeChoices.SPARE_PARTS:
                 p = entry.part_listing
                 if not p or p.status != ListingStatusChoices.APPROVED or not p.is_active:
+                    continue
+                if cls._resolve_sponsored_entry_country(entry, p) != norm_country:
                     continue
                 if category_name and p.category and p.category.name.lower() != category_name.lower():
                     continue

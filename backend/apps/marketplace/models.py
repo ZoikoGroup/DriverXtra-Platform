@@ -22,6 +22,13 @@ from apps.catalogue.models import (
     TransmissionChoices,
 )
 from apps.marketplace.tax import calculate_gst_breakdown
+from platform_core.regional.money import (
+    CurrencyDecimalNormalizationMixin,
+    get_currency_exponent,
+    is_valid_iso_currency_code,
+    quantize_for_currency,
+    to_minor_units,
+)
 
 
 class ListingStatusChoices(models.TextChoices):
@@ -65,7 +72,8 @@ class PartConditionChoices(models.TextChoices):
     USED = 'USED', 'Used / Dismantled'
 
 
-class VehicleListing(BaseUUIDModel):
+class VehicleListing(CurrencyDecimalNormalizationMixin, BaseUUIDModel):
+    currency_amount_fields = ('price',)
     """Seller inventory submission for vehicles for sale on the marketplace."""
 
     seller = models.ForeignKey(
@@ -113,8 +121,10 @@ class VehicleListing(BaseUUIDModel):
         default=TransmissionChoices.AUTOMATIC,
     )
     body_type = models.CharField(max_length=50, blank=True)
-    price = models.DecimalField(max_digits=12, decimal_places=2)
+    price = models.DecimalField(max_digits=18, decimal_places=3)
     currency = models.CharField(max_length=10, default='GBP')
+    price_minor = models.BigIntegerField(null=True, blank=True, help_text="Listing price in integer minor units.")
+    currency_minor_exponent = models.PositiveSmallIntegerField(default=2)
     condition = models.CharField(
         max_length=20,
         choices=VehicleConditionChoices.choices,
@@ -164,7 +174,7 @@ class VehicleListing(BaseUUIDModel):
         ]
 
     def __str__(self):
-        return f"{self.title} (£{self.price}) - {self.status}"
+        return f"{self.title} ({self.currency} {self.price}) - {self.status}"
 
     @property
     def masked_vin(self) -> str:
@@ -184,8 +194,21 @@ class VehicleListing(BaseUUIDModel):
             return clean
         return f"{clean[:2]}** ***"
 
+    def save(self, *args, **kwargs):
+        curr = (self.currency or '').strip().upper()
+        if curr and is_valid_iso_currency_code(curr):
+            self.currency_minor_exponent = get_currency_exponent(curr)
+            if self.price is not None:
+                self.price_minor = to_minor_units(self.price, curr)
+                self.price = quantize_for_currency(self.price, curr)
+            update_fields = kwargs.get('update_fields')
+            if update_fields is not None and any(f in update_fields for f in ('price', 'currency')):
+                kwargs['update_fields'] = list(set(update_fields) | {'price_minor', 'currency_minor_exponent'})
+        super().save(*args, **kwargs)
 
-class SparePartListing(BaseUUIDModel):
+
+class SparePartListing(CurrencyDecimalNormalizationMixin, BaseUUIDModel):
+    currency_amount_fields = ('price', 'compare_at_price')
     """Seller inventory submission for spare parts for sale on the marketplace."""
 
     seller = models.ForeignKey(
@@ -217,14 +240,16 @@ class SparePartListing(BaseUUIDModel):
         related_name='marketplace_offers',
     )
     description = models.TextField(blank=True)
-    price = models.DecimalField(max_digits=10, decimal_places=2)
+    price = models.DecimalField(max_digits=18, decimal_places=3)
     compare_at_price = models.DecimalField(
-        max_digits=10,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         null=True,
         blank=True,
     )
     currency = models.CharField(max_length=10, default='GBP')
+    price_minor = models.BigIntegerField(null=True, blank=True, help_text="Listing price in integer minor units.")
+    currency_minor_exponent = models.PositiveSmallIntegerField(default=2)
     country_prices = models.JSONField(
         default=dict,
         blank=True,
@@ -299,7 +324,7 @@ class SparePartListing(BaseUUIDModel):
         ]
 
     def __str__(self):
-        return f"{self.brand} {self.mpn} - {self.name} (£{self.price}) - {self.status}"
+        return f"{self.brand} {self.mpn} - {self.name} ({self.currency} {self.price}) - {self.status}"
 
     @property
     def title(self) -> str:
@@ -311,7 +336,226 @@ class SparePartListing(BaseUUIDModel):
 
     @property
     def tax_breakdown(self) -> dict:
-        return calculate_gst_breakdown(self.price, self.gst_rate)
+        from platform_core.regional import (
+            get_global_country_config,
+            normalize_country_code,
+            resolve_currency_to_default_country,
+            quantize_for_currency,
+            is_valid_iso_currency_code,
+        )
+
+        curr = (self.currency or '').strip().upper()
+        org_country = (
+            normalize_country_code(getattr(self.organisation, 'country', '') or '')
+            if getattr(self, 'organisation_id', None) and getattr(self, 'organisation', None)
+            else None
+        )
+        market_country = org_country or resolve_currency_to_default_country(curr)
+
+        if market_country == 'GB' or curr == 'GBP':
+            from apps.marketplace.pricing import calculate_item_tax_breakdown
+            from apps.marketplace.tax import quantize_currency
+            from platform_core.tax.choices import DocumentType
+
+            raw_price = Decimal(str(self.price))
+            price_before_tax = (
+                quantize_for_currency(raw_price, curr)
+                if curr and is_valid_iso_currency_code(curr)
+                else quantize_currency(raw_price)
+            )
+            seller_jur = (
+                getattr(self.organisation, 'jurisdiction', '') or ''
+                if getattr(self, 'organisation_id', None) and getattr(self, 'organisation', None)
+                else ''
+            )
+            calc = calculate_item_tax_breakdown(
+                unit_price=price_before_tax,
+                quantity=1,
+                listing=self,
+                country_code='GB',
+                place_of_supply=seller_jur or None,
+                seller_state=seller_jur or None,
+            )
+            result = calc["result"]
+            line_res = result.lines[0] if result.lines else None
+            rate = calc["gst_rate"]
+            vat_amount = calc["tax_amount"]
+            total_price = calc["total_amount"]
+            statutory_category = line_res.statutory_category.value if line_res else "STANDARD"
+            doc_type = result.document_type.value
+            if doc_type == DocumentType.COMMERCIAL_INVOICE.value:
+                tax_type = "UNREGISTERED"
+            elif doc_type == DocumentType.BLOCKED.value:
+                tax_type = "BLOCKED"
+            elif vat_amount > Decimal("0.00"):
+                tax_type = "UK_VAT"
+            else:
+                tax_type = statutory_category
+
+            return {
+                "tax_scheme": "VAT",
+                "tax_type": tax_type,
+                "document_type": doc_type,
+                "statutory_category": statutory_category,
+                "can_collect_tax": result.can_collect_tax,
+                "requires_tax_review": result.requires_tax_review,
+                "price_before_gst": price_before_tax,
+                "price_before_tax": price_before_tax,
+                "gst_rate": rate,
+                "vat_rate": rate,
+                "gst_amount": vat_amount,
+                "vat_amount": vat_amount,
+                "total_price": total_price,
+                "cgst_rate": Decimal("0.00"),
+                "cgst_amount": Decimal("0.00"),
+                "sgst_rate": Decimal("0.00"),
+                "sgst_amount": Decimal("0.00"),
+                "igst_rate": Decimal("0.00"),
+                "igst_amount": Decimal("0.00"),
+            }
+
+        if market_country == 'IN' or curr == 'INR':
+            from apps.marketplace.pricing import calculate_item_tax_breakdown
+            from apps.marketplace.tax import quantize_currency
+            from platform_core.tax.choices import DocumentType
+
+            raw_price = Decimal(str(self.price))
+            price_before_tax = (
+                quantize_for_currency(raw_price, curr)
+                if curr and is_valid_iso_currency_code(curr)
+                else quantize_currency(raw_price)
+            )
+            seller_jur = (
+                getattr(self.organisation, 'jurisdiction', '') or ''
+                if getattr(self, 'organisation_id', None) and getattr(self, 'organisation', None)
+                else ''
+            )
+            calc = calculate_item_tax_breakdown(
+                unit_price=price_before_tax,
+                quantity=1,
+                listing=self,
+                country_code='IN',
+                place_of_supply=seller_jur or None,
+                seller_state=seller_jur or None,
+            )
+            result = calc["result"]
+            comp = result.components
+            line_res = result.lines[0] if result.lines else None
+            doc_type = result.document_type.value
+            statutory_category = line_res.statutory_category.value if line_res else "STANDARD"
+            if doc_type == DocumentType.BILL_OF_SUPPLY.value:
+                tax_type = "BILL_OF_SUPPLY"
+            else:
+                tax_type = result.tax_type.value
+
+            return {
+                "tax_scheme": "GST",
+                "tax_type": tax_type,
+                "document_type": doc_type,
+                "statutory_category": statutory_category,
+                "can_collect_tax": result.can_collect_tax,
+                "requires_tax_review": result.requires_tax_review,
+                "price_before_gst": price_before_tax,
+                "price_before_tax": price_before_tax,
+                "gst_rate": calc["gst_rate"],
+                "vat_rate": Decimal("0.00"),
+                "gst_amount": calc["tax_amount"],
+                "vat_amount": Decimal("0.00"),
+                "total_price": calc["total_amount"],
+                "cgst_rate": comp.cgst_rate,
+                "cgst_amount": comp.cgst_amount,
+                "sgst_rate": comp.sgst_rate,
+                "sgst_amount": comp.sgst_amount,
+                "igst_rate": comp.igst_rate,
+                "igst_amount": comp.igst_amount,
+            }
+
+        # Non-IN / Non-GB listing: use ConfiguredCountryTaxRegime when market is CountryGate-enabled,
+        # otherwise keep neutral unconfigured summary without falling back to Indian GST or UK VAT
+        from platform_core.regional.specs import is_supported_country
+
+        price_before_tax = (
+            quantize_for_currency(Decimal(str(self.price)), curr)
+            if is_valid_iso_currency_code(curr)
+            else Decimal(str(self.price))
+        )
+        conf = get_global_country_config(market_country) if market_country else None
+        scheme = conf.tax_config.tax_scheme.value if conf else "NONE"
+        if market_country and is_supported_country(market_country):
+            from apps.marketplace.pricing import calculate_item_tax_breakdown
+            from platform_core.tax.choices import DocumentType
+
+            seller_jur = (
+                getattr(self.organisation, 'jurisdiction', '') or ''
+                if getattr(self, 'organisation_id', None) and getattr(self, 'organisation', None)
+                else ''
+            )
+            calc = calculate_item_tax_breakdown(
+                unit_price=price_before_tax,
+                quantity=1,
+                listing=self,
+                country_code=market_country,
+                place_of_supply=seller_jur or None,
+                seller_state=seller_jur or None,
+            )
+            result = calc["result"]
+            line_res = result.lines[0] if result.lines else None
+            rate = calc["gst_rate"]
+            tax_amt = calc["tax_amount"]
+            total_price = calc["total_amount"]
+            statutory_category = line_res.statutory_category.value if line_res else "OUTSIDE_SCOPE"
+            doc_type = result.document_type.value
+            if doc_type == DocumentType.COMMERCIAL_INVOICE.value:
+                tax_type = "UNREGISTERED"
+            elif doc_type == DocumentType.BLOCKED.value:
+                tax_type = "BLOCKED"
+            elif tax_amt > Decimal("0.00"):
+                tax_type = f"{market_country}_{scheme}"
+            else:
+                tax_type = statutory_category
+            return {
+                "tax_scheme": scheme,
+                "tax_type": tax_type,
+                "document_type": doc_type,
+                "statutory_category": statutory_category,
+                "can_collect_tax": result.can_collect_tax,
+                "requires_tax_review": result.requires_tax_review,
+                "price_before_gst": price_before_tax,
+                "price_before_tax": price_before_tax,
+                "gst_rate": rate,
+                "vat_rate": rate if scheme == "VAT" else Decimal("0.00"),
+                "gst_amount": tax_amt,
+                "vat_amount": tax_amt if scheme == "VAT" else Decimal("0.00"),
+                "total_price": total_price,
+                "cgst_rate": Decimal("0.00"),
+                "cgst_amount": Decimal("0.00"),
+                "sgst_rate": Decimal("0.00"),
+                "sgst_amount": Decimal("0.00"),
+                "igst_rate": Decimal("0.00"),
+                "igst_amount": Decimal("0.00"),
+            }
+
+        return {
+            "tax_scheme": scheme,
+            "tax_type": "OUTSIDE_SCOPE",
+            "document_type": "COMMERCIAL_INVOICE",
+            "statutory_category": "OUTSIDE_SCOPE",
+            "can_collect_tax": False,
+            "requires_tax_review": False,
+            "price_before_gst": price_before_tax,
+            "price_before_tax": price_before_tax,
+            "gst_rate": Decimal("0.00"),
+            "vat_rate": Decimal("0.00"),
+            "gst_amount": Decimal("0.00"),
+            "vat_amount": Decimal("0.00"),
+            "total_price": price_before_tax,
+            "cgst_rate": Decimal("0.00"),
+            "cgst_amount": Decimal("0.00"),
+            "sgst_rate": Decimal("0.00"),
+            "sgst_amount": Decimal("0.00"),
+            "igst_rate": Decimal("0.00"),
+            "igst_amount": Decimal("0.00"),
+        }
 
     @property
     def gst_amount(self) -> Decimal:
@@ -322,12 +566,30 @@ class SparePartListing(BaseUUIDModel):
         return self.tax_breakdown['total_price']
 
     def get_tax_breakdown(self, place_of_supply=None, seller_state=None) -> dict:
-        return calculate_gst_breakdown(
-            price=self.price,
-            gst_rate=self.gst_rate,
-            place_of_supply=place_of_supply,
-            seller_state=seller_state,
-        )
+        curr = (self.currency or '').strip().upper()
+        org_country = (getattr(self.organisation, 'country', '') or '').strip().upper() if getattr(self, 'organisation_id', None) else ''
+        if curr == 'INR' or org_country == 'IN':
+            return calculate_gst_breakdown(
+                price=self.price,
+                gst_rate=self.gst_rate,
+                place_of_supply=place_of_supply,
+                seller_state=seller_state,
+            )
+        return self.tax_breakdown
+
+    def save(self, *args, **kwargs):
+        curr = (self.currency or '').strip().upper()
+        if curr and is_valid_iso_currency_code(curr):
+            self.currency_minor_exponent = get_currency_exponent(curr)
+            if self.price is not None:
+                self.price_minor = to_minor_units(self.price, curr)
+                self.price = quantize_for_currency(self.price, curr)
+            if self.compare_at_price is not None:
+                self.compare_at_price = quantize_for_currency(self.compare_at_price, curr)
+            update_fields = kwargs.get('update_fields')
+            if update_fields is not None and any(f in update_fields for f in ('price', 'currency')):
+                kwargs['update_fields'] = list(set(update_fields) | {'price_minor', 'currency_minor_exponent'})
+        super().save(*args, **kwargs)
 
 
 class StockMovement(BaseUUIDModel):
@@ -395,21 +657,23 @@ class PriceChangeQuerySet(models.QuerySet):
         raise ImmutableRecordError("PriceChange records are append-only and cannot be updated.")
 
 
-class PriceChange(BaseUUIDModel):
+class PriceChange(CurrencyDecimalNormalizationMixin, BaseUUIDModel):
     """Immutable ledger of price and compare_at_price modifications for SparePartListing."""
+
+    currency_amount_fields = ('old_price', 'new_price', 'old_compare_at_price', 'new_compare_at_price')
 
     listing = models.ForeignKey(
         SparePartListing,
         on_delete=models.CASCADE,
         related_name='price_changes',
     )
-    old_price = models.DecimalField(max_digits=10, decimal_places=2)
-    new_price = models.DecimalField(max_digits=10, decimal_places=2)
+    old_price = models.DecimalField(max_digits=18, decimal_places=3)
+    new_price = models.DecimalField(max_digits=18, decimal_places=3)
     old_compare_at_price = models.DecimalField(
-        max_digits=10, decimal_places=2, null=True, blank=True
+        max_digits=18, decimal_places=3, null=True, blank=True
     )
     new_compare_at_price = models.DecimalField(
-        max_digits=10, decimal_places=2, null=True, blank=True
+        max_digits=18, decimal_places=3, null=True, blank=True
     )
     actor = models.ForeignKey(
         User,
@@ -436,6 +700,17 @@ class PriceChange(BaseUUIDModel):
     def save(self, *args, **kwargs):
         if not self._state.adding and self.pk and not getattr(self, '_allow_update', False):
             raise ImmutableRecordError("PriceChange records are append-only and cannot be updated.")
+        curr = ''
+        if self.listing_id:
+            fields_cache = getattr(self._state, 'fields_cache', {}) or {}
+            listing_obj = fields_cache.get('listing') or getattr(self, 'listing', None)
+            if listing_obj is not None:
+                curr = (getattr(listing_obj, 'currency', '') or '').strip().upper()
+        if curr and is_valid_iso_currency_code(curr):
+            for fname in self.currency_amount_fields:
+                val = getattr(self, fname)
+                if val is not None:
+                    setattr(self, fname, quantize_for_currency(val, curr))
         super().save(*args, **kwargs)
 
     def delete(self, *args, **kwargs):
@@ -563,7 +838,16 @@ class CODCollectionStatusChoices(models.TextChoices):
     CANCELLED = 'CANCELLED', 'Cancelled'
 
 
-class Order(BaseUUIDModel):
+class Order(CurrencyDecimalNormalizationMixin, BaseUUIDModel):
+    currency_amount_fields = (
+        'subtotal_taxable_amount',
+        'cgst_amount',
+        'sgst_amount',
+        'igst_amount',
+        'total_tax_amount',
+        'total_amount',
+        'total_discount_amount',
+    )
     """Customer purchase order recording immutable financial and tax snapshots."""
 
     buyer = models.ForeignKey(
@@ -625,8 +909,11 @@ class Order(BaseUUIDModel):
     cod_collection_notes = models.TextField(blank=True, default='')
 
     currency = models.CharField(max_length=10, default='INR')
+    currency_minor_exponent = models.PositiveSmallIntegerField(default=2)
+    country_code = models.CharField(max_length=2, blank=True, default='', db_index=True)
     place_of_supply = models.CharField(max_length=50, blank=True, default='')
     seller_state = models.CharField(max_length=50, blank=True, default='')
+    payment_provider = models.CharField(max_length=30, blank=True, default='')
 
     # Shipping & delivery contact details
     shipping_name = models.CharField(max_length=255, blank=True, default='')
@@ -636,15 +923,29 @@ class Order(BaseUUIDModel):
     shipping_city = models.CharField(max_length=100, blank=True, default='')
     shipping_state = models.CharField(max_length=100, blank=True, default='')
     shipping_postal_code = models.CharField(max_length=20, blank=True, default='')
-    shipping_country = models.CharField(max_length=100, blank=True, default='India')
+    shipping_country = models.CharField(max_length=100, blank=True, default='')
 
     # Financial snapshots
-    subtotal_taxable_amount = models.DecimalField(max_digits=12, decimal_places=2)
-    cgst_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
-    sgst_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
-    igst_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
-    total_tax_amount = models.DecimalField(max_digits=12, decimal_places=2)
-    total_amount = models.DecimalField(max_digits=12, decimal_places=2)
+    subtotal_taxable_amount = models.DecimalField(max_digits=18, decimal_places=3)
+    cgst_amount = models.DecimalField(max_digits=18, decimal_places=3, default=Decimal('0.00'))
+    sgst_amount = models.DecimalField(max_digits=18, decimal_places=3, default=Decimal('0.00'))
+    igst_amount = models.DecimalField(max_digits=18, decimal_places=3, default=Decimal('0.00'))
+    total_tax_amount = models.DecimalField(max_digits=18, decimal_places=3)
+    total_amount = models.DecimalField(max_digits=18, decimal_places=3)
+    subtotal_taxable_minor = models.BigIntegerField(null=True, blank=True)
+    total_tax_minor = models.BigIntegerField(null=True, blank=True)
+    total_amount_minor = models.BigIntegerField(null=True, blank=True)
+    tax_scheme = models.CharField(max_length=20, blank=True, default='')
+    tax_lines_snapshot = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="Generalized country-agnostic tax breakdown lines.",
+    )
+    fx_rate_snapshot = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Optional immutable FX conversion rate metadata when cross-currency conversion was applied.",
+    )
     tax_breakdown = models.JSONField(
         default=dict,
         blank=True,
@@ -666,11 +967,12 @@ class Order(BaseUUIDModel):
         help_text="True if this order received verified B2B dealer pricing.",
     )
     total_discount_amount = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         help_text="Total B2B dealer and volume discount savings across all items.",
     )
+    total_discount_minor = models.BigIntegerField(null=True, blank=True)
 
     class Meta:
         verbose_name = 'Order'
@@ -693,12 +995,18 @@ class Order(BaseUUIDModel):
                     'total_tax_amount',
                     'total_amount',
                     'total_discount_amount',
+                    'subtotal_taxable_minor',
+                    'total_tax_minor',
+                    'total_amount_minor',
+                    'total_discount_minor',
+                    'currency_minor_exponent',
+                    'country_code',
                     'currency',
                 ]
                 for f in financial_fields:
                     old_val = getattr(db_instance, f)
                     new_val = getattr(self, f)
-                    if old_val is not None and old_val != new_val:
+                    if old_val is not None and old_val != '' and old_val != new_val:
                         raise ValidationError(
                             f"Order {self.order_number} financial snapshot field '{f}' is immutable once created."
                         )
@@ -711,6 +1019,25 @@ class Order(BaseUUIDModel):
                 pass
 
     def save(self, *args, **kwargs):
+        if self._state.adding:
+            from platform_core.regional.money import (
+                get_currency_exponent,
+                is_valid_iso_currency_code,
+                to_minor_units,
+            )
+
+            curr = (self.currency or '').strip().upper()
+            if is_valid_iso_currency_code(curr):
+                self._normalize_currency_amount_fields()
+                self.currency_minor_exponent = get_currency_exponent(curr)
+                if self.subtotal_taxable_minor is None and self.subtotal_taxable_amount is not None:
+                    self.subtotal_taxable_minor = to_minor_units(self.subtotal_taxable_amount, curr)
+                if self.total_tax_minor is None and self.total_tax_amount is not None:
+                    self.total_tax_minor = to_minor_units(self.total_tax_amount, curr)
+                if self.total_amount_minor is None and self.total_amount is not None:
+                    self.total_amount_minor = to_minor_units(self.total_amount, curr)
+                if self.total_discount_minor is None and self.total_discount_amount is not None:
+                    self.total_discount_minor = to_minor_units(self.total_discount_amount, curr)
         if not self._state.adding and self.pk:
             update_fields = kwargs.get('update_fields')
             if update_fields is not None:
@@ -722,6 +1049,12 @@ class Order(BaseUUIDModel):
                     'total_tax_amount',
                     'total_amount',
                     'total_discount_amount',
+                    'subtotal_taxable_minor',
+                    'total_tax_minor',
+                    'total_amount_minor',
+                    'total_discount_minor',
+                    'currency_minor_exponent',
+                    'country_code',
                     'currency',
                     'tax_breakdown',
                 }
@@ -750,7 +1083,18 @@ class Order(BaseUUIDModel):
         super().delete(*args, **kwargs)
 
 
-class OrderItem(BaseUUIDModel):
+class OrderItem(CurrencyDecimalNormalizationMixin, BaseUUIDModel):
+    currency_amount_fields = (
+        'unit_price',
+        'taxable_amount',
+        'cgst_amount',
+        'sgst_amount',
+        'igst_amount',
+        'tax_amount',
+        'total_amount',
+        'retail_unit_price',
+        'discount_amount',
+    )
     """Line item in an order recording line-level tax snapshot at purchase time."""
 
     order = models.ForeignKey(
@@ -774,26 +1118,30 @@ class OrderItem(BaseUUIDModel):
     is_tax_verified = models.BooleanField(default=True)
 
     # Line item financial snapshot
-    unit_price = models.DecimalField(max_digits=10, decimal_places=2)  # Effective unit price before GST
+    unit_price = models.DecimalField(max_digits=18, decimal_places=3)  # Effective unit price before GST
     quantity = models.PositiveIntegerField(default=1)
-    taxable_amount = models.DecimalField(max_digits=12, decimal_places=2)  # unit_price * quantity
-    cgst_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
-    sgst_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
-    igst_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
-    tax_amount = models.DecimalField(max_digits=12, decimal_places=2)
-    total_amount = models.DecimalField(max_digits=12, decimal_places=2)
+    taxable_amount = models.DecimalField(max_digits=18, decimal_places=3)  # unit_price * quantity
+    cgst_amount = models.DecimalField(max_digits=18, decimal_places=3, default=Decimal('0.00'))
+    sgst_amount = models.DecimalField(max_digits=18, decimal_places=3, default=Decimal('0.00'))
+    igst_amount = models.DecimalField(max_digits=18, decimal_places=3, default=Decimal('0.00'))
+    tax_amount = models.DecimalField(max_digits=18, decimal_places=3)
+    total_amount = models.DecimalField(max_digits=18, decimal_places=3)
+    unit_price_minor = models.BigIntegerField(null=True, blank=True)
+    taxable_minor = models.BigIntegerField(null=True, blank=True)
+    tax_minor = models.BigIntegerField(null=True, blank=True)
+    total_minor = models.BigIntegerField(null=True, blank=True)
 
     # B2B Dealer Pricing Snapshot Fields
     retail_unit_price = models.DecimalField(
-        max_digits=10,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         null=True,
         blank=True,
         help_text="Standard retail unit price at purchase time before any dealer discount.",
     )
     discount_amount = models.DecimalField(
-        max_digits=10,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         help_text="Per-unit discount deducted from retail unit price for B2B dealer orders.",
     )
@@ -860,6 +1208,17 @@ class OrderItem(BaseUUIDModel):
             else:
                 self.full_clean()
         else:
+            if self.order_id and getattr(self, 'order', None):
+                curr = (self.order.currency or '').strip().upper()
+                if curr and is_valid_iso_currency_code(curr):
+                    if self.unit_price_minor is None and self.unit_price is not None:
+                        self.unit_price_minor = to_minor_units(self.unit_price, curr)
+                    if self.taxable_minor is None and self.taxable_amount is not None:
+                        self.taxable_minor = to_minor_units(self.taxable_amount, curr)
+                    if self.tax_minor is None and self.tax_amount is not None:
+                        self.tax_minor = to_minor_units(self.tax_amount, curr)
+                    if self.total_minor is None and self.total_amount is not None:
+                        self.total_minor = to_minor_units(self.total_amount, curr)
             self.full_clean()
         super().save(*args, **kwargs)
 
@@ -933,7 +1292,8 @@ class VehicleEnquiry(BaseUUIDModel):
         return f"Enquiry on {self.listing.title} by {self.buyer.email} ({self.status})"
 
 
-class PaymentTransaction(BaseUUIDModel):
+class PaymentTransaction(CurrencyDecimalNormalizationMixin, BaseUUIDModel):
+    currency_amount_fields = ('amount',)
     """
     Immutable ledger record of payment attempts, authorizations, captures, and COD collections.
     """
@@ -963,8 +1323,10 @@ class PaymentTransaction(BaseUUIDModel):
         max_length=30,
         help_text="Payment provider (e.g. RAZORPAY, STRIPE, COD)",
     )
-    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    amount = models.DecimalField(max_digits=18, decimal_places=3)
+    amount_minor = models.BigIntegerField(null=True, blank=True)
     currency = models.CharField(max_length=10)
+    currency_minor_exponent = models.PositiveSmallIntegerField(default=2)
     status = models.CharField(
         max_length=20,
         choices=StatusChoices.choices,
@@ -1004,6 +1366,17 @@ class PaymentTransaction(BaseUUIDModel):
 
     def __str__(self):
         return f"{self.provider} {self.transaction_type} ({self.currency} {self.amount}) - {self.status} (Order {self.order.order_number})"
+
+    def save(self, *args, **kwargs):
+        curr = (self.currency or '').strip().upper()
+        if curr and is_valid_iso_currency_code(curr):
+            self.currency_minor_exponent = get_currency_exponent(curr)
+            if self.amount is not None:
+                self.amount_minor = to_minor_units(self.amount, curr)
+            update_fields = kwargs.get('update_fields')
+            if update_fields is not None and any(f in update_fields for f in ('amount', 'currency')):
+                kwargs['update_fields'] = list(set(update_fields) | {'amount_minor', 'currency_minor_exponent'})
+        super().save(*args, **kwargs)
 
 
 class PaymentWebhookEvent(BaseUUIDModel):
@@ -1367,7 +1740,8 @@ class RefundMethodChoices(models.TextChoices):
     MANUAL_PAYOUT = 'MANUAL_PAYOUT', 'Manual Ops Payout / Cash Voucher'
 
 
-class Refund(BaseUUIDModel):
+class Refund(CurrencyDecimalNormalizationMixin, BaseUUIDModel):
+    currency_amount_fields = ('amount',)
     """
     Authoritative record of a customer refund.
     Tied to an order, an optional return request or dispute, and the underlying payment transaction.
@@ -1397,8 +1771,10 @@ class Refund(BaseUUIDModel):
         blank=True,
         related_name='refunds',
     )
-    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    amount = models.DecimalField(max_digits=18, decimal_places=3)
+    amount_minor = models.BigIntegerField(null=True, blank=True)
     currency = models.CharField(max_length=10, default='INR')
+    currency_minor_exponent = models.PositiveSmallIntegerField(default=2)
     status = models.CharField(
         max_length=30,
         choices=RefundStatusChoices.choices,
@@ -1465,6 +1841,17 @@ class Refund(BaseUUIDModel):
 
     def __str__(self):
         return f"{self.refund_number}: {self.currency} {self.amount} ({self.status}) - Order {self.order.order_number}"
+
+    def save(self, *args, **kwargs):
+        curr = (self.currency or '').strip().upper()
+        if curr and is_valid_iso_currency_code(curr):
+            self.currency_minor_exponent = get_currency_exponent(curr)
+            if self.amount is not None:
+                self.amount_minor = to_minor_units(self.amount, curr)
+            update_fields = kwargs.get('update_fields')
+            if update_fields is not None and any(f in update_fields for f in ('amount', 'currency')):
+                kwargs['update_fields'] = list(set(update_fields) | {'amount_minor', 'currency_minor_exponent'})
+        super().save(*args, **kwargs)
 
 
 class DisputeCategoryChoices(models.TextChoices):
@@ -2956,7 +3343,8 @@ class AdvertisingCampaign(BaseUUIDModel):
     )
     start_date = models.DateField(db_index=True, help_text="First active date of promotion.")
     end_date = models.DateField(db_index=True, help_text="Final active date of promotion.")
-    currency = models.CharField(max_length=10, default='GBP', help_text="Operating currency (e.g. GBP, INR).")
+    currency = models.CharField(max_length=10, default='GBP', help_text="Operating currency (e.g. GBP, INR, USD).")
+    currency_minor_exponent = models.PositiveSmallIntegerField(default=2)
     total_budget_minor = models.PositiveIntegerField(
         help_text="Total campaign package budget in integer minor units (e.g. pence or paise).",
     )
@@ -3035,7 +3423,12 @@ class AdvertisingCampaign(BaseUUIDModel):
         ]
 
     def __str__(self):
-        return f"Campaign {self.title} ({self.get_status_display()}) - {self.currency} {self.total_budget_minor / 100:.2f}"
+        from platform_core.regional.money import from_minor_units, is_valid_iso_currency_code
+
+        if is_valid_iso_currency_code(self.currency):
+            major = from_minor_units(int(self.total_budget_minor or 0), self.currency)
+            return f"Campaign {self.title} ({self.get_status_display()}) - {self.currency} {major}"
+        return f"Campaign {self.title} ({self.get_status_display()}) - {self.currency} {self.total_budget_minor}"
 
     @property
     def duration_days(self) -> int:
@@ -3227,6 +3620,7 @@ class CampaignPayment(BaseUUIDModel):
     tax_amount_minor = models.PositiveIntegerField(default=0, help_text="Applicable tax amount in minor units.")
     net_amount_minor = models.PositiveIntegerField(default=0, help_text="Net amount before tax in minor units.")
     currency = models.CharField(max_length=10)
+    currency_minor_exponent = models.PositiveSmallIntegerField(default=2)
     payment_status = models.CharField(
         max_length=25,
         choices=CampaignPaymentStatusChoices.choices,
@@ -3252,7 +3646,12 @@ class CampaignPayment(BaseUUIDModel):
         ]
 
     def __str__(self):
-        return f"CampaignPayment {self.campaign.title}: {self.currency} {self.amount_minor / 100:.2f} ({self.payment_status})"
+        from platform_core.regional.money import from_minor_units, is_valid_iso_currency_code
+
+        if is_valid_iso_currency_code(self.currency):
+            major = from_minor_units(int(self.amount_minor or 0), self.currency)
+            return f"CampaignPayment {self.campaign.title}: {self.currency} {major} ({self.payment_status})"
+        return f"CampaignPayment {self.campaign.title}: {self.currency} {self.amount_minor} ({self.payment_status})"
 
 
 class CampaignRefundStatusChoices(models.TextChoices):

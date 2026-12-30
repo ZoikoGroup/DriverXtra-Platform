@@ -13,24 +13,30 @@ from django.core.exceptions import ValidationError
 from .choices import CountryCode
 from .specs import (
     COUNTRY_SPECIFICATIONS,
-    is_supported_country,
-    get_supported_country_codes,
+    GLOBAL_COUNTRY_CATALOG,
     get_country_spec,
+    get_global_country_config,
+    get_supported_country_codes,
+    is_known_global_country,
+    is_supported_country,
+    normalize_global_country_code,
+    resolve_currency_to_default_country,
 )
 
 
 def normalize_country_code(value: Optional[str]) -> Optional[str]:
     """Normalizes country input (common aliases, full names) to canonical ISO alpha-2 code."""
-    if not value or not isinstance(value, str):
-        return None
+    return normalize_global_country_code(value)
 
-    clean = value.strip().upper()
-    if clean in ('IN', 'IND', 'INDIA', 'BHARAT'):
-        return CountryCode.IN.value
-    if clean in ('GB', 'UK', 'GBR', 'UNITED KINGDOM', 'GREAT BRITAIN', 'ENGLAND', 'SCOTLAND', 'WALES', 'NORTHERN IRELAND'):
-        return CountryCode.GB.value
 
-    return clean
+def validate_iso_country_code(country_code: Optional[str]) -> str:
+    """Validates that country_code exists in GLOBAL_COUNTRY_CATALOG (even if checkout is not enabled)."""
+    if not country_code:
+        raise ValidationError("Country code is required.")
+    normalized = normalize_country_code(country_code)
+    if not normalized or not is_known_global_country(normalized):
+        raise ValidationError(f"Unrecognized ISO country code '{country_code}'.")
+    return normalized
 
 
 def validate_country_code(country_code: Optional[str]) -> str:
@@ -76,9 +82,15 @@ def validate_jurisdiction(country_code: Optional[str], jurisdiction: Optional[st
     clean_jurisdiction = str(jurisdiction).strip().upper()
     country_spec = get_country_spec(valid_country)
 
-    # Check if jurisdiction belongs to another supported country (explicit mismatch detection)
-    for other_country, other_spec in COUNTRY_SPECIFICATIONS.items():
-        if other_country != valid_country and other_spec.is_valid_jurisdiction(clean_jurisdiction):
+    # Check if jurisdiction belongs to another configured country (explicit mismatch detection)
+    for other_country, other_spec in GLOBAL_COUNTRY_CATALOG.items():
+        if other_country == valid_country:
+            continue
+        if other_spec.subdivisions:
+            matched_other = other_spec.is_valid_jurisdiction(clean_jurisdiction)
+        else:
+            matched_other = clean_jurisdiction.startswith(f"{other_country}-")
+        if matched_other:
             raise ValidationError(
                 f"Country and jurisdiction mismatch: Jurisdiction '{clean_jurisdiction}' belongs to "
                 f"'{other_spec.name}' ({other_country}), not '{country_spec.name}' ({valid_country})."
@@ -103,7 +115,7 @@ def derive_country_from_jurisdiction(jurisdiction: Optional[str]) -> Optional[st
         if spec.is_valid_jurisdiction(clean):
             return country_code
 
-    # Fallback to standard ISO prefix parsing (e.g. 'IN-TG' -> 'IN')
+    # Fallback to standard ISO prefix parsing (e.g. 'IN-TG' -> 'IN', or enabled CountryGate markets)
     if '-' in clean:
         prefix = clean.split('-')[0]
         if is_supported_country(prefix):
@@ -119,6 +131,9 @@ def derive_country_from_jurisdiction(jurisdiction: Optional[str]) -> Optional[st
 # Statutory Tax ID Regular Expressions
 GSTIN_REGEX = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$")
 UK_VAT_REGEX = re.compile(r"^(?:GB)?([0-9]{9}|[0-9]{12})$")
+IE_VAT_REGEX = re.compile(r"^(?:IE)?([0-9]{7}[A-W]{1,2}|[0-9][A-Z+*][0-9]{5}[A-W])$")
+AU_ABN_REGEX = re.compile(r"^(?:ABN|AU)?([0-9]{11})$")
+SG_GST_REGEX = re.compile(r"^(?:M[0-9]{8}[A-Z]|[0-9]{8,9}[A-Z]|[STFG][0-9]{7}[A-Z])$")
 
 # Vehicle regional identifiers (WMI prefixes and registration plate patterns)
 INDIA_WMI_REGEX = re.compile(r"^M[A-E]", re.IGNORECASE)
@@ -152,6 +167,48 @@ def validate_uk_vat_format(vat_number: Optional[str]) -> bool:
         return False
     clean = vat_number.strip().upper().replace(" ", "")
     return bool(UK_VAT_REGEX.match(clean))
+
+
+def validate_ie_vat_format(vat_number: Optional[str]) -> bool:
+    """Validates structural format of an Irish VAT number (Revenue format, optional 'IE' prefix).
+
+    Note: Format validation confirms syntactic structure only and does NOT verify registration
+    with Irish Revenue or EU VIES.
+    """
+    if not vat_number or not isinstance(vat_number, str):
+        return False
+    clean = vat_number.strip().upper().replace(" ", "").replace("-", "")
+    return bool(IE_VAT_REGEX.match(clean))
+
+
+def validate_au_abn_format(abn_number: Optional[str]) -> bool:
+    """Validates structural format and ATO modulus-89 checksum of an 11-digit Australian ABN / GST ID.
+
+    Note: Checksum validation confirms structure only and does NOT verify active registration
+    on the Australian Business Register (ABR).
+    """
+    if not abn_number or not isinstance(abn_number, str):
+        return False
+    clean = abn_number.strip().upper().replace(" ", "").replace("-", "")
+    m = AU_ABN_REGEX.match(clean)
+    if not m:
+        return False
+    digits = [int(ch) for ch in m.group(1)]
+    digits[0] -= 1
+    weights = (10, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19)
+    total = sum(d * w for d, w in zip(digits, weights))
+    return total % 89 == 0
+
+
+def validate_sg_gst_format(gst_number: Optional[str]) -> bool:
+    """Validates structural format of a Singapore IRAS GST registration / M-number / UEN ID.
+
+    Note: Format validation confirms structure only and does NOT verify registration with IRAS.
+    """
+    if not gst_number or not isinstance(gst_number, str):
+        return False
+    clean = gst_number.strip().upper().replace(" ", "").replace("-", "")
+    return bool(SG_GST_REGEX.match(clean))
 
 
 def derive_regional_context_for_vehicle_and_buyer(vehicle=None, buyer=None) -> dict:
@@ -189,10 +246,9 @@ def derive_regional_context_for_vehicle_and_buyer(vehicle=None, buyer=None) -> d
         )
         if latest_record and latest_record.currency:
             result['currency'] = latest_record.currency
-            if latest_record.currency == 'INR':
-                result['country'] = 'IN'
-            elif latest_record.currency == 'GBP':
-                result['country'] = 'GB'
+            mapped_country = resolve_currency_to_default_country(latest_record.currency)
+            if mapped_country:
+                result['country'] = mapped_country
 
         if not result['currency']:
             latest_booking = (
@@ -220,7 +276,8 @@ def derive_regional_context_for_vehicle_and_buyer(vehicle=None, buyer=None) -> d
         if org_membership and org_membership.organisation and org_membership.organisation.country:
             org_c = normalize_country_code(org_membership.organisation.country)
             result['country'] = org_c
-            result['currency'] = 'INR' if org_c == 'IN' else ('GBP' if org_c == 'GB' else None)
+            org_meta = get_global_country_config(org_c)
+            result['currency'] = org_meta.default_currency.value if org_meta else None
 
     # 4. User's approved seller applications
     if not result['currency'] and user and hasattr(user, 'seller_applications'):
@@ -231,7 +288,8 @@ def derive_regional_context_for_vehicle_and_buyer(vehicle=None, buyer=None) -> d
         if app and app.country:
             norm_c = normalize_country_code(app.country)
             result['country'] = norm_c
-            result['currency'] = 'INR' if norm_c == 'IN' else ('GBP' if norm_c == 'GB' else None)
+            app_meta = get_global_country_config(norm_c)
+            result['currency'] = app_meta.default_currency.value if app_meta else None
 
     # 5. User's buyer orders
     if not result['currency'] and user and hasattr(user, 'buyer_orders'):
@@ -243,10 +301,9 @@ def derive_regional_context_for_vehicle_and_buyer(vehicle=None, buyer=None) -> d
 
     # 6. Default odometer unit from authoritative country if not already set on vehicle
     if not result['odometer_unit'] and result['country']:
-        if result['country'] == 'IN':
-            result['odometer_unit'] = 'km'
-        elif result['country'] == 'GB':
-            result['odometer_unit'] = 'mi'
+        c_meta = get_global_country_config(result['country'])
+        if c_meta:
+            result['odometer_unit'] = c_meta.default_odometer_unit.value
 
     return result
 

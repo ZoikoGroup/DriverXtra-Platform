@@ -23,6 +23,7 @@ from apps.marketplace.models import (
     PurchaseOrderItemTypeChoices,
     SparePartListing,
     VehicleListing,
+    VehicleListingAvailabilityChoices,
     ListingStatusChoices,
     Order,
     OrderItem,
@@ -205,12 +206,16 @@ class PurchaseOrderService:
         item_type = PurchaseOrderItemTypeChoices.PART if part_listing else PurchaseOrderItemTypeChoices.VEHICLE
 
         # Availability check
-        if getattr(listing, 'status', None) not in (ListingStatusChoices.APPROVED, 'AVAILABLE', 'ACTIVE') or not getattr(listing, 'is_active', True):
+        if getattr(listing, 'status', None) not in (ListingStatusChoices.APPROVED, 'AVAILABLE') or not getattr(listing, 'is_active', True):
             raise ValidationError(f"Listing '{getattr(listing, 'title', getattr(listing, 'name', 'Item'))}' is not currently available for purchase.")
 
         available_stock = getattr(listing, 'stock_quantity', None)
         if available_stock is None and isinstance(listing, VehicleListing):
-            available_stock = 1 if listing.status == ListingStatusChoices.ACTIVE else 0
+            is_vehicle_available = (
+                listing.status == ListingStatusChoices.APPROVED
+                and listing.availability_status == VehicleListingAvailabilityChoices.AVAILABLE
+            )
+            available_stock = 1 if is_vehicle_available else 0
 
         if available_stock is not None and available_stock < quantity:
             raise ValidationError(
@@ -694,8 +699,8 @@ class PurchaseOrderService:
                         note=f"Fulfillment for B2B Purchase Order {po.po_number}",
                     )
                 elif item.vehicle_listing:
-                    item.vehicle_listing.status = ListingStatusChoices.PENDING
-                    item.vehicle_listing.save(update_fields=['status', 'updated_at'])
+                    item.vehicle_listing.availability_status = VehicleListingAvailabilityChoices.RESERVED
+                    item.vehicle_listing.save(update_fields=['availability_status', 'updated_at'])
 
             po.order = order
             po.status = PurchaseOrderStatusChoices.FULFILLED

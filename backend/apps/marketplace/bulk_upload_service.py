@@ -90,16 +90,17 @@ def normalize_header(header: str) -> str:
 
 
 def resolve_tax_country_from_jurisdiction(jurisdiction: Optional[str]) -> Optional[str]:
-    """Derives sovereign tax country ('GB' or 'IN') exclusively from authoritative jurisdiction string."""
+    """Derives sovereign tax country from authoritative jurisdiction string for active markets."""
     if not jurisdiction or not isinstance(jurisdiction, str):
         return None
+    from platform_core.regional import is_supported_country
     from platform_core.regional.validators import derive_country_from_jurisdiction, normalize_country_code
     clean = jurisdiction.strip().upper()
     country = derive_country_from_jurisdiction(clean)
-    if country in ('GB', 'IN'):
+    if country and is_supported_country(country):
         return country
     norm = normalize_country_code(clean)
-    if norm in ('GB', 'IN'):
+    if norm and is_supported_country(norm):
         return norm
     return None
 
@@ -462,7 +463,32 @@ class BulkUploadProcessor:
     # Vehicle Row Execution
     # -----------------------------------------------------------------------
 
+    def _resolve_job_organisation(self):
+        org = self.job.organisation
+        if not org and self.job.seller:
+            membership = getattr(self.job.seller, 'organisation_memberships', None)
+            if membership:
+                active_mem = (
+                    membership.filter(is_active=True)
+                    .select_related('organisation')
+                    .order_by('-created_at')
+                    .first()
+                )
+                if active_mem:
+                    org = active_mem.organisation
+        return org
+
     def _process_vehicle_row(self, row_idx: int, row: Dict[str, str]) -> Tuple[bool, bool]:
+        from platform_core.regional import get_supported_currencies, resolve_organisation_currency
+        from apps.marketplace.payments.currency_registry import get_currency_symbol
+
+        org = self._resolve_job_organisation()
+        expected_currency = resolve_organisation_currency(org)
+        supported_currencies = get_supported_currencies()
+        row_currency = row.get('currency', '').strip().upper()
+        curr_sym = get_currency_symbol(expected_currency) if expected_currency else (
+            get_currency_symbol(row_currency) if row_currency in supported_currencies else ''
+        )
         # 1. Make
         raw_make = row.get('make', '').strip()
         if not raw_make:
@@ -525,8 +551,38 @@ class BulkUploadProcessor:
             raise RowValidationError(
                 'price',
                 'INVALID_PRICE',
-                f"Asking price '{raw_price}' must be a positive decimal greater than £0.00.",
+                f"Asking price '{raw_price}' must be a positive decimal greater than {curr_sym}0.00.",
             )
+
+        # 5b. Currency (authoritative from org, or required explicit active market currency when no org country exists)
+        if expected_currency:
+            if row_currency and row_currency not in supported_currencies:
+                raise RowValidationError(
+                    'currency',
+                    'UNSUPPORTED_CURRENCY',
+                    f"Unsupported currency '{row_currency}'. Supported currencies are {', '.join(supported_currencies)}.",
+                )
+            if row_currency and row_currency != expected_currency:
+                raise RowValidationError(
+                    'currency',
+                    'CURRENCY_MISMATCH',
+                    f"Currency '{row_currency}' does not match dealership organisation currency '{expected_currency}'.",
+                )
+            resolved_currency = expected_currency
+        else:
+            if not row_currency:
+                raise RowValidationError(
+                    'currency',
+                    'MISSING_CURRENCY',
+                    "Currency is required when the seller organisation has no resolved country.",
+                )
+            if row_currency not in supported_currencies:
+                raise RowValidationError(
+                    'currency',
+                    'UNSUPPORTED_CURRENCY',
+                    f"Unsupported currency '{row_currency}'. Supported currencies are {', '.join(supported_currencies)}.",
+                )
+            resolved_currency = row_currency
 
         # 6. Mileage
         raw_mileage = row.get('mileage', '').strip()
@@ -643,7 +699,7 @@ class BulkUploadProcessor:
         primary_img = row.get('primary_image_url', '').strip()
         VehicleListing.objects.create(
             seller=self.job.seller,
-            organisation=self.job.organisation,
+            organisation=org or self.job.organisation,
             title=title[:255],
             make=make_obj,
             model=model_obj,
@@ -656,7 +712,7 @@ class BulkUploadProcessor:
             transmission=trans_val,
             body_type=row.get('body_type', '').strip()[:50],
             price=price_val,
-            currency=row.get('currency', '').strip().upper() or 'GBP',
+            currency=resolved_currency,
             condition=cond_val,
             description=row.get('description', '').strip(),
             primary_image_url=primary_img,
@@ -676,14 +732,11 @@ class BulkUploadProcessor:
     # -----------------------------------------------------------------------
 
     def _process_spare_part_row(self, row_idx: int, row: Dict[str, str]) -> Tuple[bool, bool]:
+        from platform_core.regional import resolve_organisation_currency
+        from apps.marketplace.payments.currency_registry import get_currency_symbol
+
         # Resolve authoritative tax jurisdiction from dealership organisation
-        org = self.job.organisation
-        if not org and self.job.seller:
-            membership = getattr(self.job.seller, 'organisation_memberships', None)
-            if membership:
-                active_mem = membership.filter(is_active=True).select_related('organisation').first()
-                if active_mem:
-                    org = active_mem.organisation
+        org = self._resolve_job_organisation()
 
         org_jurisdiction = getattr(org, 'jurisdiction', None) if org else None
         if not org_jurisdiction or not str(org_jurisdiction).strip():
@@ -770,7 +823,10 @@ class BulkUploadProcessor:
             if price_val <= Decimal('0.00'):
                 raise ValueError()
         except Exception:
-            raise RowValidationError('price', 'INVALID_PRICE', f"Price '{raw_price}' must be greater than £0.00.")
+            from platform_core.regional import get_default_currency_for_country
+            tax_curr = get_default_currency_for_country(tax_country) if tax_country else ''
+            curr_sym = get_currency_symbol(tax_curr) if tax_curr else ''
+            raise RowValidationError('price', 'INVALID_PRICE', f"Price '{raw_price}' must be greater than {curr_sym}0.00.")
 
         # Compare-at price
         raw_compare = row.get('compare_at_price', '').strip()
@@ -813,12 +869,18 @@ class BulkUploadProcessor:
                 )
             cond_val = raw_cond
 
-        # Sovereign Tax Routing (UK VAT vs Indian GST)
+        # Sovereign Tax Routing (UK/EU VAT, Indian GST, or other active regional scheme)
         raw_hsn = row.get('hsn_code', '').strip()
         raw_gst = row.get('gst_rate', '').strip()
 
-        if tax_country == 'GB':
-            # Sovereign UK VAT: Standard 20.00%, no Indian HSN code
+        from platform_core.regional import get_global_country_config, TaxScheme
+        tax_spec = get_global_country_config(tax_country)
+        tax_scheme = tax_spec.tax_config.tax_scheme if tax_spec else None
+
+        if tax_scheme == TaxScheme.VAT:
+            # Sovereign VAT: derive product classification via statutory schedules, no Indian HSN code
+            from platform_core.tax.registry.uk_vat_schedules import resolve_uk_vat_classification
+
             hsn_code = ""
             if raw_gst:
                 try:
@@ -826,13 +888,19 @@ class BulkUploadProcessor:
                     if gst_rate < Decimal('0.00') or gst_rate > Decimal('100.00'):
                         raise ValueError()
                 except Exception:
-                    raise RowValidationError('gst_rate', 'INVALID_VAT_RATE', f"Invalid UK VAT rate percentage '{raw_gst}'.")
+                    raise RowValidationError('gst_rate', 'INVALID_VAT_RATE', f"Invalid VAT rate percentage '{raw_gst}'.")
             else:
-                gst_rate = Decimal('20.00')
+                if tax_country == 'GB':
+                    gst_rate, _, _, _, _ = resolve_uk_vat_classification(
+                        item_type='PART',
+                        description=name,
+                    )
+                else:
+                    gst_rate = Decimal(str(tax_spec.tax_config.default_standard_rate or Decimal('0.00')))
             # Statutory tax authority verification is kept distinct from application default rate classification
             is_tax_verified = False
 
-        elif tax_country == 'IN':
+        elif tax_scheme == TaxScheme.GST and tax_country == 'IN':
             # Sovereign Indian GST: HSN code & statutory CBIC rate validation
             if raw_hsn and raw_gst:
                 try:
@@ -861,6 +929,18 @@ class BulkUploadProcessor:
                 # Auto-resolve default HSN & rate
                 hsn_code, gst_rate = resolve_default_hsn_for_category(cat_obj.name, name)
                 is_tax_verified = True
+        elif tax_spec:
+            hsn_code = ""
+            if raw_gst:
+                try:
+                    gst_rate = Decimal(raw_gst)
+                    if gst_rate < Decimal('0.00') or gst_rate > Decimal('100.00'):
+                        raise ValueError()
+                except Exception:
+                    raise RowValidationError('gst_rate', 'INVALID_TAX_RATE', f"Invalid tax rate percentage '{raw_gst}'.")
+            else:
+                gst_rate = Decimal(str(tax_spec.tax_config.default_standard_rate or Decimal('0.00')))
+            is_tax_verified = False
         else:
             raise RowValidationError(
                 'organisation',
@@ -873,15 +953,36 @@ class BulkUploadProcessor:
         oem_list = [s.strip() for s in raw_oem.split(',') if s.strip()] if raw_oem else []
 
         # Currency resolution
+        from platform_core.regional import get_supported_currencies
+        supported_currencies = get_supported_currencies()
         row_currency = row.get('currency', '').strip().upper()
-        default_currency = 'GBP' if tax_country == 'GB' else 'INR'
-        currency_val = row_currency or default_currency
+        expected_currency = resolve_organisation_currency(org)
+        if row_currency:
+            if row_currency not in supported_currencies:
+                raise RowValidationError(
+                    'currency',
+                    'UNSUPPORTED_CURRENCY',
+                    f"Unsupported currency '{row_currency}'. Supported currencies are {', '.join(supported_currencies)}.",
+                )
+            if expected_currency and row_currency != expected_currency:
+                raise RowValidationError(
+                    'currency',
+                    'CURRENCY_MISMATCH',
+                    f"Currency '{row_currency}' does not match dealership organisation currency '{expected_currency}'.",
+                )
+        currency_val = row_currency or expected_currency
+        if not currency_val:
+            raise RowValidationError(
+                'currency',
+                'MISSING_CURRENCY',
+                "Currency could not be resolved for this dealership organisation.",
+            )
 
         # Create Part Listing with initial stock 0
         primary_img = row.get('primary_image_url', '').strip()
         listing = SparePartListing.objects.create(
             seller=self.job.seller,
-            organisation=self.job.organisation,
+            organisation=org or self.job.organisation,
             name=name[:255],
             brand=brand[:100],
             mpn=mpn[:100],
@@ -1092,8 +1193,17 @@ class BulkUploadProcessor:
         return self.job
 
 
-def generate_csv_template(upload_type: str) -> str:
-    """Generates a downloadable CSV sample template with headers and realistic example rows."""
+def generate_csv_template(upload_type: str, country_code: Optional[str] = None) -> str:
+    """Generates a downloadable CSV sample template tailored to the organisation's market (GB or IN).
+
+    When no country is provided, outputs the canonical header row without fabricating INR/GBP sample defaults.
+    """
+    from platform_core.regional.validators import normalize_country_code
+
+    resolved_country = normalize_country_code(country_code) if country_code else None
+    if resolved_country not in ('IN', 'GB'):
+        resolved_country = None
+
     output = io.StringIO()
     writer = csv.writer(output)
     clean_type = str(upload_type or '').strip().upper()
@@ -1104,41 +1214,78 @@ def generate_csv_template(upload_type: str) -> str:
             'transmission', 'mileage', 'condition', 'vin', 'registration_number',
             'body_type', 'location_city', 'location_postcode', 'description', 'primary_image_url'
         ]
-        sample_rows = [
-            [
-                'BMW', '3 Series', '320d M Sport', '2022', '23500.00', 'GBP', 'DIESEL',
-                'AUTOMATIC', '32000', 'VERY_GOOD', 'WBA3X11000K123456', 'AB22CDE',
-                'Saloon', 'London', 'SW1A 1AA', 'Full service history, 1 owner, excellent condition.',
-                'https://images.unsplash.com/photo-1555215695-3004980ad54e'
-            ],
-            [
-                'Audi', 'A4', '2.0 TDI S Line', '2021', '21000.00', 'GBP', 'DIESEL',
-                'AUTOMATIC', '45000', 'GOOD', 'WAUZZZF40MA123456', 'EF21GHI',
-                'Saloon', 'Manchester', 'M1 1AA', 'Well maintained company car, motorway miles.',
-                'https://images.unsplash.com/photo-1603584173870-7f23fdae1b7a'
+        if resolved_country == 'IN':
+            sample_rows = [
+                [
+                    'BMW', '3 Series', '320d M Sport', '2022', '4250000.00', 'INR', 'DIESEL',
+                    'AUTOMATIC', '32000', 'VERY_GOOD', 'WBA3X11000K123456', 'MH02AB1234',
+                    'Saloon', 'Mumbai', '400001', 'Full service history, 1 owner, excellent condition.',
+                    'https://images.unsplash.com/photo-1555215695-3004980ad54e'
+                ],
+                [
+                    'Audi', 'A4', '2.0 TDI S Line', '2021', '3650000.00', 'INR', 'DIESEL',
+                    'AUTOMATIC', '45000', 'GOOD', 'WAUZZZF40MA123456', 'DL01CD5678',
+                    'Saloon', 'Delhi', '110001', 'Well maintained dealership stock, verified service record.',
+                    'https://images.unsplash.com/photo-1603584173870-7f23fdae1b7a'
+                ]
             ]
-        ]
+        elif resolved_country == 'GB':
+            sample_rows = [
+                [
+                    'BMW', '3 Series', '320d M Sport', '2022', '23500.00', 'GBP', 'DIESEL',
+                    'AUTOMATIC', '32000', 'VERY_GOOD', 'WBA3X11000K123456', 'AB22CDE',
+                    'Saloon', 'London', 'SW1A 1AA', 'Full service history, 1 owner, excellent condition.',
+                    'https://images.unsplash.com/photo-1555215695-3004980ad54e'
+                ],
+                [
+                    'Audi', 'A4', '2.0 TDI S Line', '2021', '21000.00', 'GBP', 'DIESEL',
+                    'AUTOMATIC', '45000', 'GOOD', 'WAUZZZF40MA123456', 'EF21GHI',
+                    'Saloon', 'Manchester', 'M1 1AA', 'Well maintained company car, motorway miles.',
+                    'https://images.unsplash.com/photo-1603584173870-7f23fdae1b7a'
+                ]
+            ]
+        else:
+            sample_rows = []
     else:
         headers = [
             'name', 'brand', 'mpn', 'oem_numbers', 'category', 'price',
             'compare_at_price', 'currency', 'stock_quantity', 'condition',
             'hsn_code', 'gst_rate', 'description', 'primary_image_url', 'compatibility_notes'
         ]
-        sample_rows = [
-            [
-                'Front Ceramic Brake Pad Set', 'Brembo', 'P85020', '1K0698151, 1K0698151E',
-                'Braking Systems', '42.50', '55.00', 'GBP', '20', 'NEW',
-                '8708', '28.00', 'Premium low-metallic front brake pad set.',
-                'https://images.unsplash.com/photo-1486006920555-c77dce18193b',
-                'Fits VW Golf MK7, Audi A3 8V, Seat Leon 5F'
-            ],
-            [
-                'Oil Filter Element', 'Bosch', 'F026407008', '03L115562',
-                'Filters', '8.99', '12.50', 'GBP', '50', 'NEW',
-                '8421', '18.00', 'High efficiency engine oil filter element with O-ring seal.',
-                '', 'Fits 2.0 TDI engines'
+        if resolved_country == 'IN':
+            sample_rows = [
+                [
+                    'Front Ceramic Brake Pad Set', 'Brembo', 'P85020', '1K0698151, 1K0698151E',
+                    'Braking Systems', '3500.00', '4200.00', 'INR', '20', 'NEW',
+                    '8708', '28.00', 'Premium low-metallic front brake pad set.',
+                    'https://images.unsplash.com/photo-1486006920555-c77dce18193b',
+                    'Fits VW Golf MK7, Audi A3 8V, Seat Leon 5F'
+                ],
+                [
+                    'Oil Filter Element', 'Bosch', 'F026407008', '03L115562',
+                    'Filters', '899.00', '1150.00', 'INR', '50', 'NEW',
+                    '8421', '18.00', 'High efficiency engine oil filter element with O-ring seal.',
+                    '', 'Fits 2.0 TDI engines'
+                ]
             ]
-        ]
+        elif resolved_country == 'GB':
+            sample_rows = [
+                [
+                    'Front Ceramic Brake Pad Set', 'Brembo', 'P85020', '1K0698151, 1K0698151E',
+                    'Braking Systems', '42.50', '55.00', 'GBP', '20', 'NEW',
+                    '', '20.00', 'Premium low-metallic front brake pad set (standard 20% UK VAT).',
+                    'https://images.unsplash.com/photo-1486006920555-c77dce18193b',
+                    'Fits VW Golf MK7, Audi A3 8V, Seat Leon 5F'
+                ],
+                [
+                    'Oil Filter Element', 'Bosch', 'F026407008', '03L115562',
+                    'Filters', '8.99', '12.50', 'GBP', '50', 'NEW',
+                    '', '20.00', 'High efficiency engine oil filter element with O-ring seal (standard 20% UK VAT).',
+                    '', 'Fits 2.0 TDI engines'
+                ]
+            ]
+        else:
+            sample_rows = []
 
     writer.writerow(headers)
     for row in sample_rows:

@@ -120,6 +120,25 @@ class User(AbstractBaseUser, PermissionsMixin, BaseUUIDModel):
         db_index=True,
         help_text="Designates whether the user has verified ownership of their email address.",
     )
+    preferred_country = models.CharField(
+        max_length=2,
+        blank=True,
+        default='',
+        db_index=True,
+        help_text="Optional manual browsing country preference (ISO 3166-1 alpha-2). Never overrides checkout delivery country.",
+    )
+    preferred_currency = models.CharField(
+        max_length=3,
+        blank=True,
+        default='',
+        help_text="Optional manual browsing currency preference (ISO 4217). Resolved from preferred_country when blank.",
+    )
+    ip_suggested_country = models.CharField(
+        max_length=2,
+        blank=True,
+        default='',
+        help_text="Last non-authoritative IP geolocation country suggestion recorded for UX convenience.",
+    )
 
     objects = UserManager()
 

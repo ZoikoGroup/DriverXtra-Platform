@@ -294,9 +294,11 @@ class ReputationService:
             + product_reviews_qs.filter(is_verified_purchase=True).count()
         )
 
+        from common.privacy import safe_public_display_name
+
         return {
             "seller_id": str(seller.id),
-            "seller_name": seller.full_name or seller.email,
+            "seller_name": safe_public_display_name(seller, fallback="Registered Seller"),
             "average_rating": round(float(overall_avg), 1),
             "seller_rating_avg": round(float(seller_avg), 1) if seller_avg is not None else round(float(overall_avg), 1),
             "product_rating_avg": round(float(product_avg), 1) if product_avg is not None else 0.0,

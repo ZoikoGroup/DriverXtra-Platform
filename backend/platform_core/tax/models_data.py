@@ -48,11 +48,12 @@ class TaxLineInput:
     catalogue_part_id: Optional[str] = None         # Link to pre-verified catalogue part
     is_disbursement: bool = False                   # True for pass-through statutory fee (e.g. MOT test)
     candidate_rate: Optional[Decimal] = None        # Explicit candidate percentage if permitted
+    is_tax_inclusive: bool = False                  # True when taxable_amount already includes tax
 
 
 @dataclass(frozen=True)
 class TaxComponentBreakdown:
-    """Standardized multi-component tax breakdown supporting dual GST and single VAT."""
+    """Standardized multi-component tax breakdown supporting GST, VAT, and generalized country tax lines."""
     cgst_rate: Decimal = Decimal('0.00')
     cgst_amount: Decimal = Decimal('0.00')
     sgst_rate: Decimal = Decimal('0.00')
@@ -61,10 +62,23 @@ class TaxComponentBreakdown:
     igst_amount: Decimal = Decimal('0.00')
     vat_rate: Decimal = Decimal('0.00')
     vat_amount: Decimal = Decimal('0.00')
+    generic_lines: List[Dict[str, str]] = field(default_factory=list)
 
-    def to_dict(self) -> Dict[str, str]:
-        """Convert all Decimal component values to string format for JSON persistence."""
-        return {k: str(v) for k, v in self.__dict__.items()}
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert Decimal component values to string format for JSON persistence."""
+        payload: Dict[str, Any] = {
+            'cgst_rate': str(self.cgst_rate),
+            'cgst_amount': str(self.cgst_amount),
+            'sgst_rate': str(self.sgst_rate),
+            'sgst_amount': str(self.sgst_amount),
+            'igst_rate': str(self.igst_rate),
+            'igst_amount': str(self.igst_amount),
+            'vat_rate': str(self.vat_rate),
+            'vat_amount': str(self.vat_amount),
+        }
+        if self.generic_lines:
+            payload['generic_lines'] = list(self.generic_lines)
+        return payload
 
 
 @dataclass(frozen=True)

@@ -332,6 +332,7 @@ class AdminSellerDetailView(views.APIView):
                 "id": str(v.id),
                 "title": v.title,
                 "price": str(v.price),
+                "currency": v.currency,
                 "status": v.status,
                 "year": v.year,
                 "created_at": v.created_at.isoformat() if v.created_at else None,
@@ -345,6 +346,7 @@ class AdminSellerDetailView(views.APIView):
                 "title": getattr(p, 'title', None) or getattr(p, 'name', '') or "Spare Part",
                 "part_number": getattr(p, 'part_number', None) or getattr(p, 'mpn', '') or "",
                 "price": str(p.price),
+                "currency": p.currency,
                 "stock_quantity": p.stock_quantity,
                 "status": p.status,
                 "created_at": p.created_at.isoformat() if p.created_at else None,
@@ -554,6 +556,7 @@ class AdminWorkshopListView(views.APIView):
                 "state_province": wp.state_province,
                 "postal_code": wp.postal_code,
                 "country": wp.country,
+                "currency": wp.currency,
                 "bay_capacity": wp.bay_capacity,
                 "is_accepting_bookings": wp.is_accepting_bookings,
                 "is_verified": wp.is_verified,
@@ -599,10 +602,14 @@ class AdminWorkshopDetailView(views.APIView):
         # Services list
         services = []
         for s in WorkshopService.objects.filter(workshop=wp, is_active=True)[:20]:
+            svc_price = getattr(s, 'base_price', None)
+            if svc_price is None:
+                svc_price = getattr(s, 'price', Decimal('0.00'))
             services.append({
                 "id": str(s.id),
                 "name": s.name,
-                "price": str(s.price),
+                "price": str(svc_price),
+                "currency": (getattr(s, 'currency', '') or wp.currency or '').upper(),
                 "estimated_duration_minutes": s.estimated_duration_minutes,
                 "is_active": s.is_active,
             })
@@ -610,24 +617,31 @@ class AdminWorkshopDetailView(views.APIView):
         # Recent bookings
         recent_bookings = []
         for b in WorkshopBooking.objects.filter(workshop=wp).select_related('buyer').order_by('-created_at')[:10]:
+            sched_dt = getattr(b, 'scheduled_appointment_start', None) or getattr(b, 'preferred_date', None)
             recent_bookings.append({
                 "id": str(b.id),
                 "booking_number": b.booking_number,
                 "customer_name": b.buyer.full_name if b.buyer else "Guest",
                 "customer_email": b.buyer.email if b.buyer else "",
                 "status": b.status,
-                "scheduled_date": b.scheduled_date.isoformat() if b.scheduled_date else None,
+                "scheduled_date": sched_dt.isoformat() if sched_dt else None,
                 "created_at": b.created_at.isoformat() if b.created_at else None,
             })
 
         # Recent work orders
         recent_work_orders = []
-        for wo in WorkOrder.objects.filter(workshop=wp).order_by('-created_at')[:10]:
+        for wo in WorkOrder.objects.filter(workshop=wp).select_related('quotation').order_by('-created_at')[:10]:
+            wo_currency = (
+                wo.quotation.currency
+                if getattr(wo, 'quotation', None) and getattr(wo.quotation, 'currency', None)
+                else wp.currency
+            )
             recent_work_orders.append({
                 "id": str(wo.id),
                 "work_order_number": wo.work_order_number,
                 "status": wo.status,
-                "total_amount": str(wo.total_amount) if hasattr(wo, 'total_amount') else "0.00",
+                "total_amount": str(wo.authorized_total_amount),
+                "currency": (wo_currency or '').upper(),
                 "created_at": wo.created_at.isoformat() if wo.created_at else None,
             })
 
@@ -645,6 +659,7 @@ class AdminWorkshopDetailView(views.APIView):
                 "state_province": wp.state_province,
                 "postal_code": wp.postal_code,
                 "country": wp.country,
+                "currency": wp.currency,
                 "bay_capacity": wp.bay_capacity,
                 "is_accepting_bookings": wp.is_accepting_bookings,
                 "is_verified": wp.is_verified,

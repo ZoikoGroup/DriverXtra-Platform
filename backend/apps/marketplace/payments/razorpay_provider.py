@@ -12,6 +12,8 @@ from typing import Any, Dict, Optional, Tuple, Union
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from apps.marketplace.payments.base import BasePaymentProvider
+from common.security import is_placeholder_secret
+from platform_core.regional.money import to_minor_units
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +106,17 @@ class RazorpayPaymentProvider(BasePaymentProvider):
             return fallback
 
     @property
+    def has_valid_webhook_secret(self) -> bool:
+        """True when webhook_secret is present, non-placeholder, and matches live mode when live keys are used."""
+        clean = (self.webhook_secret or '').strip()
+        if not clean or is_placeholder_secret(clean) or len(clean) < 10:
+            return False
+        clean_key = (self.key_id or '').strip().lower()
+        if not self.test_mode and clean_key.startswith('rzp_live_') and clean.lower().startswith('rzp_test_'):
+            return False
+        return True
+
+    @property
     def is_configured(self) -> bool:
         """Indicates whether genuine (non-placeholder) Razorpay API credentials are configured."""
         if not self.key_id or not self.key_secret:
@@ -140,8 +153,8 @@ class RazorpayPaymentProvider(BasePaymentProvider):
         return bool(opted_in and is_safe_env)
 
     def _to_paise(self, amount: Decimal) -> int:
-        """Converts decimal amount to integer paise (1 INR = 100 paise)."""
-        return int(round(Decimal(str(amount)) * 100))
+        """Converts decimal amount to integer paise using ISO-4217 minor-unit math."""
+        return to_minor_units(Decimal(str(amount)), 'INR')
 
     def create_payment_session(
         self,
@@ -359,10 +372,12 @@ class RazorpayPaymentProvider(BasePaymentProvider):
             is_valid = True
 
         if not is_valid:
-            return False, "Invalid Razorpay payment signature.", {
-                "generated_signature": generated_signature,
-                "provided_signature": razorpay_signature,
-            }
+            logger.warning(
+                "Razorpay payment signature verification failed for order '%s' payment '%s'.",
+                verified_order_id,
+                razorpay_payment_id,
+            )
+            return False, "Invalid Razorpay payment signature.", {}
 
         extra_details: Dict[str, Any] = {
             "razorpay_order_id": razorpay_order_id,

@@ -21,6 +21,13 @@ from .authentication import (
     MFA_REQUIRED_MESSAGE,
 )
 from .security import verify_and_consume_recovery_code
+from platform_core.regional import (
+    get_default_currency_for_country,
+    get_default_odometer_unit_for_country,
+    get_global_country_config,
+    normalize_country_code,
+    is_valid_iso_currency_code,
+)
 
 
 RESTRICTED_PUBLIC_ROLES = {
@@ -349,8 +356,30 @@ class OrganisationMembershipSummarySerializer(serializers.Serializer):
     organisation_name = serializers.CharField(source='organisation.name')
     organisation_slug = serializers.CharField(source='organisation.slug')
     organisation_type = serializers.CharField(source='organisation.type')
+    country = serializers.CharField(source='organisation.country', read_only=True)
+    jurisdiction = serializers.CharField(source='organisation.jurisdiction', read_only=True)
+    default_currency = serializers.SerializerMethodField()
+    default_odometer_unit = serializers.SerializerMethodField()
     role = serializers.CharField()
     joined_at = serializers.DateTimeField()
+
+    def get_default_currency(self, obj) -> str | None:
+        org = getattr(obj, 'organisation', None)
+        if not org or not getattr(org, 'country', None):
+            return None
+        try:
+            return get_default_currency_for_country(org.country)
+        except KeyError:
+            return None
+
+    def get_default_odometer_unit(self, obj) -> str | None:
+        org = getattr(obj, 'organisation', None)
+        if not org or not getattr(org, 'country', None):
+            return None
+        try:
+            return get_default_odometer_unit_for_country(org.country)
+        except KeyError:
+            return None
 
 
 class UserProfileSerializer(serializers.ModelSerializer):
@@ -387,6 +416,9 @@ class UserProfileSerializer(serializers.ModelSerializer):
             'permissions',
             'is_staff',
             'is_superuser',
+            'preferred_country',
+            'preferred_currency',
+            'ip_suggested_country',
             'organisations',
             'date_joined',
             'created_at',
@@ -407,11 +439,40 @@ class UserProfileSerializer(serializers.ModelSerializer):
             'permissions',
             'is_staff',
             'is_superuser',
+            'ip_suggested_country',
             'organisations',
             'date_joined',
             'created_at',
             'updated_at',
         ]
+
+    def validate_preferred_country(self, value):
+        if value is None or str(value).strip() == '':
+            return ''
+        norm = normalize_country_code(value)
+        if not norm or not get_global_country_config(norm):
+            raise serializers.ValidationError(f"Unrecognized ISO country code '{value}'.")
+        return norm
+
+    def validate_preferred_currency(self, value):
+        if value is None or str(value).strip() == '':
+            return ''
+        clean = str(value).strip().upper()
+        if not is_valid_iso_currency_code(clean):
+            raise serializers.ValidationError(f"Unrecognized ISO 4217 currency code '{value}'.")
+        return clean
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        if 'preferred_country' in attrs and 'preferred_currency' not in attrs:
+            c = attrs['preferred_country']
+            if c:
+                spec = get_global_country_config(c)
+                if spec:
+                    attrs['preferred_currency'] = spec.default_currency.value
+            else:
+                attrs['preferred_currency'] = ''
+        return attrs
 
     def get_mfa_mandatory_enforced(self, obj) -> bool:
         return bool(getattr(settings, 'MFA_MANDATORY_ENFORCED', False))
@@ -454,10 +515,14 @@ class UserProfileSerializer(serializers.ModelSerializer):
         return OrganisationMembershipSummarySerializer(memberships, many=True).data
 
     def update(self, instance, validated_data):
-        # Only permit updating personal info (first_name, last_name, phone_number)
+        # Only permit updating personal info and non-authoritative browsing country/currency preferences
         instance.first_name = validated_data.get('first_name', instance.first_name)
         instance.last_name = validated_data.get('last_name', instance.last_name)
         instance.phone_number = validated_data.get('phone_number', instance.phone_number)
+        if 'preferred_country' in validated_data:
+            instance.preferred_country = validated_data['preferred_country']
+        if 'preferred_currency' in validated_data:
+            instance.preferred_currency = validated_data['preferred_currency']
         instance.save()
         return instance
 
@@ -977,8 +1042,8 @@ class DeliveryAddressSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'is_checkout_eligible', 'created_at', 'updated_at']
 
     def get_is_checkout_eligible(self, obj) -> bool:
-        from apps.marketplace.pricing import SUPPORTED_DESTINATION_CURRENCIES
-        return obj.country_code in SUPPORTED_DESTINATION_CURRENCIES
+        from platform_core.regional import is_supported_country
+        return bool(obj.country_code and is_supported_country(obj.country_code))
 
     def _validate_non_blank(self, attrs: dict, field: str, label: str, required_on_create: bool = True):
         if field in attrs:

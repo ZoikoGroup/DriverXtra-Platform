@@ -68,11 +68,23 @@ class FinanceInsuranceService:
         if listing.status != ListingStatusChoices.APPROVED:
             raise ValidationError({'listing_id': 'Finance enquiries can only be submitted for approved vehicle listings.'})
 
-        listing_currency = (listing.currency or 'GBP').strip().upper()
+        listing_currency = cls.resolve_listing_authoritative_currency(listing)
         if listing_currency not in ('GBP', 'INR'):
             raise ValidationError({
-                'currency': f"Vehicle currency '{listing_currency}' is not supported for financing. Supported currencies are GBP and INR."
+                'currency': (
+                    f"Vehicle currency '{listing_currency or 'UNSET'}' is not supported for financing. "
+                    "Supported currencies are GBP and INR."
+                )
             })
+
+        org = getattr(listing, 'organisation', None)
+        if org is not None:
+            from platform_core.regional import resolve_organisation_currency
+            org_currency = (resolve_organisation_currency(org) or '').strip().upper()
+            if org_currency in ('GBP', 'INR') and listing_currency != org_currency:
+                raise ValidationError({
+                    'currency': f"Currency mismatch: the seller organisation uses {org_currency}, not {listing_currency}."
+                })
 
         supplied_currency = (currency or '').strip().upper()
         if supplied_currency and supplied_currency != listing_currency:
@@ -220,8 +232,32 @@ class FinanceInsuranceService:
         if not buyer or not buyer.is_authenticated:
             raise ValidationError("Authenticated buyer is required to submit an insurance enquiry.")
 
+        if listing.status != ListingStatusChoices.APPROVED:
+            raise ValidationError({'listing_id': 'Insurance enquiries can only be submitted for approved vehicle listings.'})
+
+        listing_currency = cls.resolve_listing_authoritative_currency(listing)
+        if listing_currency not in ('GBP', 'INR'):
+            raise ValidationError({
+                'currency': (
+                    f"Vehicle currency '{listing_currency or 'UNSET'}' is not supported for insurance. "
+                    "Supported currencies are GBP and INR."
+                )
+            })
+
+        org = getattr(listing, 'organisation', None)
+        if org is not None:
+            from platform_core.regional import resolve_organisation_currency
+            org_currency = (resolve_organisation_currency(org) or '').strip().upper()
+            if org_currency in ('GBP', 'INR') and listing_currency != org_currency:
+                raise ValidationError({
+                    'currency': f"Currency mismatch: the seller organisation uses {org_currency}, not {listing_currency}."
+                })
+
+        distance_unit = 'km' if listing_currency == 'INR' else 'miles'
         if estimated_annual_mileage < 500 or estimated_annual_mileage > 200000:
-            raise ValidationError({'estimated_annual_mileage': 'Estimated annual mileage must be between 500 and 200,000 miles.'})
+            raise ValidationError({
+                'estimated_annual_mileage': f"Estimated annual distance must be between 500 and 200,000 {distance_unit}."
+            })
 
         # Prevent duplicate active enquiries for the same buyer and listing
         active_statuses = [
@@ -479,15 +515,35 @@ class FinanceInsuranceService:
     }
 
     @classmethod
+    def resolve_listing_authoritative_currency(cls, listing) -> str:
+        """Resolve currency from listing or seller organisation without fabricating GBP/INR."""
+        if not listing:
+            return ''
+        curr = (getattr(listing, 'currency', '') or '').strip().upper()
+        if curr:
+            return curr
+        org = getattr(listing, 'organisation', None)
+        if org is not None:
+            from platform_core.regional import resolve_organisation_currency
+            resolved = (resolve_organisation_currency(org) or '').strip().upper()
+            if resolved:
+                return resolved
+        return ''
+
+    @classmethod
     def resolve_enquiry_country(cls, enquiry: Union[VehicleFinanceEnquiry, VehicleInsuranceEnquiry]) -> str:
-        """Resolve ISO-2 country code from the listing organisation or currency."""
+        """Resolve ISO-2 country code from the listing organisation or enquiry/listing currency."""
         listing = getattr(enquiry, 'listing', None)
         org = getattr(listing, 'organisation', None) if listing else None
         org_country = (getattr(org, 'country', '') or '').strip().upper()
         if org_country:
             return org_country
-        currency = (getattr(enquiry, 'currency', '') or getattr(listing, 'currency', '') or 'GBP').strip().upper()
-        return cls._CURRENCY_COUNTRY_MAP.get(currency, 'GB')
+        currency = (
+            getattr(enquiry, 'currency', '')
+            or getattr(listing, 'currency', '')
+            or ''
+        ).strip().upper()
+        return cls._CURRENCY_COUNTRY_MAP.get(currency, '')
 
     @classmethod
     def check_partner_eligibility(
@@ -859,6 +915,50 @@ class FinanceInsuranceService:
             review_status=PartnerQuoteReviewStatusChoices.PENDING_STAFF_REVIEW
         ).count()
 
+        from django.db.models import Count, Sum, Q
+
+        fin_buckets = (
+            finance_qs.values('currency')
+            .annotate(
+                enquiry_count=Count('id'),
+                total_requested_loan_amount=Sum('requested_loan_amount'),
+            )
+            .order_by('currency')
+        )
+        requested_finance_by_currency = [
+            {
+                'currency': (row['currency'] or '').strip().upper() or 'UNKNOWN',
+                'enquiry_count': row['enquiry_count'],
+                'indicative_requested_loan_total': str(row['total_requested_loan_amount'] or Decimal('0.00')),
+            }
+            for row in fin_buckets
+        ]
+
+        quote_buckets = (
+            PartnerQuoteSubmission.objects.values('currency')
+            .annotate(
+                quote_count=Count('id'),
+                approved_quote_count=Count('id', filter=Q(review_status=PartnerQuoteReviewStatusChoices.APPROVED_FOR_BUYER)),
+                finance_quote_count=Count('id', filter=Q(finance_enquiry__isnull=False)),
+                insurance_quote_count=Count('id', filter=Q(insurance_enquiry__isnull=False)),
+                indicative_offered_loan_total=Sum('offered_loan_amount'),
+                indicative_annual_premium_total=Sum('annual_premium'),
+            )
+            .order_by('currency')
+        )
+        indicative_quotes_by_currency = [
+            {
+                'currency': (row['currency'] or '').strip().upper() or 'UNKNOWN',
+                'quote_count': row['quote_count'],
+                'approved_quote_count': row['approved_quote_count'],
+                'finance_quote_count': row['finance_quote_count'],
+                'insurance_quote_count': row['insurance_quote_count'],
+                'indicative_offered_loan_total': str(row['indicative_offered_loan_total'] or Decimal('0.00')),
+                'indicative_annual_premium_total': str(row['indicative_annual_premium_total'] or Decimal('0.00')),
+            }
+            for row in quote_buckets
+        ]
+
         return {
             'total_finance_enquiries': total_finance,
             'total_insurance_enquiries': total_insurance,
@@ -868,6 +968,9 @@ class FinanceInsuranceService:
             'total_approved': approved_finance + approved_insurance,
             'pending_partner_applications': pending_partner_applications,
             'pending_quote_reviews': pending_quote_reviews,
+            'has_payment_or_commission_workflow': False,
+            'requested_finance_by_currency': requested_finance_by_currency,
+            'indicative_quotes_by_currency': indicative_quotes_by_currency,
             'finance_by_status': {
                 'submitted': finance_qs.filter(status=EnquiryStatusChoices.SUBMITTED).count(),
                 'under_review': finance_qs.filter(status=EnquiryStatusChoices.UNDER_REVIEW).count(),

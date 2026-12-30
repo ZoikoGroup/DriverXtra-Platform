@@ -1,6 +1,7 @@
 """DriverXtra Platform Core - Reusable Regional Configuration Module.
 
-Provides authoritative multi-country specifications, choices, validators, and endpoints.
+Provides authoritative multi-country specifications, ISO 4217 precision helpers,
+choices, validators, and endpoints.
 """
 
 from .choices import (
@@ -8,6 +9,25 @@ from .choices import (
     CurrencyCode,
     OdometerUnit,
     TaxScheme,
+)
+from .money import (
+    ALL_KNOWN_ISO_CURRENCIES,
+    CURRENCY_EXPONENTS,
+    CurrencyDecimalNormalizationMixin,
+    CurrencySerializerDecimalMixin,
+    THREE_DECIMAL_CURRENCIES,
+    ZERO_DECIMAL_CURRENCIES,
+    from_minor_units,
+    from_stripe_presentment_amount,
+    get_currency_exponent,
+    get_currency_quantum,
+    get_currency_symbol,
+    get_locale_for_currency,
+    is_valid_iso_currency_code,
+    normalize_currency_code,
+    quantize_for_currency,
+    to_minor_units,
+    to_stripe_presentment_amount,
 )
 from .subdivisions import (
     SubdivisionSpecification,
@@ -17,18 +37,29 @@ from .subdivisions import (
     derive_jurisdiction_from_tax_id,
 )
 from .specs import (
+    BASELINE_ACTIVE_COUNTRIES,
     CountrySpecification,
     COUNTRY_SPECIFICATIONS,
+    GLOBAL_COUNTRY_CATALOG,
+    get_country_gate_status,
+    get_global_country_config,
+    is_country_gate_enabled,
+    is_known_global_country,
     is_supported_country,
     get_supported_country_codes,
+    get_supported_currencies,
     get_country_spec,
     get_default_currency_for_country,
     get_default_odometer_unit_for_country,
     get_default_jurisdiction_for_country,
+    normalize_global_country_code,
+    resolve_currency_to_default_country,
+    resolve_organisation_currency,
 )
 from .validators import (
     normalize_country_code,
     validate_country_code,
+    validate_iso_country_code,
     validate_jurisdiction,
     derive_country_from_jurisdiction,
     validate_gstin_format,
@@ -37,10 +68,17 @@ from .validators import (
 )
 
 __all__ = [
+    'ALL_KNOWN_ISO_CURRENCIES',
+    'BASELINE_ACTIVE_COUNTRIES',
+    'CURRENCY_EXPONENTS',
+    'CurrencyDecimalNormalizationMixin',
+    'CurrencySerializerDecimalMixin',
     'CountryCode',
     'CurrencyCode',
     'OdometerUnit',
     'TaxScheme',
+    'THREE_DECIMAL_CURRENCIES',
+    'ZERO_DECIMAL_CURRENCIES',
     'SubdivisionSpecification',
     'UK_SUBDIVISIONS',
     'INDIA_SUBDIVISIONS',
@@ -48,14 +86,35 @@ __all__ = [
     'derive_jurisdiction_from_tax_id',
     'CountrySpecification',
     'COUNTRY_SPECIFICATIONS',
+    'GLOBAL_COUNTRY_CATALOG',
+    'from_minor_units',
+    'from_stripe_presentment_amount',
+    'get_country_gate_status',
+    'get_currency_exponent',
+    'get_currency_quantum',
+    'get_currency_symbol',
+    'get_global_country_config',
+    'get_locale_for_currency',
+    'is_country_gate_enabled',
+    'is_known_global_country',
     'is_supported_country',
+    'is_valid_iso_currency_code',
     'get_supported_country_codes',
+    'get_supported_currencies',
     'get_country_spec',
     'get_default_currency_for_country',
     'get_default_odometer_unit_for_country',
     'get_default_jurisdiction_for_country',
+    'normalize_currency_code',
+    'normalize_global_country_code',
+    'quantize_for_currency',
+    'resolve_currency_to_default_country',
+    'resolve_organisation_currency',
+    'to_minor_units',
+    'to_stripe_presentment_amount',
     'normalize_country_code',
     'validate_country_code',
+    'validate_iso_country_code',
     'validate_jurisdiction',
     'derive_country_from_jurisdiction',
     'validate_gstin_format',

@@ -1,217 +1,119 @@
 """
-Centralized sovereign country-to-currency and payment provider registry for DriverXtra.
+Compatibility adapter over platform_core.regional (single source of truth).
 
-Single source of truth for:
-- Supported marketplace & workshop countries and their canonical operating currencies.
-- Gateway routing (India -> Razorpay, International -> Stripe UK).
-- Currency symbols, minor unit exponents, and validation rules.
-- Strict fail-closed validation: never defaults unknown/unsupported countries to INR or GBP.
+Consolidates country-to-currency, minor-unit exponents, and payment provider routing
+without maintaining a duplicate divergent registry.
 """
 
-from typing import Dict, Any, Optional, Tuple, List
-from decimal import Decimal
+from typing import Any, Dict, List, Optional, Tuple
 
+from platform_core.regional.money import (
+    ALL_KNOWN_ISO_CURRENCIES,
+    CURRENCY_EXPONENTS,
+    get_currency_exponent,
+    get_currency_symbol as regional_get_currency_symbol,
+)
+from platform_core.regional.specs import (
+    GLOBAL_COUNTRY_CATALOG,
+    get_global_country_config,
+    is_supported_country,
+    normalize_global_country_code,
+)
 
-SUPPORTED_STRIPE_CURRENCIES = frozenset({'GBP', 'USD', 'EUR', 'CAD', 'AUD', 'AED', 'SGD'})
 SUPPORTED_RAZORPAY_CURRENCIES = frozenset({'INR'})
+SUPPORTED_STRIPE_CURRENCIES = frozenset({'GBP', 'USD', 'EUR', 'CAD', 'AUD', 'AED', 'SGD'})
 ALL_SUPPORTED_CURRENCIES = SUPPORTED_STRIPE_CURRENCIES | SUPPORTED_RAZORPAY_CURRENCIES
 
-# Centralized country configuration dictionary
+# Derived dynamically from GLOBAL_COUNTRY_CATALOG so there is only one country/currency registry.
 COUNTRY_CURRENCY_REGISTRY: Dict[str, Dict[str, Any]] = {
-    "IN": {
-        "name": "India",
-        "currency": "INR",
-        "symbol": "₹",
-        "provider": "RAZORPAY",
-        "aliases": ("IN", "IND", "INDIA", "BHARAT"),
-        "minor_units_exponent": 2,
-    },
-    "GB": {
-        "name": "United Kingdom",
-        "currency": "GBP",
-        "symbol": "£",
-        "provider": "STRIPE",
-        "aliases": ("GB", "UK", "GBR", "UNITED KINGDOM", "GREAT BRITAIN", "ENGLAND", "SCOTLAND", "WALES", "NORTHERN IRELAND"),
-        "minor_units_exponent": 2,
-    },
-    "US": {
-        "name": "United States",
-        "currency": "USD",
-        "symbol": "$",
-        "provider": "STRIPE",
-        "aliases": ("US", "USA", "UNITED STATES", "UNITED STATES OF AMERICA"),
-        "minor_units_exponent": 2,
-    },
-    "DE": {
-        "name": "Germany",
-        "currency": "EUR",
-        "symbol": "€",
-        "provider": "STRIPE",
-        "aliases": ("DE", "DEU", "GERMANY", "DEUTSCHLAND"),
-        "minor_units_exponent": 2,
-    },
-    "FR": {
-        "name": "France",
-        "currency": "EUR",
-        "symbol": "€",
-        "provider": "STRIPE",
-        "aliases": ("FR", "FRA", "FRANCE"),
-        "minor_units_exponent": 2,
-    },
-    "ES": {
-        "name": "Spain",
-        "currency": "EUR",
-        "symbol": "€",
-        "provider": "STRIPE",
-        "aliases": ("ES", "ESP", "SPAIN", "ESPANA"),
-        "minor_units_exponent": 2,
-    },
-    "IT": {
-        "name": "Italy",
-        "currency": "EUR",
-        "symbol": "€",
-        "provider": "STRIPE",
-        "aliases": ("IT", "ITA", "ITALY", "ITALIA"),
-        "minor_units_exponent": 2,
-    },
-    "NL": {
-        "name": "Netherlands",
-        "currency": "EUR",
-        "symbol": "€",
-        "provider": "STRIPE",
-        "aliases": ("NL", "NLD", "NETHERLANDS", "HOLLAND"),
-        "minor_units_exponent": 2,
-    },
-    "IE": {
-        "name": "Ireland",
-        "currency": "EUR",
-        "symbol": "€",
-        "provider": "STRIPE",
-        "aliases": ("IE", "IRL", "IRELAND"),
-        "minor_units_exponent": 2,
-    },
-    "CA": {
-        "name": "Canada",
-        "currency": "CAD",
-        "symbol": "CA$",
-        "provider": "STRIPE",
-        "aliases": ("CA", "CAN", "CANADA"),
-        "minor_units_exponent": 2,
-    },
-    "AU": {
-        "name": "Australia",
-        "currency": "AUD",
-        "symbol": "A$",
-        "provider": "STRIPE",
-        "aliases": ("AU", "AUS", "AUSTRALIA"),
-        "minor_units_exponent": 2,
-    },
-    "AE": {
-        "name": "United Arab Emirates",
-        "currency": "AED",
-        "symbol": "AED",
-        "provider": "STRIPE",
-        "aliases": ("AE", "ARE", "UAE", "UNITED ARAB EMIRATES"),
-        "minor_units_exponent": 2,
-    },
-    "SG": {
-        "name": "Singapore",
-        "currency": "SGD",
-        "symbol": "S$",
-        "provider": "STRIPE",
-        "aliases": ("SG", "SGP", "SINGAPORE"),
-        "minor_units_exponent": 2,
-    },
+    code: {
+        "name": spec.name,
+        "currency": spec.default_currency.value,
+        "symbol": spec.currency_symbol or regional_get_currency_symbol(spec.default_currency.value),
+        "provider": spec.payment_config.primary_provider_name,
+        "aliases": spec.aliases or (code, spec.name.upper()),
+        "minor_units_exponent": get_currency_exponent(spec.default_currency.value),
+        "checkout_enabled": is_supported_country(code),
+    }
+    for code, spec in GLOBAL_COUNTRY_CATALOG.items()
 }
-
-# Reverse lookup alias map
-_ALIAS_TO_COUNTRY_CODE: Dict[str, str] = {}
-for code, conf in COUNTRY_CURRENCY_REGISTRY.items():
-    _ALIAS_TO_COUNTRY_CODE[code.upper()] = code
-    for alias in conf["aliases"]:
-        _ALIAS_TO_COUNTRY_CODE[alias.strip().upper()] = code
 
 
 def normalize_country(country_input: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
-    """
-    Normalizes a free-text country string to (canonical_code, canonical_name).
-    Returns (None, None) if country_input is blank or not recognized.
-    """
-    if not country_input or not isinstance(country_input, str):
-        return None, None
-    clean = country_input.strip().upper()
-    code = _ALIAS_TO_COUNTRY_CODE.get(clean)
+    """Normalizes free-text country string to (canonical_code, canonical_name) or (None, None)."""
+    code = normalize_global_country_code(country_input)
     if not code:
         return None, None
-    return code, COUNTRY_CURRENCY_REGISTRY[code]["name"]
+    spec = get_global_country_config(code)
+    if not spec:
+        return None, None
+    return code, spec.name
 
 
 def is_country_supported(country_input: Optional[str]) -> bool:
-    """Checks whether the country is supported for DriverXtra payments/delivery."""
+    """True if country is actively enabled (baseline IN/GB or CountryGate ENABLED)."""
     code, _ = normalize_country(country_input)
-    return code is not None
+    return bool(code and is_supported_country(code))
 
 
 def get_required_currency_for_country(country_input: Optional[str]) -> Optional[str]:
-    """
-    Returns the required ISO currency code for a given country.
-    Returns None if country is unrecognized or unsupported.
-    Never defaults to INR or GBP.
-    """
+    """Returns canonical ISO currency code for any configured global country, or None."""
     code, _ = normalize_country(country_input)
     if not code:
         return None
-    return COUNTRY_CURRENCY_REGISTRY[code]["currency"]
+    spec = get_global_country_config(code)
+    return spec.default_currency.value if spec else None
 
 
 def get_payment_provider_for_country_and_currency(
     country_input: Optional[str],
     currency_input: Optional[str],
 ) -> Tuple[Optional[str], Optional[str]]:
-    """
-    Resolves the payment gateway provider ('RAZORPAY' or 'STRIPE')
-    and validates country-currency alignment.
-
-    Returns:
-        (provider_name, error_message)
-    """
+    """Resolves provider ('RAZORPAY' or 'STRIPE') and validates country-currency alignment."""
     req_curr = (currency_input or "").strip().upper()
     code, canon_name = normalize_country(country_input)
 
     if not code:
         if req_curr == "INR":
             return "RAZORPAY", None
-        elif req_curr in SUPPORTED_STRIPE_CURRENCIES:
+        if req_curr in SUPPORTED_STRIPE_CURRENCIES:
             return "STRIPE", None
         return None, "Delivery country is required to determine payment provider."
 
-    expected_curr = COUNTRY_CURRENCY_REGISTRY[code]["currency"]
-    provider = COUNTRY_CURRENCY_REGISTRY[code]["provider"]
+    spec = get_global_country_config(code)
+    if not spec:
+        return None, f"Unsupported country '{country_input}'."
+
+    expected_curr = spec.default_currency.value
+    provider = spec.payment_config.primary_provider_name
 
     if req_curr and req_curr != expected_curr:
-        return None, f"{req_curr} currency cannot be used for delivery to {canon_name}. {canon_name} orders must use {expected_curr}."
+        return (
+            None,
+            f"{req_curr} currency cannot be used for delivery to {canon_name}. "
+            f"{canon_name} orders must use {expected_curr}.",
+        )
 
     return provider, None
 
 
 def get_currency_symbol(currency_code: Optional[str]) -> str:
-    """Returns canonical currency symbol (e.g. £, $, €, ₹)."""
-    curr = (currency_code or "").strip().upper()
-    for conf in COUNTRY_CURRENCY_REGISTRY.values():
-        if conf["currency"] == curr:
-            return conf["symbol"]
-    return curr or ""
+    """Returns canonical currency symbol (e.g. £, $, €, ₹, ¥)."""
+    return regional_get_currency_symbol(currency_code)
 
 
 def get_supported_countries_list() -> List[Dict[str, Any]]:
-    """Returns list of supported countries for frontend selection or API discovery."""
+    """Returns global country list enriched with active checkout readiness."""
     return [
         {
             "code": code,
-            "name": conf["name"],
-            "currency": conf["currency"],
-            "symbol": conf["symbol"],
-            "provider": conf["provider"],
+            "name": spec.name,
+            "currency": spec.default_currency.value,
+            "symbol": spec.currency_symbol or regional_get_currency_symbol(spec.default_currency.value),
+            "minor_units_exponent": CURRENCY_EXPONENTS.get(spec.default_currency.value, 2),
+            "provider": spec.payment_config.primary_provider_name,
+            "checkout_enabled": is_supported_country(code),
+            "is_initial_priority": spec.is_initial_priority,
         }
-        for code, conf in COUNTRY_CURRENCY_REGISTRY.items()
+        for code, spec in GLOBAL_COUNTRY_CATALOG.items()
     ]

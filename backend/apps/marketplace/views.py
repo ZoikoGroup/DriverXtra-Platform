@@ -32,6 +32,11 @@ from django.core.exceptions import (
 )
 from rest_framework.pagination import PageNumberPagination
 from common.permissions import IsPlatformStaff, HasPermission, HasAnyPermission
+from platform_core.regional import (
+    get_default_currency_for_country,
+    is_supported_country,
+    normalize_country_code,
+)
 from platform_core.audit.writer import record_audit_entry, record_denied_audit_entry
 from apps.catalogue.models import Part, PartCompatibility, FitmentTypeChoices
 from apps.garage.models import GarageVehicle
@@ -223,6 +228,79 @@ class IsBuyer(permissions.BasePermission):
 # 1. Buyer Browse & Search APIs (Approved, Active Inventory Only)
 # =====================================================================
 
+def _apply_public_market_filters(
+    queryset,
+    params,
+    *,
+    country_lookup: str = 'organisation__country',
+    currency_field: str = 'currency',
+):
+    """Apply optional market country and currency filters without inventing defaults."""
+    from platform_core.regional import get_supported_country_codes, get_supported_currencies
+
+    raw_country = (params.get('country') or '').strip()
+    raw_currency = (params.get('currency') or '').strip()
+
+    normalized_country = None
+    if raw_country:
+        normalized_country = normalize_country_code(raw_country)
+        if not is_supported_country(normalized_country):
+            supported_markets = ', '.join(get_supported_country_codes()) or 'none'
+            raise DRFValidationError({
+                'country': f"Unsupported market country '{raw_country}'. Supported markets are {supported_markets}."
+            })
+
+    normalized_currency = None
+    if raw_currency:
+        normalized_currency = raw_currency.upper()
+        supported_currencies = get_supported_currencies()
+        if normalized_currency not in supported_currencies:
+            raise DRFValidationError({
+                'currency': f"Unsupported currency '{raw_currency}'. Supported currencies are {', '.join(supported_currencies)}."
+            })
+
+    if normalized_country and normalized_currency:
+        expected_currency = get_default_currency_for_country(normalized_country)
+        if normalized_currency != expected_currency:
+            raise DRFValidationError({
+                'currency': (
+                    f"Currency '{normalized_currency}' does not match market country "
+                    f"'{normalized_country}' ({expected_currency})."
+                )
+            })
+
+    if normalized_country:
+        expected_currency = get_default_currency_for_country(normalized_country)
+        queryset = queryset.filter(
+            Q(**{country_lookup: normalized_country})
+            | Q(**{f'{country_lookup}__isnull': True, currency_field: expected_currency})
+        )
+
+    if normalized_currency:
+        queryset = queryset.filter(**{currency_field: normalized_currency})
+
+    return queryset
+
+
+def _resolve_presentment_country_param(request) -> str | None:
+    """Validates optional ?presentment_country= query param against active CountryGate markets."""
+    from platform_core.regional import get_supported_country_codes
+
+    raw_pres = (request.query_params.get('presentment_country') or '').strip()
+    if not raw_pres:
+        return None
+    norm = normalize_country_code(raw_pres)
+    if not is_supported_country(norm):
+        supported = ', '.join(get_supported_country_codes()) or 'none'
+        raise DRFValidationError({
+            'presentment_country': (
+                f"Unsupported market country '{raw_pres}' for presentment pricing. "
+                f"Supported markets are {supported}."
+            )
+        })
+    return norm
+
+
 class MarketplaceVehicleListView(generics.ListAPIView):
     """Public / Buyer endpoint to search and browse approved vehicles for sale.
 
@@ -230,6 +308,13 @@ class MarketplaceVehicleListView(generics.ListAPIView):
     """
     permission_classes = [permissions.AllowAny]
     serializer_class = VehicleListingPublicSerializer
+
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        presentment_country = _resolve_presentment_country_param(self.request)
+        if presentment_country:
+            ctx['presentment_country'] = presentment_country
+        return ctx
 
     def get_queryset(self):
         queryset = VehicleListing.objects.filter(
@@ -272,22 +357,44 @@ class MarketplaceVehicleListView(generics.ListAPIView):
         if price_max:
             queryset = queryset.filter(price__lte=price_max)
 
+        queryset = _apply_public_market_filters(queryset, params)
+
         location = params.get('location')
         if location:
             queryset = queryset.filter(
                 Q(location_city__icontains=location) | Q(location_postcode__icontains=location)
             )
 
-        search = params.get('search')
+        search = (params.get('search') or '').strip()
         if search:
             queryset = queryset.filter(
                 Q(title__icontains=search)
                 | Q(make__name__icontains=search)
                 | Q(model__name__icontains=search)
                 | Q(description__icontains=search)
+                | Q(registration_number__icontains=search)
+                | Q(vin__icontains=search)
             )
 
-        return queryset
+        sort = (params.get('sort') or '').strip().lower()
+        if sort == 'price_asc':
+            return queryset.order_by('price', '-created_at', 'id')
+        if sort == 'price_desc':
+            return queryset.order_by('-price', '-created_at', 'id')
+        if sort == 'relevance' and search:
+            relevance_score = Case(
+                When(vin__iexact=search, then=Value(100)),
+                When(registration_number__iexact=search, then=Value(95)),
+                When(title__icontains=search, then=Value(40)),
+                When(make__name__icontains=search, then=Value(25)),
+                When(model__name__icontains=search, then=Value(25)),
+                When(description__icontains=search, then=Value(10)),
+                default=Value(0),
+                output_field=IntegerField(),
+            )
+            return queryset.annotate(relevance_score=relevance_score).order_by('-relevance_score', '-created_at', 'id')
+
+        return queryset.order_by('-created_at', 'id')
 
 
 class MarketplaceVehicleDetailView(generics.RetrieveAPIView):
@@ -298,6 +405,13 @@ class MarketplaceVehicleDetailView(generics.RetrieveAPIView):
     permission_classes = [permissions.AllowAny]
     serializer_class = VehicleListingPublicSerializer
     lookup_field = 'id'
+
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        presentment_country = _resolve_presentment_country_param(self.request)
+        if presentment_country:
+            ctx['presentment_country'] = presentment_country
+        return ctx
 
     def get_queryset(self):
         return VehicleListing.objects.filter(
@@ -345,15 +459,30 @@ class MarketplacePartListView(generics.ListAPIView):
     pagination_class = MarketplacePartPagination
 
     def get_queryset(self):
+        from django.db.models import Avg, Prefetch, Subquery
+        from apps.onboarding.models import SellerApplication, SellerApplicationStatusChoices
+
         queryset = SparePartListing.objects.filter(
             status=ListingStatusChoices.APPROVED,
             is_active=True,
         ).select_related(
-            'category', 'seller', 'organisation', 'catalogue_part'
-        ).prefetch_related('compatible_variants')
+            'category',
+            'seller',
+            'organisation',
+            'organisation__workshop_profile',
+            'catalogue_part',
+        ).prefetch_related(
+            'compatible_variants',
+            Prefetch(
+                'seller__seller_applications',
+                queryset=SellerApplication.objects.filter(
+                    status=SellerApplicationStatusChoices.APPROVED
+                ).order_by('-created_at'),
+                to_attr='_prefetched_approved_seller_apps',
+            ),
+        )
 
         # Precompute approved review statistics to avoid per-listing queries.
-        from django.db.models import Avg, Subquery
         from apps.marketplace.models import (
             ProductReview, SellerReview, ReviewStatusChoices,
         )
@@ -424,6 +553,8 @@ class MarketplacePartListView(generics.ListAPIView):
         price_max = params.get('price_max')
         if price_max:
             queryset = queryset.filter(price__lte=price_max)
+
+        queryset = _apply_public_market_filters(queryset, params)
 
         # 5. Variant ID filter
         variant_id = params.get('variant_id') or params.get('vehicle_variant_id')
@@ -595,6 +726,7 @@ class MarketplacePartListView(generics.ListAPIView):
         }
 
     def list(self, request, *args, **kwargs):
+        presentment_country = _resolve_presentment_country_param(request)
         queryset = self.filter_queryset(self.get_queryset())
 
         # Compute facets over full filtered queryset before pagination if requested
@@ -616,6 +748,8 @@ class MarketplacePartListView(generics.ListAPIView):
                 listing._annotated_fitment = eval_map.get(listing.id)
 
         serializer_context = self.get_serializer_context()
+        if presentment_country:
+            serializer_context['presentment_country'] = presentment_country
         if fits_vehicle:
             serializer_context['fits_vehicle'] = True
             serializer_context['fits_vehicle_variant'] = target_variant
@@ -657,12 +791,31 @@ class MarketplacePartDetailView(generics.RetrieveAPIView):
     lookup_field = 'id'
 
     def get_queryset(self):
+        from django.db.models import Prefetch
+        from apps.onboarding.models import SellerApplication, SellerApplicationStatusChoices
+
         return SparePartListing.objects.filter(
             status=ListingStatusChoices.APPROVED,
             is_active=True,
-        ).select_related('category', 'seller', 'organisation', 'catalogue_part').prefetch_related('compatible_variants')
+        ).select_related(
+            'category',
+            'seller',
+            'organisation',
+            'organisation__workshop_profile',
+            'catalogue_part',
+        ).prefetch_related(
+            'compatible_variants',
+            Prefetch(
+                'seller__seller_applications',
+                queryset=SellerApplication.objects.filter(
+                    status=SellerApplicationStatusChoices.APPROVED
+                ).order_by('-created_at'),
+                to_attr='_prefetched_approved_seller_apps',
+            ),
+        )
 
     def retrieve(self, request, *args, **kwargs):
+        presentment_country = _resolve_presentment_country_param(request)
         fits_vehicle = request.query_params.get('fits_vehicle')
         target_variant = None
         no_variant = False
@@ -690,6 +843,8 @@ class MarketplacePartDetailView(generics.RetrieveAPIView):
 
         instance = self.get_object()
         serializer_context = self.get_serializer_context()
+        if presentment_country:
+            serializer_context['presentment_country'] = presentment_country
         if fits_vehicle:
             serializer_context['fits_vehicle'] = True
             serializer_context['fits_vehicle_variant'] = target_variant
@@ -717,6 +872,13 @@ class CataloguePartOffersView(generics.ListAPIView):
     """
     permission_classes = [permissions.AllowAny]
     serializer_class = CataloguePartOfferSerializer
+
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        presentment_country = _resolve_presentment_country_param(self.request)
+        if presentment_country:
+            ctx['presentment_country'] = presentment_country
+        return ctx
 
     def get_queryset(self):
         catalogue_part_id = self.kwargs.get('catalogue_part_id')
@@ -1294,7 +1456,7 @@ class PartPriceHistoryView(views.APIView):
                 raise PermissionDenied("Only organisation OWNER or ADMIN may view price history for this organisation.")
             raise PermissionDenied("You can only view price history for your own listings.")
 
-        price_changes = listing.price_changes.all().select_related('actor').order_by('-created_at')
+        price_changes = listing.price_changes.all().select_related('actor', 'listing').order_by('-created_at')
         serializer = PriceChangeSerializer(price_changes, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
@@ -1575,6 +1737,13 @@ class BuyerFavouriteVehicleListCreateView(generics.ListCreateAPIView):
     permission_classes = [permissions.IsAuthenticated, IsBuyer]
     serializer_class = BuyerFavouriteVehicleSerializer
 
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        presentment_country = _resolve_presentment_country_param(self.request)
+        if presentment_country:
+            ctx['presentment_country'] = presentment_country
+        return ctx
+
     def get_queryset(self):
         # Strict user isolation: Buyer only views their own favourites
         # select_related prevents N+1 queries when loading nested vehicle details
@@ -1629,7 +1798,11 @@ class BuyerFavouriteVehicleDetailView(views.APIView):
         if not fav:
             raise Http404("Favourite vehicle not found.")
 
-        serializer = BuyerFavouriteVehicleSerializer(fav, context={'request': request})
+        ctx = {'request': request}
+        presentment_country = _resolve_presentment_country_param(request)
+        if presentment_country:
+            ctx['presentment_country'] = presentment_country
+        serializer = BuyerFavouriteVehicleSerializer(fav, context=ctx)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
     def delete(self, request, id):
@@ -1666,9 +1839,19 @@ class BuyerFavouritePartListCreateView(generics.ListCreateAPIView):
     permission_classes = [permissions.IsAuthenticated, IsBuyer]
     serializer_class = BuyerFavouritePartSerializer
 
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        presentment_country = _resolve_presentment_country_param(self.request)
+        if presentment_country:
+            ctx['presentment_country'] = presentment_country
+        return ctx
+
     def get_queryset(self):
+        from django.db.models import Prefetch
+        from apps.onboarding.models import SellerApplication, SellerApplicationStatusChoices
+
         # Strict user isolation: Buyer only views their own favourites
-        # select_related prevents N+1 queries when loading nested spare part details
+        # select_related + prefetch_related prevents N+1 queries when loading nested spare part details
         return BuyerFavouritePart.objects.filter(
             user=self.request.user,
         ).select_related(
@@ -1676,6 +1859,16 @@ class BuyerFavouritePartListCreateView(generics.ListCreateAPIView):
             'part__category',
             'part__seller',
             'part__organisation',
+            'part__organisation__workshop_profile',
+        ).prefetch_related(
+            'part__compatible_variants',
+            Prefetch(
+                'part__seller__seller_applications',
+                queryset=SellerApplication.objects.filter(
+                    status=SellerApplicationStatusChoices.APPROVED
+                ).order_by('-created_at'),
+                to_attr='_prefetched_approved_seller_apps',
+            ),
         ).order_by('-created_at')
 
     def create(self, request, *args, **kwargs):
@@ -1716,7 +1909,11 @@ class BuyerFavouritePartDetailView(views.APIView):
         if not fav:
             raise Http404("Favourite part not found.")
 
-        serializer = BuyerFavouritePartSerializer(fav, context={'request': request})
+        ctx = {'request': request}
+        presentment_country = _resolve_presentment_country_param(request)
+        if presentment_country:
+            ctx['presentment_country'] = presentment_country
+        serializer = BuyerFavouritePartSerializer(fav, context=ctx)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
     def delete(self, request, id):
@@ -2136,8 +2333,10 @@ class OrderCheckoutView(views.APIView):
                 grand_total = Decimal('0.00')
                 total_dealer_discount = Decimal('0.00')
 
-                seller_state = ""
-                effective_place_of_supply = shipping_state or place_of_supply or ('UK' if country_code == 'GB' else 'MH')
+                from platform_core.regional.specs import get_country_spec
+
+                spec_for_pos = get_country_spec(country_code)
+                effective_place_of_supply = shipping_state or place_of_supply or spec_for_pos.default_jurisdiction
 
                 for listing_id, qty in consolidated_items.items():
                     if preview_only:
@@ -2217,6 +2416,7 @@ class OrderCheckoutView(views.APIView):
                     total_dealer_discount += total_item_discount
                     unit_price = effective_unit_price
 
+                    seller_state = ""
                     if listing.organisation and listing.organisation.jurisdiction:
                         seller_state = listing.organisation.jurisdiction
 
@@ -2258,6 +2458,10 @@ class OrderCheckoutView(views.APIView):
                         "gst_rate": gst_rate,
                         "is_tax_verified": listing.is_tax_verified,
                         "unit_price": unit_price,
+                        "base_unit_price": base_unit_price,
+                        "orig_currency": orig_currency,
+                        "is_converted": is_converted,
+                        "source_price": listing.price,
                         "retail_unit_price": retail_unit_price,
                         "discount_amount": discount_amount_per_unit,
                         "pricing_tier": pricing_tier_code,
@@ -2350,9 +2554,12 @@ class OrderCheckoutView(views.APIView):
                         line_snap["can_collect_tax"] = ci["tax_calc"]["context"].can_collect_tax
                         all_lines_snapshots.append(line_snap)
 
+                    from platform_core.regional.specs import get_country_spec
+
+                    resolved_tax_scheme = get_country_spec(country_code).tax_config.tax_scheme.value
                     order_tax_breakdown = {
                         "document_type": overall_doc,
-                        "tax_scheme": "GST" if country_code == "IN" else "VAT",
+                        "tax_scheme": resolved_tax_scheme,
                         "tax_type": "MULTI_SELLER",
                         "place_of_supply": effective_place_of_supply,
                         "legal_place_of_supply_basis": "Multi-seller transaction with line-level statutory supplier attribution",
@@ -2399,6 +2606,7 @@ class OrderCheckoutView(views.APIView):
                         "total_discount_amount": str(total_dealer_discount),
                         "tax_breakdown": order_tax_breakdown,
                         "available_payment_methods": available_payment_methods,
+                        "has_fx_conversion": any(ci["is_converted"] for ci in calculated_items),
                         "items": [
                             {
                                 "listing_id": str(ci["listing"].id),
@@ -2408,6 +2616,9 @@ class OrderCheckoutView(views.APIView):
                                 "hsn_code": ci["hsn_code"],
                                 "gst_rate": str(ci["gst_rate"]),
                                 "unit_price": str(ci["unit_price"]),
+                                "source_price": str(ci["source_price"]),
+                                "source_currency": ci["orig_currency"],
+                                "is_converted": ci["is_converted"],
                                 "retail_unit_price": str(ci.get("retail_unit_price", ci["unit_price"])),
                                 "discount_amount": str(ci.get("discount_amount", Decimal('0.00'))),
                                 "pricing_tier": ci.get("pricing_tier", ""),
@@ -2504,16 +2715,20 @@ class OrderCheckoutView(views.APIView):
 
 
                 # 5. Authoritative Price / Tax Change Guard
+                from platform_core.regional.money import get_currency_exponent, quantize_for_currency, to_minor_units
+
                 expected_total = data.get('expected_total_amount')
                 if expected_total is not None:
-                    if quantize_currency(Decimal(str(expected_total))) != quantize_currency(grand_total):
+                    normalized_expected_total = quantize_for_currency(Decimal(str(expected_total)), currency)
+                    normalized_grand_total = quantize_for_currency(grand_total, currency)
+                    if normalized_expected_total != normalized_grand_total:
                         return Response(
                             {
                                 "status": "price_changed",
                                 "code": "PRICE_CHANGED",
-                                "error": f"The order total has changed from {expected_total} to {grand_total} due to updated listing prices or tax rates. Please review and confirm the updated total before proceeding.",
-                                "reviewed_total_amount": str(expected_total),
-                                "updated_total_amount": str(grand_total),
+                                "error": f"The order total has changed from {normalized_expected_total} to {normalized_grand_total} due to updated listing prices or tax rates. Please review and confirm the updated total before proceeding.",
+                                "reviewed_total_amount": str(normalized_expected_total),
+                                "updated_total_amount": str(normalized_grand_total),
                                 "subtotal_taxable_amount": str(subtotal_taxable),
                                 "total_tax_amount": str(tax_total),
                                 "currency": currency,
@@ -2538,6 +2753,35 @@ class OrderCheckoutView(views.APIView):
                     if payment_method == PaymentMethodChoices.TRADE_CREDIT
                     else PaymentStatusChoices.PENDING
                 )
+
+                resolved_exp = get_currency_exponent(currency)
+                resolved_tax_scheme = order_tax_breakdown.get("tax_scheme", "")
+                tax_lines_snap = list(order_tax_breakdown.get("lines") or [])
+                online_opt = next((m for m in available_payment_methods if m.get("code") == PaymentMethodChoices.ONLINE), None)
+                resolved_provider = (
+                    (online_opt or {}).get("provider", "")
+                    if payment_method == PaymentMethodChoices.ONLINE
+                    else payment_method
+                )
+                converted_items = [
+                    {
+                        "listing_id": str(ci["listing"].id),
+                        "source_currency": ci["orig_currency"],
+                        "source_price": str(ci["source_price"]),
+                        "resolved_unit_price": str(ci["base_unit_price"]),
+                    }
+                    for ci in calculated_items
+                    if ci.get("is_converted")
+                ]
+                fx_rate_snapshot = (
+                    {
+                        "target_currency": currency,
+                        "country_code": country_code,
+                        "items": converted_items,
+                    }
+                    if converted_items
+                    else {}
+                )
                 order = Order.objects.create(
                     buyer=buyer,
                     order_number=order_number,
@@ -2549,6 +2793,9 @@ class OrderCheckoutView(views.APIView):
                     payment_reference=f"TC-{order_number}" if payment_method == PaymentMethodChoices.TRADE_CREDIT else "",
                     cod_collection_status=cod_status,
                     currency=currency,
+                    currency_minor_exponent=resolved_exp,
+                    country_code=country_code,
+                    payment_provider=resolved_provider,
                     place_of_supply=effective_place_of_supply,
                     seller_state=seller_state,
                     shipping_name=shipping_name,
@@ -2565,9 +2812,16 @@ class OrderCheckoutView(views.APIView):
                     igst_amount=igst_total,
                     total_tax_amount=tax_total,
                     total_amount=grand_total,
+                    subtotal_taxable_minor=to_minor_units(subtotal_taxable, currency),
+                    total_tax_minor=to_minor_units(tax_total, currency),
+                    total_amount_minor=to_minor_units(grand_total, currency),
+                    total_discount_minor=to_minor_units(total_dealer_discount, currency),
+                    tax_scheme=resolved_tax_scheme,
+                    tax_lines_snapshot=tax_lines_snap,
                     organisation=dealer_org if is_dealer_eligible else None,
                     is_dealer_order=is_dealer_eligible and total_dealer_discount > Decimal('0.00'),
                     total_discount_amount=total_dealer_discount,
+                    fx_rate_snapshot=fx_rate_snapshot,
                     tax_breakdown=order_tax_breakdown,
                 )
 
@@ -2594,6 +2848,10 @@ class OrderCheckoutView(views.APIView):
                         igst_amount=ci["igst_amount"],
                         tax_amount=ci["tax_amount"],
                         total_amount=ci["total_amount"],
+                        unit_price_minor=to_minor_units(ci["unit_price"], currency),
+                        taxable_minor=to_minor_units(ci["taxable_amount"], currency),
+                        tax_minor=to_minor_units(ci["tax_amount"], currency),
+                        total_minor=to_minor_units(ci["total_amount"], currency),
                     )
                     adjust_stock(
                         listing=ci["listing"],
@@ -3447,11 +3705,16 @@ class OrderPaymentVerifyView(views.APIView):
                 "extra": extra,
             }, status=status.HTTP_200_OK)
         else:
+            safe_extra = {
+                k: v
+                for k, v in (extra or {}).items()
+                if k not in ("generated_signature", "provided_signature")
+            }
             return Response({
                 "status": "failed",
                 "error": ref_or_err,
                 "payment_status": order.payment_status,
-                "extra": extra,
+                "extra": safe_extra,
             }, status=status.HTTP_400_BAD_REQUEST)
 
 
@@ -3538,11 +3801,16 @@ class OrderPaymentSimulateTestView(views.APIView):
                 "extra": extra,
             }, status=status.HTTP_200_OK)
         else:
+            safe_extra = {
+                k: v
+                for k, v in (extra or {}).items()
+                if k not in ("generated_signature", "provided_signature")
+            }
             return Response({
                 "status": "failed",
                 "error": ref_or_err,
                 "payment_status": order.payment_status,
-                "extra": extra,
+                "extra": safe_extra,
             }, status=status.HTTP_400_BAD_REQUEST)
 
 
@@ -7084,7 +7352,29 @@ class BulkUploadTemplateDownloadView(views.APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        csv_content = generate_csv_template(target_type)
+        country_code = None
+        requested_country = request.query_params.get('country')
+        requested_org_id = request.query_params.get('organisation_id')
+        if requested_org_id:
+            org_qs = Organisation.objects.filter(id=requested_org_id, is_active=True)
+            if not _is_marketplace_effective_admin(request.user):
+                org_qs = org_qs.filter(memberships__user=request.user, memberships__is_active=True)
+            org_obj = org_qs.first()
+            if org_obj:
+                country_code = org_obj.country
+        if not country_code and requested_country:
+            country_code = requested_country
+        if not country_code:
+            membership = (
+                OrganisationMembership.objects.filter(user=request.user, is_active=True)
+                .select_related('organisation')
+                .order_by('-created_at')
+                .first()
+            )
+            if membership and membership.organisation:
+                country_code = membership.organisation.country
+
+        csv_content = generate_csv_template(target_type, country_code=country_code)
         response = HttpResponse(csv_content, content_type='text/csv; charset=utf-8')
         response['Content-Disposition'] = f'attachment; filename="{filename}"'
         return response
@@ -7276,13 +7566,19 @@ class AdvertisingCampaignDetailUpdateView(views.APIView):
             update_fields.extend(['start_date', 'end_date'])
 
         if 'package_code' in data or 'duration_days' in data:
+            from platform_core.regional.specs import resolve_currency_to_default_country
+
             pkg_code = data.get('package_code', campaign.package_code)
             dur = data.get('duration_days', campaign.duration_days)
+            resolved_country = (
+                getattr(getattr(campaign, 'organisation', None), 'country', None)
+                or resolve_currency_to_default_country(campaign.currency)
+            )
             quote = calculate_campaign_pricing(
                 currency=campaign.currency,
                 package_code=pkg_code,
                 custom_duration_days=dur if pkg_code == 'CUSTOM' else None,
-                target_country=campaign.target_country,
+                target_country=resolved_country,
             )
             campaign.package_code = pkg_code
             campaign.duration_days = quote['duration_days']
@@ -7407,17 +7703,45 @@ class AdvertisingCampaignPaymentSessionView(views.APIView):
                 )
 
             from apps.marketplace.advertising_service import AdvertisingOrderAdapter
-            from apps.marketplace.advertising_pricing import is_live_advertising_charge_authorized
-            from apps.marketplace.payments.stripe_provider import StripePaymentProvider
-            from apps.marketplace.payments.razorpay_provider import RazorpayPaymentProvider
+            from apps.marketplace.advertising_pricing import (
+                get_advertising_country_readiness,
+                is_live_advertising_charge_authorized,
+            )
+            from apps.marketplace.payments.service import PaymentService
+            from platform_core.regional.money import is_valid_iso_currency_code
+            from platform_core.regional.specs import is_country_gate_enabled, resolve_currency_to_default_country
 
             order_adapter = AdvertisingOrderAdapter(campaign)
-            if campaign.currency.upper() == 'INR':
-                provider = RazorpayPaymentProvider()
-            elif campaign.currency.upper() == 'GBP':
-                provider = StripePaymentProvider()
-            else:
+            curr_clean = (campaign.currency or '').strip().upper()
+            if not is_valid_iso_currency_code(curr_clean):
                 return Response({"detail": f"Unsupported currency: '{campaign.currency}'"}, status=status.HTTP_400_BAD_REQUEST)
+            org_country = (
+                getattr(getattr(campaign, 'organisation', None), 'country', None)
+                or resolve_currency_to_default_country(curr_clean)
+            )
+            if not org_country:
+                return Response({"detail": "Authoritative market country could not be determined for this campaign."}, status=status.HTTP_400_BAD_REQUEST)
+
+            gate_ok, gate_reason = is_country_gate_enabled(
+                org_country,
+                vertical='ADVERTISING',
+                capability='BINDING_QUOTE',
+                currency=curr_clean,
+            )
+            if not gate_ok:
+                return Response({"detail": gate_reason or f"Advertising payments are not enabled in '{org_country}'."}, status=status.HTTP_400_BAD_REQUEST)
+
+            adv_readiness = get_advertising_country_readiness(org_country)
+            if not adv_readiness.get('advertising_ready'):
+                reasons = adv_readiness.get('blocking_reasons') or [f"Advertising is blocked in '{org_country}'."]
+                return Response({"detail": reasons[0]}, status=status.HTTP_400_BAD_REQUEST)
+
+            provider = PaymentService.get_provider_for_currency_and_country(curr_clean, org_country)
+            if not provider.supports_currency(curr_clean):
+                return Response({"detail": f"Unsupported currency: '{campaign.currency}'"}, status=status.HTTP_400_BAD_REQUEST)
+            eligibility_err = PaymentService.check_country_payment_eligibility(org_country, curr_clean, provider)
+            if eligibility_err:
+                return Response({"detail": eligibility_err[1]}, status=status.HTTP_400_BAD_REQUEST)
 
             is_live = not getattr(provider, 'test_mode', True)
             if is_live and not is_live_advertising_charge_authorized():
@@ -7434,7 +7758,7 @@ class AdvertisingCampaignPaymentSessionView(views.APIView):
             payment = AdvertisingCampaignService.record_successful_payment(
                 campaign_id=campaign.id,
                 provider=provider.provider_name,
-                gateway_reference=extra.get('order_id') or ref_or_err,
+                gateway_reference=extra.get('session_id') or extra.get('razorpay_order_id') or extra.get('order_id') or ref_or_err,
                 gateway_payment_id=ref_or_err,
                 amount_minor=campaign.total_budget_minor,
                 currency=campaign.currency,
@@ -7639,17 +7963,35 @@ class SponsoredFeedView(views.APIView):
     """
     Public API returning eligible sponsored listings to display at the top of marketplace results.
     GET /api/v1/marketplace/advertising/sponsored-feed/
-    Query params: type (VEHICLES | SPARE_PARTS), country (GB | IN), limit (default 2)
+    Query params: type (VEHICLES | SPARE_PARTS), country (GB | IN, optional for authenticated users), limit (default 2)
     """
     permission_classes = [permissions.AllowAny]
 
     def get(self, request):
         campaign_type = request.query_params.get('type', 'VEHICLES').strip().upper()
-        country = request.query_params.get('country', 'GB').strip().upper()
+        raw_country = request.query_params.get('country')
+        presentment_country = _resolve_presentment_country_param(request)
+        try:
+            country = AdvertisingCampaignService.resolve_sponsored_feed_country(
+                user=getattr(request, 'user', None),
+                explicit_country=raw_country,
+            )
+        except ValidationError as exc:
+            err_msg = exc.message_dict.get('country', str(exc)) if hasattr(exc, 'message_dict') else str(exc)
+            if isinstance(err_msg, list):
+                err_msg = err_msg[0]
+            return Response(
+                {"error": err_msg, "code": "UNSUPPORTED_COUNTRY"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         try:
             limit = min(10, max(1, int(request.query_params.get('limit', 2))))
         except ValueError:
             limit = 2
+
+        if not country:
+            return Response([], status=status.HTTP_200_OK)
 
         sponsored_listings = AdvertisingCampaignService.get_sponsored_feed(
             campaign_type=campaign_type,
@@ -7668,9 +8010,11 @@ class SponsoredFeedView(views.APIView):
             }
 
             if sl.target_type == CampaignTypeChoices.VEHICLES and sl.vehicle_listing:
-                item_data["listing"] = VehicleListingPublicSerializer(sl.vehicle_listing).data
+                veh_ctx = {'presentment_country': presentment_country} if presentment_country else {}
+                item_data["listing"] = VehicleListingPublicSerializer(sl.vehicle_listing, context=veh_ctx).data
             elif sl.target_type == CampaignTypeChoices.SPARE_PARTS and sl.part_listing:
-                item_data["listing"] = SparePartListingPublicSerializer(sl.part_listing).data
+                part_ctx = {'presentment_country': presentment_country} if presentment_country else {}
+                item_data["listing"] = SparePartListingPublicSerializer(sl.part_listing, context=part_ctx).data
             else:
                 continue
 
@@ -7880,9 +8224,20 @@ class AdminAdvertisingOverviewView(views.APIView):
         pending_approval = AdvertisingCampaign.objects.filter(status=CampaignStatusChoices.PENDING_APPROVAL).count()
         scheduled_campaigns = AdvertisingCampaign.objects.filter(status=CampaignStatusChoices.SCHEDULED).count()
 
-        total_revenue_minor = AdvertisingCampaign.objects.filter(
+        paid_campaigns = AdvertisingCampaign.objects.filter(
             payment_status=CampaignPaymentStatusChoices.PAID,
-        ).aggregate(total=models.Sum('total_budget_minor'))['total'] or 0
+        )
+        total_revenue_minor = paid_campaigns.aggregate(total=models.Sum('total_budget_minor'))['total'] or 0
+        revenue_by_currency_rows = (
+            paid_campaigns.values('currency')
+            .annotate(total_minor=models.Sum('total_budget_minor'))
+            .order_by('currency')
+        )
+        revenue_by_currency = {
+            str(row['currency']).upper(): int(row['total_minor'] or 0)
+            for row in revenue_by_currency_rows
+            if row.get('currency')
+        }
 
         total_impressions = AdvertisingCampaign.objects.aggregate(total=models.Sum('impressions_count'))['total'] or 0
         total_clicks = AdvertisingCampaign.objects.aggregate(total=models.Sum('clicks_count'))['total'] or 0
@@ -7896,6 +8251,7 @@ class AdminAdvertisingOverviewView(views.APIView):
                 "pending_approval": pending_approval,
                 "scheduled_campaigns": scheduled_campaigns,
                 "total_revenue_minor": total_revenue_minor,
+                "revenue_by_currency": revenue_by_currency,
                 "total_impressions": total_impressions,
                 "total_clicks": total_clicks,
                 "overall_ctr_percent": overall_ctr,
@@ -7960,11 +8316,29 @@ class AdvertisingPaymentWebhookView(views.APIView):
 
         if provider_name == 'STRIPE':
             data_obj = payload.get('data', {}).get('object', {})
-            metadata = data_obj.get('metadata', {})
-            campaign_id = metadata.get('campaign_id')
-            gateway_payment_id = data_obj.get('id', '')
-            amount_minor = int(data_obj.get('amount', 0))
-            currency = str(data_obj.get('currency', 'gbp')).upper()
+            metadata = data_obj.get('metadata', {}) or {}
+            raw_campaign_ref = (
+                metadata.get('campaign_id')
+                or metadata.get('order_id')
+                or data_obj.get('client_reference_id')
+            )
+            campaign_id = None
+            if raw_campaign_ref:
+                try:
+                    campaign_id = str(uuid.UUID(str(raw_campaign_ref)))
+                except (ValueError, TypeError):
+                    matched_campaign = AdvertisingCampaign.objects.filter(
+                        payment_reference=str(raw_campaign_ref)
+                    ).first()
+                    if matched_campaign:
+                        campaign_id = str(matched_campaign.id)
+            obj_id = str(data_obj.get('id', '') or '')
+            if obj_id.startswith('cs_'):
+                gateway_order_id = obj_id
+            gateway_payment_id = data_obj.get('payment_intent') or obj_id
+            raw_amt = data_obj.get('amount_total') if data_obj.get('amount_total') is not None else data_obj.get('amount', 0)
+            amount_minor = int(raw_amt or 0)
+            currency = str(data_obj.get('currency') or '').strip().upper()
 
             if event_type == 'charge.refunded':
                 campaign = AdvertisingCampaign.objects.filter(id=campaign_id).first() if campaign_id else None
@@ -8024,8 +8398,15 @@ class AdvertisingPaymentWebhookView(views.APIView):
                     status=status.HTTP_200_OK,
                 )
 
-            # Dispute or failure events
-            if event_type in ('charge.dispute.created', 'payment_intent.payment_failed', 'charge.failed'):
+            # Dispute or failure / expiration / processing events
+            if event_type in (
+                'charge.dispute.created',
+                'payment_intent.payment_failed',
+                'charge.failed',
+                'checkout.session.async_payment_failed',
+                'checkout.session.expired',
+                'payment_intent.processing',
+            ):
                 PaymentWebhookEvent.objects.update_or_create(
                     provider=provider_name,
                     event_id=event_id,
@@ -8034,13 +8415,33 @@ class AdvertisingPaymentWebhookView(views.APIView):
                 return Response({"status": "event_recorded", "event_type": event_type}, status=status.HTTP_200_OK)
 
             # Only process successful charges
-            if event_type not in ('payment_intent.succeeded', 'charge.succeeded', 'checkout.session.completed'):
+            if event_type not in (
+                'payment_intent.succeeded',
+                'charge.succeeded',
+                'checkout.session.completed',
+                'checkout.session.async_payment_succeeded',
+            ):
                 PaymentWebhookEvent.objects.update_or_create(
                     provider=provider_name,
                     event_id=event_id,
                     defaults={"event_type": event_type, "payload": payload, "processed": True, "order_id": None},
                 )
                 return Response({"status": "ignored", "event_type": event_type}, status=status.HTTP_200_OK)
+
+            if event_type in ('checkout.session.completed', 'checkout.session.async_payment_succeeded') and str(data_obj.get('payment_status') or '').strip().lower() != 'paid':
+                PaymentWebhookEvent.objects.update_or_create(
+                    provider=provider_name,
+                    event_id=event_id,
+                    defaults={"event_type": event_type, "payload": payload, "processed": True, "order_id": None},
+                )
+                return Response(
+                    {
+                        "status": "ignored",
+                        "event_type": event_type,
+                        "reason": "checkout_session_not_paid",
+                    },
+                    status=status.HTTP_200_OK,
+                )
 
         elif provider_name == 'RAZORPAY':
             if event_type in ('refund.processed', 'payment.refunded'):
@@ -8105,7 +8506,7 @@ class AdvertisingPaymentWebhookView(views.APIView):
             gateway_payment_id = entity.get('id', '')
             gateway_order_id = entity.get('order_id', '')
             amount_minor = int(entity.get('amount', 0))
-            currency = str(entity.get('currency', 'inr')).upper()
+            currency = str(entity.get('currency') or '').strip().upper()
 
             if event_type not in ('payment.captured', 'order.paid'):
                 PaymentWebhookEvent.objects.update_or_create(
@@ -8123,6 +8524,19 @@ class AdvertisingPaymentWebhookView(views.APIView):
                 defaults={"event_type": event_type, "payload": payload, "processed": True, "order_id": None},
             )
             return Response({"status": "not_advertising_event"}, status=status.HTTP_200_OK)
+
+        from platform_core.regional.money import is_valid_iso_currency_code
+
+        if not currency:
+            return Response(
+                {"error": "Payment currency is required in advertising webhook payload."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not is_valid_iso_currency_code(currency):
+            return Response(
+                {"error": f"Unsupported payment currency '{currency}' in advertising webhook payload."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         try:
             payment = AdvertisingCampaignService.record_successful_payment(
