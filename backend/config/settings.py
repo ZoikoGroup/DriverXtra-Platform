@@ -68,6 +68,13 @@ SECURE_PROXY_SSL_HEADER = (
     if _env_bool("SECURE_PROXY_SSL_HEADER_ENABLED", _IS_PRODUCTION_RUNTIME)
     else None
 )
+TRUSTED_PROXY_IPS = [
+    ip.strip() for ip in os.getenv("TRUSTED_PROXY_IPS", "").split(",") if ip.strip()
+]
+TRUSTED_PROXY_CIDRS = [
+    cidr.strip() for cidr in os.getenv("TRUSTED_PROXY_CIDRS", "").split(",") if cidr.strip()
+]
+GEOIP_TRUST_CDN_HEADERS = _env_bool("GEOIP_TRUST_CDN_HEADERS", False)
 SECURE_SSL_REDIRECT = _env_bool("SECURE_SSL_REDIRECT", _IS_PRODUCTION_RUNTIME)
 SESSION_COOKIE_SECURE = _env_bool("SESSION_COOKIE_SECURE", _IS_PRODUCTION_RUNTIME)
 CSRF_COOKIE_SECURE = _env_bool("CSRF_COOKIE_SECURE", _IS_PRODUCTION_RUNTIME)
@@ -121,6 +128,7 @@ INSTALLED_APPS = [
     "apps.workshops",
     "apps.support",
     "apps.commercial",
+    "apps.search",
 
     # Platform audit
     "platform_core.audit.apps.AuditConfig",
@@ -325,6 +333,8 @@ REST_FRAMEWORK = {
         "staff_login": "5/minute",
         "mfa_enrol": "5/minute",
         "mfa_verify": "5/minute",
+        "search_anon": _env_str("SEARCH_ANON_THROTTLE_RATE", "30/minute"),
+        "search_user": _env_str("SEARCH_USER_THROTTLE_RATE", "120/minute"),
     },
 }
 
@@ -339,6 +349,8 @@ if "test" in sys.argv or "pytest" in sys.modules:
         "staff_login": "10000/minute",
         "mfa_enrol": "10000/minute",
         "mfa_verify": "10000/minute",
+        "search_anon": "10000/minute",
+        "search_user": "10000/minute",
     }
 
 
@@ -638,5 +650,34 @@ LOGGING = {
         "handlers": ["console"],
         "level": _env_str("LOG_LEVEL", "INFO"),
     },
+}
+
+# =========================================================
+# DX-SRCH-001: GLOBAL SEARCH HIERARCHY & PARTNER CONTROLS
+# =========================================================
+
+SEARCH_V1_ENABLED = _env_bool("SEARCH_V1_ENABLED", False)
+SEARCH_H2_PARTNER_FEEDS_ENABLED = _env_bool("SEARCH_H2_PARTNER_FEEDS_ENABLED", False)
+SEARCH_EXTERNAL_DISCOVERY_ENABLED = _env_bool("SEARCH_EXTERNAL_DISCOVERY_ENABLED", False)
+SEARCH_PUBLIC_CRAWL_ENABLED = _env_bool("SEARCH_PUBLIC_CRAWL_ENABLED", False)
+SEARCH_OUTREACH_DISPATCH_ENABLED = _env_bool("SEARCH_OUTREACH_DISPATCH_ENABLED", False)
+SEARCH_COMMISSION_PAYOUT_ENABLED = _env_bool("SEARCH_COMMISSION_PAYOUT_ENABLED", False)
+SEARCH_V1_CACHE_ENABLED = _env_bool("SEARCH_V1_CACHE_ENABLED", not IS_TESTING)
+SEARCH_V1_POLICY_VERSION = _env_str("SEARCH_V1_POLICY_VERSION", "DX-SRCH-POL-1")
+SEARCH_V1_COVERAGE_THRESHOLDS = {
+    "version": _env_str("SEARCH_V1_THRESHOLD_VERSION", "DX-SRCH-COV-1"),
+    "broad_retail_min_offers": _env_int("SEARCH_V1_BROAD_RETAIL_MIN_OFFERS", 3),
+    "exact_vehicle_min_matches": _env_int("SEARCH_V1_EXACT_VEHICLE_MIN_MATCHES", 1),
+    "specialized_service_min_matches": _env_int("SEARCH_V1_SPECIALIZED_SERVICE_MIN_MATCHES", 1),
+    "min_viable_organic_score": _env_int("SEARCH_V1_MIN_VIABLE_ORGANIC_SCORE", 20),
+}
+SEARCH_V1_RANKING_WEIGHTS = {
+    "version": _env_str("SEARCH_V1_RANKING_VERSION", "DX-SRCH-RNK-1"),
+    "exact_relevance": 0.35,
+    "location_fulfillment": 0.20,
+    "availability_freshness": 0.20,
+    "verification": 0.10,
+    "total_cost": 0.10,
+    "preferences": 0.05,
 }
 

@@ -1,4 +1,5 @@
 import pytest
+from decimal import Decimal
 from rest_framework import status
 from django.db import IntegrityError
 from apps.identity.models import User, RoleChoices
@@ -51,7 +52,7 @@ def approved_vehicle(db, seller_user, make_audi, model_a4, variant_a4):
         model=model_a4,
         variant=variant_a4,
         year=2022,
-        price=28500.00,
+        price=Decimal('28500.00'),
         mileage=18000,
         fuel_type=FuelTypeChoices.DIESEL,
         transmission=TransmissionChoices.AUTOMATIC,
@@ -69,7 +70,7 @@ def second_approved_vehicle(db, seller_user, make_audi, model_a4, variant_a4):
         model=model_a4,
         variant=variant_a4,
         year=2021,
-        price=24950.00,
+        price=Decimal('24950.00'),
         mileage=29000,
         fuel_type=FuelTypeChoices.DIESEL,
         transmission=TransmissionChoices.AUTOMATIC,
@@ -91,7 +92,7 @@ def approved_part(db, seller_user, brakes_category):
         brand='Brembo',
         mpn='P 06 088',
         category=brakes_category,
-        price=65.00,
+        price=Decimal('65.00'),
         stock_quantity=10,
         status=ListingStatusChoices.APPROVED,
         is_active=True,
@@ -106,7 +107,7 @@ def second_approved_part(db, seller_user, brakes_category):
         brand='Bosch',
         mpn='0986479C12',
         category=brakes_category,
-        price=120.00,
+        price=Decimal('120.00'),
         stock_quantity=5,
         status=ListingStatusChoices.APPROVED,
         is_active=True,
@@ -202,7 +203,7 @@ class TestBuyerFavourites:
                 model=model_a4,
                 variant=variant_a4,
                 year=2022,
-                price=20000.00,
+                price=Decimal('20000.00'),
                 status=st,
                 is_active=True,
             )
@@ -224,7 +225,7 @@ class TestBuyerFavourites:
             model=model_a4,
             variant=variant_a4,
             year=2022,
-            price=20000.00,
+            price=Decimal('20000.00'),
             status=ListingStatusChoices.APPROVED,
             is_active=False,
         )
@@ -502,7 +503,7 @@ class TestBuyerFavouriteParts:
                 brand='TestBrand',
                 mpn=f'MPN-{st}',
                 category=brakes_category,
-                price=50.00,
+                price=Decimal('50.00'),
                 status=st,
                 is_active=True,
             )
@@ -523,7 +524,7 @@ class TestBuyerFavouriteParts:
             brand='Bosch',
             mpn='INACT-123',
             category=brakes_category,
-            price=80.00,
+            price=Decimal('80.00'),
             status=ListingStatusChoices.APPROVED,
             is_active=False,
         )

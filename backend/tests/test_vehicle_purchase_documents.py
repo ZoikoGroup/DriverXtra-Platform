@@ -163,7 +163,7 @@ def vehicle_order(db, buyer_user, seller_user, dealer_org, make_bmw, model_m3):
         make=make_bmw,
         model=model_m3,
         year=2023,
-        price=75000.00,
+        price=Decimal('75000.00'),
         currency='GBP',
         mileage=6000,
         fuel_type=FuelTypeChoices.PETROL,

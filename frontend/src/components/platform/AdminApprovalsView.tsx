@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useMemo, useCallback } from "react";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
 import { api, ApprovalRequestItem } from "@/lib/api/client";
+import { formatAdminMonetaryAmount } from "@/lib/admin-currency";
 import {
   ShieldCheck,
   CheckCircle2,
@@ -457,9 +458,10 @@ export default function AdminApprovalsView() {
                       <td className="py-3.5 px-4">
                         {req.amount ? (
                           <div className="font-mono font-bold text-white text-sm">
-                            {req.currency === "GBP" ? "£" : req.currency === "INR" ? "₹" : ""}
-                            {Number(req.amount).toLocaleString(undefined, { minimumFractionDigits: 2 })}
-                            <span className="text-[10px] text-slate-400 ml-1 font-normal">{req.currency}</span>
+                            {formatAdminMonetaryAmount(req.amount, req.currency)}
+                            {req.currency && (
+                              <span className="text-[10px] text-slate-400 ml-1 font-normal">{req.currency}</span>
+                            )}
                           </div>
                         ) : (
                           <span className="text-slate-500">—</span>
@@ -648,9 +650,9 @@ export default function AdminApprovalsView() {
                   <span className="text-slate-500 text-[10px] uppercase font-bold">Amount</span>
                   <div className="text-base font-bold text-emerald-400 font-mono mt-0.5">
                     {selectedRequest.amount
-                      ? `${selectedRequest.currency === "GBP" ? "£" : selectedRequest.currency === "INR" ? "₹" : ""}${Number(
-                          selectedRequest.amount
-                        ).toLocaleString(undefined, { minimumFractionDigits: 2 })} ${selectedRequest.currency}`
+                      ? `${formatAdminMonetaryAmount(selectedRequest.amount, selectedRequest.currency)}${
+                          selectedRequest.currency ? ` ${selectedRequest.currency}` : ""
+                        }`
                       : "N/A"}
                   </div>
                 </div>

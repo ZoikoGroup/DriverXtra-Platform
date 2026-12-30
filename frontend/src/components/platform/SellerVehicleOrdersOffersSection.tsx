@@ -28,6 +28,8 @@ import {
   User,
 } from "lucide-react";
 import VehicleOrderDocumentsModal from "./VehicleOrderDocumentsModal";
+import { getCurrencySymbol } from "@/lib/currencies";
+import { formatSellerMonetaryAmount } from "@/lib/seller-currency";
 
 interface SellerVehicleOrdersOffersSectionProps {
   onNavigateToListings?: () => void;
@@ -100,7 +102,7 @@ export default function SellerVehicleOrdersOffersSection({
     const acceptedPrice = latestProposal ? Number(latestProposal.offered_price) : Number(offer.agreed_price);
 
     const confirmed = confirm(
-      `Accept Offer on ${offer.listing_title || "Vehicle"} for £${acceptedPrice.toLocaleString()}?\n\n` +
+      `Accept Offer on ${offer.listing_title || "Vehicle"} for ${formatSellerMonetaryAmount(acceptedPrice, offer.currency)}?\n\n` +
       `This action will:\n` +
       `1. Atomically lock and reserve the vehicle listing.\n` +
       `2. Supersede any other competing active offers.\n` +
@@ -646,7 +648,7 @@ export default function SellerVehicleOrdersOffersSection({
                             {latestProposal?.proposed_by_role === "BUYER" ? "Buyer's Offer" : "Dealer's Counter"}
                           </span>
                           <span className="text-xl font-black text-slate-900">
-                            £{offeredPrice.toLocaleString()}
+                            {formatSellerMonetaryAmount(offeredPrice, offer.currency)}
                           </span>
                         </div>
 
@@ -865,7 +867,7 @@ export default function SellerVehicleOrdersOffersSection({
                             Agreed Sale Price
                           </span>
                           <span className="text-xl font-black text-slate-900">
-                            £{Number(order.agreed_price).toLocaleString()}
+                            {formatSellerMonetaryAmount(order.agreed_price, order.currency)}
                           </span>
                         </div>
 
@@ -1102,10 +1104,12 @@ export default function SellerVehicleOrdersOffersSection({
             <form onSubmit={handleSubmitCounteroffer} className="space-y-4 mt-4">
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Counteroffer Amount (£) *
+                  Counteroffer Amount{counterModalOffer.currency ? ` (${getCurrencySymbol(counterModalOffer.currency)})` : ""} *
                 </label>
                 <div className="relative">
-                  <span className="absolute left-3 top-2.5 text-slate-400 font-bold">£</span>
+                  <span className="absolute left-3 top-2.5 text-slate-400 font-bold">
+                    {counterModalOffer.currency ? getCurrencySymbol(counterModalOffer.currency) : ""}
+                  </span>
                   <input
                     type="number"
                     step="0.01"
@@ -1118,9 +1122,10 @@ export default function SellerVehicleOrdersOffersSection({
                   />
                 </div>
                 <p className="text-[11px] text-slate-500 mt-1">
-                  Buyer&apos;s proposed price was £{Number(
-                    counterModalOffer.proposals?.[counterModalOffer.proposals.length - 1]?.offered_price || 0
-                  ).toLocaleString()}
+                  Buyer&apos;s proposed price was {formatSellerMonetaryAmount(
+                    counterModalOffer.proposals?.[counterModalOffer.proposals.length - 1]?.offered_price || 0,
+                    counterModalOffer.currency
+                  )}
                 </p>
               </div>
 
@@ -1222,7 +1227,7 @@ export default function SellerVehicleOrdersOffersSection({
                         }`}>
                           Revision {prop.revision_number} ({prop.proposed_by_role})
                         </span>
-                        Proposed: £{Number(prop.offered_price).toLocaleString()}
+                        Proposed: {formatSellerMonetaryAmount(prop.offered_price, selectedOffer.currency)}
                       </span>
                       <span className="text-[11px] text-slate-400">
                         {new Date(prop.created_at).toLocaleString("en-GB")}
@@ -1348,7 +1353,7 @@ export default function SellerVehicleOrdersOffersSection({
                 <div className="flex justify-between py-1 border-b border-slate-200">
                   <span className="text-slate-600">Agreed Purchase Price</span>
                   <span className="font-bold text-slate-900">
-                    £{Number(selectedOrder.agreed_price).toLocaleString()}
+                    {formatSellerMonetaryAmount(selectedOrder.agreed_price, selectedOrder.currency)}
                   </span>
                 </div>
                 <div className="flex justify-between py-1">

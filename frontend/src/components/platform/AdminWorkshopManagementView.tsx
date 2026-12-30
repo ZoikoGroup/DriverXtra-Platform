@@ -7,6 +7,11 @@ import {
   AdminWorkshopDetailResponse,
 } from "@/lib/api/client";
 import {
+  formatAdminCountryName,
+  formatAdminMonetaryAmount,
+  getTaxRegimeDisplay,
+} from "@/lib/admin-currency";
+import {
   Search,
   Filter,
   RefreshCw,
@@ -332,7 +337,10 @@ export default function AdminWorkshopManagementView() {
 
                     {/* Location */}
                     <td className="py-3.5 px-4">
-                      <div className="text-slate-900 font-semibold">{w.city || "—"}</div>
+                      <div className="text-slate-900 font-semibold">
+                        {w.city || "—"}
+                        {w.country ? ` · ${w.country}` : ""}
+                      </div>
                       <div className="text-[11px] text-slate-500 mt-0.5">{w.postal_code || ""}</div>
                     </td>
 
@@ -515,6 +523,27 @@ export default function AdminWorkshopManagementView() {
                         {workshopDetail.workshop.is_accepting_bookings ? "Yes (Active)" : "No (Paused)"}
                       </span>
                     </div>
+                    <div>
+                      <span className="text-slate-500 font-semibold block text-[11px]">Country & Currency:</span>
+                      <span className="text-slate-900 font-bold">
+                        {formatAdminCountryName(workshopDetail.workshop.country)}
+                        {workshopDetail.workshop.currency ? ` (${workshopDetail.workshop.currency})` : ""}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 font-semibold block text-[11px]">Tax Registration:</span>
+                      <span className="text-slate-900 font-bold">
+                        {workshopDetail.workshop.is_tax_registered
+                          ? `${
+                              getTaxRegimeDisplay(null, {
+                                currency: workshopDetail.workshop.currency,
+                                country: workshopDetail.workshop.country,
+                                rate: workshopDetail.workshop.default_tax_rate_percent,
+                              }).label
+                            } (${workshopDetail.workshop.default_tax_rate_percent}%)`
+                          : "Unregistered"}
+                      </span>
+                    </div>
                   </div>
                 </div>
 
@@ -531,7 +560,10 @@ export default function AdminWorkshopManagementView() {
                           <div className="text-[11px] text-slate-500 mt-1 flex items-center justify-between">
                             <span>{svc.estimated_duration_minutes} mins</span>
                             <span className="font-extrabold text-slate-900">
-                              £{svc.price}
+                              {formatAdminMonetaryAmount(
+                                svc.price,
+                                svc.currency || workshopDetail.workshop.currency
+                              )}
                             </span>
                           </div>
                         </div>
@@ -561,6 +593,34 @@ export default function AdminWorkshopManagementView() {
                     </span>
                   </div>
                 </div>
+
+                {/* Recent Work Orders */}
+                {workshopDetail.recent_work_orders && workshopDetail.recent_work_orders.length > 0 && (
+                  <div className="space-y-2">
+                    <span className="font-bold text-slate-900 block text-sm">
+                      Recent Work Orders ({workshopDetail.recent_work_orders.length})
+                    </span>
+                    <div className="space-y-2">
+                      {workshopDetail.recent_work_orders.map((wo) => (
+                        <div
+                          key={wo.id}
+                          className="p-3 bg-white border border-slate-200 rounded-lg flex items-center justify-between shadow-sm"
+                        >
+                          <div>
+                            <span className="font-mono font-bold text-slate-900 block">{wo.work_order_number}</span>
+                            <span className="text-[11px] text-slate-500">{wo.status}</span>
+                          </div>
+                          <span className="font-extrabold text-slate-900">
+                            {formatAdminMonetaryAmount(
+                              wo.total_amount,
+                              wo.currency || workshopDetail.workshop.currency
+                            )}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 

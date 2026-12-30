@@ -3,6 +3,10 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { api, ApiError, PartnerPortalDashboard } from "@/lib/api/client";
 import {
+  formatFICountryName,
+  formatSeparatedIndicativeQuoteBuckets,
+} from "@/lib/fi-currency";
+import {
   Landmark,
   Clock,
   CheckCircle2,
@@ -60,7 +64,9 @@ export default function PartnerDashboardView({ onNavigateTab }: PartnerDashboard
             {metrics?.partner_name || "Partner Operations Dashboard"}
           </h1>
           <p className="text-xs text-slate-300 mt-1">
-            Manage referred finance and insurance enquiries, track response SLAs ({metrics?.sla_response_hours ?? 48}h target), and submit quotes for DriverXtra staff review.
+            Manage referred finance and insurance enquiries, track response SLAs ({metrics?.sla_response_hours ?? 48}h target), and submit indicative quotes for DriverXtra staff review.
+            {metrics?.organisation_country ? ` · Home Market: ${formatFICountryName(metrics.organisation_country)}` : ""}
+            {metrics?.supported_countries?.length ? ` · Regions: ${metrics.supported_countries.join(", ")}` : ""}
           </p>
         </div>
 
@@ -164,6 +170,43 @@ export default function PartnerDashboardView({ onNavigateTab }: PartnerDashboard
               <div className="text-[11px] text-slate-500">Declined referrals or rejected quote versions</div>
             </div>
           </div>
+
+          {(() => {
+            const buckets = formatSeparatedIndicativeQuoteBuckets(metrics.indicative_quotes_by_currency);
+            if (buckets.length === 0) return null;
+            return (
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-xs font-black uppercase tracking-wider text-slate-800">
+                      Indicative Quote Volume by Currency
+                    </h2>
+                    <p className="text-[11px] text-slate-500">
+                      Indicative partner offers only — separated by market currency (not settled payments or commissions).
+                    </p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  {buckets.map((b) => (
+                    <div key={b.currency} className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                      <div className="flex items-center justify-between font-bold text-slate-900">
+                        <span>{b.currency} Market Quotes</span>
+                        <span className="text-[11px] font-semibold text-slate-500">
+                          {b.quoteCount} submitted · {b.approvedQuoteCount} approved
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-600">
+                        Indicative Finance Offered: <strong className="text-slate-900">{b.loanTotalFormatted}</strong>
+                      </div>
+                      <div className="text-[11px] text-slate-600">
+                        Indicative Annual Premiums: <strong className="text-slate-900">{b.annualPremiumTotalFormatted}</strong>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
 
           {onNavigateTab && (
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

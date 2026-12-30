@@ -2,6 +2,16 @@
 
 import React, { useState, useEffect } from "react";
 import Image from "next/image";
+import { useAuth } from "@/lib/prototype-auth/auth-context";
+import { useMarket } from "@/context/MarketContext";
+import { getCurrencyForCountry } from "@/lib/currencies";
+import {
+  findCurrencyMismatchedListings,
+  formatSellerMinorAmount,
+  formatSellerMonetaryAmount,
+  normalizeCurrencyCode,
+  resolveSellerRegionContext,
+} from "@/lib/seller-currency";
 import {
   api,
   AdvertisingCampaign,
@@ -30,6 +40,7 @@ interface CreateCampaignModalProps {
   onClose: () => void;
   onSuccess: (campaign: AdvertisingCampaign) => void;
   initialType?: CampaignType;
+  defaultCountry?: string | null;
 }
 
 interface SelectableInventoryItem {
@@ -50,15 +61,23 @@ export default function CreateCampaignModal({
   onClose,
   onSuccess,
   initialType = "VEHICLES",
+  defaultCountry,
 }: CreateCampaignModalProps) {
+  const { user } = useAuth();
+  const { activeCountries, allCountries } = useMarket();
+  const sellerRegion = resolveSellerRegionContext({
+    organisations: user?.organisations,
+    userCountry: user?.jurisdiction,
+  });
+  const resolvedDefaultCountry = defaultCountry ?? sellerRegion.countryCode ?? "";
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
 
   // Form State
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [campaignType, setCampaignType] = useState<CampaignType>(initialType);
-  const [targetCountry, setTargetCountry] = useState<"GB" | "IN">("GB");
-  const currency: "GBP" | "INR" = targetCountry === "GB" ? "GBP" : "INR";
+  const [targetCountry, setTargetCountry] = useState<string>(resolvedDefaultCountry);
+  const currency = getCurrencyForCountry(targetCountry) || "";
   const [packageCode, setPackageCode] = useState<"7_DAYS" | "14_DAYS" | "30_DAYS" | "CUSTOM">("7_DAYS");
   const [customDurationDays, setCustomDurationDays] = useState<number>(7);
   const [startDate, setStartDate] = useState<string>(() => {
@@ -107,6 +126,9 @@ export default function CreateCampaignModal({
 
   // Fetch dynamic quote when package or duration or currency changes
   useEffect(() => {
+    if (!isOpen || !currency || !targetCountry) {
+      return;
+    }
     async function fetchQuote() {
       setLoadingQuote(true);
       try {
@@ -119,16 +141,30 @@ export default function CreateCampaignModal({
         setQuote(q);
       } catch (err: unknown) {
         console.error("Failed to calculate quote", err);
+        setQuote(null);
+        const detail =
+          err instanceof Error
+            ? err.message
+            : "Advertising pricing/tax is not yet enabled for the selected market.";
+        setErrorMsg(detail);
       } finally {
         setLoadingQuote(false);
       }
     }
     fetchQuote();
-  }, [currency, packageCode, customDurationDays, targetCountry]);
+  }, [isOpen, currency, packageCode, customDurationDays, targetCountry]);
 
   if (!isOpen) return null;
 
   const toggleSelectListing = (id: string) => {
+    const targetItem = availableListings.find((item) => item.id === id);
+    const itemCurrency = normalizeCurrencyCode(targetItem?.currency);
+    if (currency && itemCurrency && itemCurrency !== currency) {
+      setErrorMsg(
+        `This listing is priced in ${itemCurrency} and cannot be added to a ${currency} campaign. Switch Target Market or pick a ${currency} listing.`
+      );
+      return;
+    }
     if (selectedListingIds.includes(id)) {
       setSelectedListingIds(selectedListingIds.filter((item) => item !== id));
     } else {
@@ -137,7 +173,12 @@ export default function CreateCampaignModal({
   };
 
   const selectAllFiltered = () => {
-    const ids = filteredListings.map((l) => l.id);
+    const ids = filteredListings
+      .filter((l) => {
+        const itemCurr = normalizeCurrencyCode(l.currency);
+        return !currency || !itemCurr || itemCurr === currency;
+      })
+      .map((l) => l.id);
     setSelectedListingIds(Array.from(new Set([...selectedListingIds, ...ids])));
   };
 
@@ -158,10 +199,24 @@ export default function CreateCampaignModal({
         setErrorMsg("Please enter a campaign title.");
         return;
       }
+      if (!targetCountry || !currency) {
+        setErrorMsg("Please select a Target Market (United Kingdom or India) to proceed.");
+        return;
+      }
       setStep(2);
     } else if (step === 2) {
       if (selectedListingIds.length === 0) {
         setErrorMsg("Please select at least one approved listing to sponsor.");
+        return;
+      }
+      const selectedItems = availableListings.filter((item) =>
+        selectedListingIds.includes(item.id)
+      );
+      const mismatched = findCurrencyMismatchedListings(selectedItems, currency);
+      if (mismatched.length > 0) {
+        setErrorMsg(
+          `Selected listing currency does not match ${currency} campaign market. Remove mismatched listings before continuing.`
+        );
         return;
       }
       setStep(3);
@@ -175,6 +230,10 @@ export default function CreateCampaignModal({
   };
 
   const handleSubmit = async (submitForReview: boolean) => {
+    if (!targetCountry || !currency) {
+      setErrorMsg("Please select a Target Market (United Kingdom or India).");
+      return;
+    }
     setSubmitting(true);
     setErrorMsg(null);
     try {
@@ -234,20 +293,18 @@ export default function CreateCampaignModal({
           ].map((item, idx) => (
             <div key={item.num} className="flex items-center gap-2">
               <div
-                className={`w-6 h-6 rounded-full flex items-center justify-center font-bold text-xs ${
-                  step === item.num
-                    ? "bg-amber-400 text-slate-950 ring-2 ring-amber-400/30"
-                    : step > item.num
+                className={`w-6 h-6 rounded-full flex items-center justify-center font-bold text-xs ${step === item.num
+                  ? "bg-amber-400 text-slate-950 ring-2 ring-amber-400/30"
+                  : step > item.num
                     ? "bg-emerald-500 text-slate-950"
                     : "bg-slate-800 text-slate-400"
-                }`}
+                  }`}
               >
                 {step > item.num ? <Check className="w-3.5 h-3.5 stroke-[3]" /> : item.num}
               </div>
               <span
-                className={`hidden sm:inline font-medium ${
-                  step === item.num ? "text-amber-400" : step > item.num ? "text-slate-200" : "text-slate-500"
-                }`}
+                className={`hidden sm:inline font-medium ${step === item.num ? "text-amber-400" : step > item.num ? "text-slate-200" : "text-slate-500"
+                  }`}
               >
                 {item.label}
               </span>
@@ -307,11 +364,10 @@ export default function CreateCampaignModal({
                         setCampaignType("VEHICLES");
                         setSelectedListingIds([]);
                       }}
-                      className={`p-3 rounded-xl border flex flex-col items-center gap-1.5 transition text-left ${
-                        campaignType === "VEHICLES"
-                          ? "bg-amber-400/10 border-amber-400 text-amber-300"
-                          : "bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700"
-                      }`}
+                      className={`p-3 rounded-xl border flex flex-col items-center gap-1.5 transition text-left ${campaignType === "VEHICLES"
+                        ? "bg-amber-400/10 border-amber-400 text-amber-300"
+                        : "bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700"
+                        }`}
                     >
                       <Car className="w-5 h-5" />
                       <span className="text-xs font-semibold">Vehicles</span>
@@ -323,11 +379,10 @@ export default function CreateCampaignModal({
                         setCampaignType("SPARE_PARTS");
                         setSelectedListingIds([]);
                       }}
-                      className={`p-3 rounded-xl border flex flex-col items-center gap-1.5 transition text-left ${
-                        campaignType === "SPARE_PARTS"
-                          ? "bg-amber-400/10 border-amber-400 text-amber-300"
-                          : "bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700"
-                      }`}
+                      className={`p-3 rounded-xl border flex flex-col items-center gap-1.5 transition text-left ${campaignType === "SPARE_PARTS"
+                        ? "bg-amber-400/10 border-amber-400 text-amber-300"
+                        : "bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700"
+                        }`}
                     >
                       <Wrench className="w-5 h-5" />
                       <span className="text-xs font-semibold">Spare Parts</span>
@@ -339,32 +394,44 @@ export default function CreateCampaignModal({
                   <label className="block text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
                     Target Market & Tax Regime <span className="text-amber-400">*</span>
                   </label>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setTargetCountry("GB")}
-                      className={`p-3 rounded-xl border flex flex-col items-center gap-1 transition ${
-                        targetCountry === "GB"
-                          ? "bg-amber-400/10 border-amber-400 text-amber-300"
-                          : "bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700"
-                      }`}
-                    >
-                      <span className="text-xs font-bold">United Kingdom (GB)</span>
-                      <span className="text-[10px] text-slate-500">GBP • 20% VAT</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setTargetCountry("IN")}
-                      className={`p-3 rounded-xl border flex flex-col items-center gap-1 transition ${
-                        targetCountry === "IN"
-                          ? "bg-amber-400/10 border-amber-400 text-amber-300"
-                          : "bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700"
-                      }`}
-                    >
-                      <span className="text-xs font-bold">India (IN)</span>
-                      <span className="text-[10px] text-slate-500">INR • 18% GST</span>
-                    </button>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {(activeCountries.length > 0 ? activeCountries : allCountries.filter((c) => c.checkoutSupported)).map((mkt) => {
+                      const taxHint =
+                        mkt.code === "IN" || mkt.code === "AU" || mkt.code === "SG"
+                          ? "GST"
+                          : mkt.code === "GB" || mkt.code === "IE"
+                            ? "VAT"
+                            : mkt.code === "US" || mkt.code === "CA"
+                              ? "Sales Tax"
+                              : "Tax";
+                      return (
+                        <button
+                          key={mkt.code}
+                          type="button"
+                          onClick={() => {
+                            setTargetCountry(mkt.code);
+                            setSelectedListingIds((prev) =>
+                              prev.filter((id) => {
+                                const found = availableListings.find((i) => i.id === id);
+                                const curr = normalizeCurrencyCode(found?.currency);
+                                return !curr || curr === mkt.currency;
+                              })
+                            );
+                          }}
+                          className={`p-3 rounded-xl border flex flex-col items-center gap-1 transition ${targetCountry === mkt.code
+                            ? "bg-amber-400/10 border-amber-400 text-amber-300"
+                            : "bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700"
+                            }`}
+                        >
+                          <span className="text-xs font-bold">
+                            {mkt.flag} {mkt.name} ({mkt.code})
+                          </span>
+                          <span className="text-[10px] text-slate-500">
+                            {mkt.currency} • {taxHint}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               </div>
@@ -426,8 +493,10 @@ export default function CreateCampaignModal({
                 <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
                   {filteredListings.map((item) => {
                     const isSelected = selectedListingIds.includes(item.id);
+                    const itemCurr = normalizeCurrencyCode(item.currency);
+                    const isCurrencyMismatch = Boolean(currency && itemCurr && itemCurr !== currency);
                     const titleStr = item.title || ((item.make || item.model) ? `${item.make || ""} ${item.model || ""}` : (item.part?.name || item.name || "Inventory Item"));
-                    const priceStr = item.price ? `${item.currency || currency} ${Number(item.price).toLocaleString()}` : "Price On Request";
+                    const priceStr = item.price ? formatSellerMonetaryAmount(item.price, item.currency) : "Price On Request";
                     const firstImg = item.images?.[0];
                     const imgUrl = (firstImg && typeof firstImg === "object" && typeof firstImg.image === "string") ? resolveMediaUrl(firstImg.image) : null;
 
@@ -435,19 +504,19 @@ export default function CreateCampaignModal({
                       <div
                         key={item.id}
                         onClick={() => toggleSelectListing(item.id)}
-                        className={`p-3 rounded-xl border cursor-pointer flex items-center justify-between gap-3 transition ${
-                          isSelected
-                            ? "bg-amber-400/10 border-amber-400/60"
-                            : "bg-slate-950/60 border-slate-800 hover:border-slate-700"
-                        }`}
+                        className={`p-3 rounded-xl border flex items-center justify-between gap-3 transition ${isCurrencyMismatch
+                          ? "bg-slate-950/30 border-slate-800/60 opacity-60 cursor-not-allowed"
+                          : isSelected
+                            ? "bg-amber-400/10 border-amber-400/60 cursor-pointer"
+                            : "bg-slate-950/60 border-slate-800 hover:border-slate-700 cursor-pointer"
+                          }`}
                       >
                         <div className="flex items-center gap-3">
                           <div
-                            className={`w-5 h-5 rounded flex items-center justify-center border transition ${
-                              isSelected
-                                ? "bg-amber-400 border-amber-400 text-slate-950"
-                                : "border-slate-700 bg-slate-900"
-                            }`}
+                            className={`w-5 h-5 rounded flex items-center justify-center border transition ${isSelected
+                              ? "bg-amber-400 border-amber-400 text-slate-950"
+                              : "border-slate-700 bg-slate-900"
+                              }`}
                           >
                             {isSelected && <Check className="w-3.5 h-3.5 stroke-[3]" />}
                           </div>
@@ -475,9 +544,16 @@ export default function CreateCampaignModal({
                           </div>
                         </div>
 
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                          APPROVED
-                        </span>
+                        <div className="flex items-center gap-2">
+                          {isCurrencyMismatch && (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-500/10 text-rose-400 border border-rose-500/20">
+                              Requires {itemCurr}
+                            </span>
+                          )}
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                            APPROVED
+                          </span>
+                        </div>
                       </div>
                     );
                   })}
@@ -504,11 +580,10 @@ export default function CreateCampaignModal({
                       key={pkg.code}
                       type="button"
                       onClick={() => setPackageCode(pkg.code as "7_DAYS" | "14_DAYS" | "30_DAYS" | "CUSTOM")}
-                      className={`p-3.5 rounded-xl border text-left flex flex-col justify-between transition ${
-                        packageCode === pkg.code
-                          ? "bg-amber-400/10 border-amber-400 ring-1 ring-amber-400"
-                          : "bg-slate-950 border-slate-800 hover:border-slate-700"
-                      }`}
+                      className={`p-3.5 rounded-xl border text-left flex flex-col justify-between transition ${packageCode === pkg.code
+                        ? "bg-amber-400/10 border-amber-400 ring-1 ring-amber-400"
+                        : "bg-slate-950 border-slate-800 hover:border-slate-700"
+                        }`}
                     >
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-bold text-white">{pkg.label}</span>
@@ -574,7 +649,7 @@ export default function CreateCampaignModal({
                   <div className="flex items-center justify-between text-xs">
                     <span className="text-slate-400">Net Advertising Fee</span>
                     <span className="font-semibold text-slate-200">
-                      {currency} {(quote.net_amount_minor / 100).toFixed(2)}
+                      {formatSellerMinorAmount(quote.net_amount_minor, currency)}
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-xs">
@@ -583,18 +658,18 @@ export default function CreateCampaignModal({
                       {quote.sac_code ? ` [SAC ${quote.sac_code}]` : ""}
                     </span>
                     <span className="font-semibold text-slate-200">
-                      {currency} {(quote.tax_amount_minor / 100).toFixed(2)}
+                      {formatSellerMinorAmount(quote.tax_amount_minor, currency)}
                     </span>
                   </div>
                   <div className="flex items-center justify-between pt-3 border-t border-slate-800">
                     <div>
                       <span className="text-xs font-bold text-white">Total Ad Spend</span>
                       <p className="text-[10px] text-slate-500">
-                        Daily Rate: {currency} {(quote.daily_rate_minor / 100).toFixed(2)} / day
+                        Daily Rate: {formatSellerMinorAmount(quote.daily_rate_minor, currency)} / day
                       </p>
                     </div>
                     <span className="text-lg font-black text-amber-400">
-                      {currency} {(quote.total_amount_minor / 100).toFixed(2)}
+                      {formatSellerMinorAmount(quote.total_amount_minor, currency)}
                     </span>
                   </div>
                 </div>
@@ -636,7 +711,7 @@ export default function CreateCampaignModal({
                     <p className="text-[10px] text-amber-400/80">Includes applicable {quote.tax_regime}</p>
                   </div>
                   <span className="text-xl font-black text-amber-400">
-                    {currency} {(quote.total_amount_minor / 100).toFixed(2)}
+                    {formatSellerMinorAmount(quote.total_amount_minor, currency)}
                   </span>
                 </div>
               )}

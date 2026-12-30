@@ -431,3 +431,192 @@ class TestCheckoutAndOrderIntegrity:
         )
         assert checkout_res.status_code == status.HTTP_404_NOT_FOUND
         assert f"Spare part listing with ID {vehicle.id} not found or inactive." in checkout_res.json()["error"]
+
+    def test_spare_part_gst_amount_total_price_properties_and_save_minor_units(
+        self, seller_user, brake_category
+    ):
+        """Verifies SparePartListing.gst_amount/total_price return exact Decimals and save() sets minor units."""
+        listing = SparePartListing.objects.create(
+            seller=seller_user,
+            name="Brembo Ceramic Pad",
+            brand="Brembo",
+            mpn="BRM-PAD-100",
+            category=brake_category,
+            price=Decimal("1000.00"),
+            currency="INR",
+            hsn_code="8708",
+            gst_rate=Decimal("28.00"),
+            status=ListingStatusChoices.APPROVED,
+            is_active=True,
+            stock_quantity=3,
+        )
+        assert isinstance(listing.gst_amount, Decimal)
+        assert isinstance(listing.total_price, Decimal)
+        assert listing.gst_amount == Decimal("280.00")
+        assert listing.total_price == Decimal("1280.00")
+        assert listing.price_minor == 100000
+        assert listing.currency_minor_exponent == 2
+
+        listing.price = Decimal("1500.50")
+        listing.save(update_fields=["price"])
+        listing.refresh_from_db()
+        assert listing.price_minor == 150050
+        assert listing.gst_amount == Decimal("420.14")
+        assert listing.total_price == Decimal("1920.64")
+
+    def test_indian_listing_preview_matches_checkout_for_registered_vs_unregistered_seller(
+        self, api_client, buyer_user, brake_category
+    ):
+        """Listing tax_breakdown must agree with OrderCheckoutView for IN registered & unregistered sellers."""
+        from apps.identity.models import User, RoleChoices
+        from apps.onboarding.models import (
+            BusinessTypeChoices,
+            SellerApplication,
+            SellerApplicationStatusChoices,
+        )
+        from apps.organisations.models import Organisation, OrganisationTypeChoices
+        from apps.marketplace.models import Order
+
+        buyer_client = api_client
+        buyer_client.force_authenticate(user=buyer_user)
+
+        # 1. Unregistered Indian seller (approved SellerApplication with blank tax_id -> BILL_OF_SUPPLY, 0 tax)
+        unreg_seller = User.objects.create_user(
+            email="in.unreg.p1@test.com",
+            password="Password123!",
+            first_name="Unreg",
+            last_name="Seller",
+        )
+        unreg_seller.add_role(RoleChoices.SELLER)
+        unreg_org = Organisation.objects.create(
+            name="Unreg Auto IN",
+            type=OrganisationTypeChoices.DEALER_GROUP,
+            country="IN",
+            jurisdiction="IN-KA",
+            created_by=unreg_seller,
+        )
+        SellerApplication.objects.create(
+            user=unreg_seller,
+            organisation=unreg_org,
+            business_name="Unreg Auto IN",
+            business_type=BusinessTypeChoices.PARTS_MERCHANT,
+            contact_email="in.unreg.p1@test.com",
+            contact_phone="+919876543211",
+            country="India",
+            jurisdiction="IN-KA",
+            tax_id="",
+            status=SellerApplicationStatusChoices.APPROVED,
+        )
+        unreg_part = SparePartListing.objects.create(
+            seller=unreg_seller,
+            organisation=unreg_org,
+            name="Unreg Brake Line",
+            brand="Lucas",
+            mpn="LUC-P1-UNREG",
+            category=brake_category,
+            price=Decimal("1000.00"),
+            currency="INR",
+            hsn_code="8708",
+            gst_rate=Decimal("28.00"),
+            is_tax_verified=True,
+            status=ListingStatusChoices.APPROVED,
+            is_active=True,
+            stock_quantity=5,
+        )
+        browse_unreg = buyer_client.get(f"/api/v1/marketplace/browse/parts/{unreg_part.id}/")
+        assert browse_unreg.status_code == status.HTTP_200_OK
+        unreg_tb = browse_unreg.data["tax_breakdown"]
+        assert unreg_tb["document_type"] == "BILL_OF_SUPPLY"
+        assert Decimal(str(unreg_tb["gst_amount"])) == Decimal("0.00")
+        assert Decimal(str(unreg_tb["total_price"])) == Decimal("1000.00")
+
+        checkout_unreg = buyer_client.post(
+            "/api/v1/marketplace/orders/checkout/",
+            {
+                "items": [{"listing_id": str(unreg_part.id), "quantity": 1}],
+                "place_of_supply": "KA",
+                "currency": "INR",
+                "shipping_name": "Buyer",
+                "shipping_phone": "+919876543210",
+                "shipping_address_line1": "12 MG Road",
+                "shipping_city": "Bengaluru",
+                "shipping_state": "KA",
+                "shipping_postal_code": "560001",
+                "shipping_country": "India",
+            },
+            format="json",
+        )
+        assert checkout_unreg.status_code == status.HTTP_201_CREATED
+        assert Decimal(checkout_unreg.json()["order"]["total_tax_amount"]) == Decimal(str(unreg_tb["gst_amount"]))
+        assert Decimal(checkout_unreg.json()["order"]["total_amount"]) == Decimal(str(unreg_tb["total_price"]))
+
+        # 2. Registered Indian seller / workshop authorized to collect GST (TAX_INVOICE)
+        from apps.workshops.models import WorkshopProfile
+
+        reg_seller = User.objects.create_user(
+            email="in.reg.p1@test.com",
+            password="Password123!",
+            first_name="Reg",
+            last_name="Seller",
+        )
+        reg_seller.add_role(RoleChoices.SELLER)
+        reg_org = Organisation.objects.create(
+            name="Reg Auto IN",
+            type=OrganisationTypeChoices.WORKSHOP,
+            country="IN",
+            jurisdiction="IN-KA",
+            created_by=reg_seller,
+        )
+        WorkshopProfile.objects.create(
+            organisation=reg_org,
+            business_name="Reg Auto IN",
+            city="Bengaluru",
+            country="IN",
+            currency="INR",
+            is_tax_registered=True,
+            can_collect_tax=True,
+            is_verified=True,
+        )
+        reg_part = SparePartListing.objects.create(
+            seller=reg_seller,
+            organisation=reg_org,
+            name="Reg Brake Caliper",
+            brand="Brembo",
+            mpn="BRM-P1-REG",
+            category=brake_category,
+            price=Decimal("1000.00"),
+            currency="INR",
+            hsn_code="8708",
+            gst_rate=Decimal("18.00"),
+            is_tax_verified=True,
+            status=ListingStatusChoices.APPROVED,
+            is_active=True,
+            stock_quantity=5,
+        )
+        browse_reg = buyer_client.get(f"/api/v1/marketplace/browse/parts/{reg_part.id}/")
+        assert browse_reg.status_code == status.HTTP_200_OK
+        reg_tb = browse_reg.data["tax_breakdown"]
+        assert reg_tb["document_type"] == "TAX_INVOICE"
+        assert Decimal(str(reg_tb["gst_amount"])) == Decimal("180.00")
+        assert Decimal(str(reg_tb["total_price"])) == Decimal("1180.00")
+
+        checkout_reg = buyer_client.post(
+            "/api/v1/marketplace/orders/checkout/",
+            {
+                "items": [{"listing_id": str(reg_part.id), "quantity": 1}],
+                "place_of_supply": "KA",
+                "currency": "INR",
+                "shipping_name": "Buyer",
+                "shipping_phone": "+919876543210",
+                "shipping_address_line1": "12 MG Road",
+                "shipping_city": "Bengaluru",
+                "shipping_state": "KA",
+                "shipping_postal_code": "560001",
+                "shipping_country": "India",
+            },
+            format="json",
+        )
+        assert checkout_reg.status_code == status.HTTP_201_CREATED
+        assert Decimal(checkout_reg.json()["order"]["total_tax_amount"]) == Decimal(str(reg_tb["gst_amount"]))
+        assert Decimal(checkout_reg.json()["order"]["total_amount"]) == Decimal(str(reg_tb["total_price"]))
+        assert Order.objects.filter(id=checkout_reg.json()["order"]["id"]).exists()

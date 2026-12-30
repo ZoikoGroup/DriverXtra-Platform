@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import { MOCK_WORK_ORDERS, WorkshopWorkOrder } from "@/lib/mock-data/work-orders";
+import { formatWorkshopMonetaryAmount as formatMonetaryAmount, getCurrencySymbol } from "@/lib/workshop-currency";
 import { CheckCircle2 } from "lucide-react";
 
 export default function WorkshopDashboardView({ activeTab }: { activeTab: string }) {
@@ -168,13 +169,15 @@ export default function WorkshopDashboardView({ activeTab }: { activeTab: string
 
                 {wo.changeOrders.length > 0 && (
                   <div className="mt-3 p-3 bg-amber-50 rounded-xl border border-amber-200 text-xs text-amber-900">
-                    <strong className="font-bold">Pending Change Order:</strong> {wo.changeOrders[0].itemDescription} (+£{wo.changeOrders[0].additionalCost})
+                    <strong className="font-bold">Pending Change Order:</strong> {wo.changeOrders[0].itemDescription} (+{formatMonetaryAmount(wo.changeOrders[0].additionalCost, wo.currency || "")})
                   </div>
                 )}
               </div>
 
               <div className="flex flex-col lg:items-end justify-between border-t lg:border-t-0 pt-4 lg:pt-0 border-slate-200 shrink-0">
-                <div className="text-xl font-black text-slate-950">£{wo.finalPrice}</div>
+                <div className="text-xl font-black text-slate-950">
+                  {formatMonetaryAmount(wo.finalPrice, wo.currency || "")}
+                </div>
                 <div className="text-[10px] text-slate-500 mb-3">Pre-Authorized in Escrow</div>
 
                 <div className="flex items-center gap-2">
@@ -247,7 +250,9 @@ export default function WorkshopDashboardView({ activeTab }: { activeTab: string
                 </div>
 
                 <div>
-                  <label className="block font-bold text-slate-600 mb-1">Extra Amount (£)</label>
+                  <label className="block font-bold text-slate-600 mb-1">
+                    Extra Amount{changeOrderModal.currency ? ` (${getCurrencySymbol(changeOrderModal.currency)})` : ""}
+                  </label>
                   <input
                     type="number"
                     required
@@ -304,7 +309,9 @@ export default function WorkshopDashboardView({ activeTab }: { activeTab: string
             ) : (
               <form onSubmit={handleSignOff} className="space-y-4 mt-4 text-xs">
                 <div>
-                  <label className="block font-bold text-slate-600 mb-1">Final Verified Odometer (Miles)</label>
+                  <label className="block font-bold text-slate-600 mb-1">
+                    Final Verified Odometer{signOffModal.odometerUnit ? ` (${signOffModal.odometerUnit})` : ""}
+                  </label>
                   <input
                     type="number"
                     required

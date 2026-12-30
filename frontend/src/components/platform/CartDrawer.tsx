@@ -44,16 +44,35 @@ import {
   AddressLabelType,
 } from "@/lib/api/client";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
+import { useMarket } from "@/context/MarketContext";
 import {
   SUPPORTED_COUNTRIES,
   INDIAN_STATES,
   UK_REGIONS,
+  getActiveCheckoutCurrencies,
   getCountryConfig,
   getCurrencyForCountry as getRegistryCurrency,
+  getCurrencyDecimalPlaces,
   formatCurrencyAmount,
   isCountryCheckoutSupported,
   getCheckoutEligibilityMessage,
 } from "@/lib/currencies";
+import { parseMajorToMinor } from "@/lib/money";
+import {
+  isSandboxSimulationAllowed,
+  isValidStripeCheckoutUrl,
+  resolvePaymentProvider,
+} from "@/lib/payment-helpers";
+import {
+  convertBuyerCurrencyAmount,
+  formatBuyerMonetaryAmount,
+  formatSubtotalsByCurrency,
+  getRegionalPhonePlaceholder,
+  getTaxRegimeDisplay,
+  isSupportedCheckoutCurrency,
+  normalizeCurrencyCode,
+  summarizeCartCurrencies,
+} from "@/lib/buyer-currency";
 import AddressBookSection from "./AddressBookSection";
 
 // ENG-01 / ENG-03: the buyer must choose a delivery country explicitly. There is no implicit default country.
@@ -66,13 +85,14 @@ const PAYMENT_REASON_MESSAGES: Record<string, string> = {
   MARKET_NOT_ENABLED: "Online payment is not available for deliveries to the selected country.",
   CURRENCY_NOT_SUPPORTED: "Online payment is not available in this currency for the selected delivery country.",
   PROVIDER_NOT_CONFIGURED: "Online payment is temporarily unavailable. Please try again later.",
+  PROVIDER_NOT_ELIGIBLE: "Online payment is not yet approved for the selected delivery country and currency.",
   COD_NOT_ELIGIBLE: "Cash on Delivery is not available for this order.",
 };
 
 function paymentUnavailableMessage(reasonCode?: string | null, backendReason?: string | null): string {
   const known = reasonCode ? PAYMENT_REASON_MESSAGES[reasonCode] : undefined;
-  if (known && reasonCode === "COD_NOT_ELIGIBLE" && backendReason) {
-    return `${known} ${backendReason}`; // keep the backend's specific eligibility detail (e.g. order limits)
+  if (known && (reasonCode === "COD_NOT_ELIGIBLE" || reasonCode === "PROVIDER_NOT_ELIGIBLE") && backendReason) {
+    return `${known} ${backendReason}`;
   }
   return known || backendReason || "This payment method is not available for this order.";
 }
@@ -193,6 +213,9 @@ interface CalculatedItem {
   hsn_code?: string;
   gst_rate: string;
   unit_price: string;
+  source_price?: string;
+  source_currency?: string;
+  is_converted?: boolean;
   retail_unit_price?: string;
   discount_amount?: string;
   pricing_tier?: string;
@@ -213,6 +236,7 @@ interface AuthoritativeCalculation {
   total_tax_amount: string;
   total_amount: string;
   currency: string;
+  has_fx_conversion?: boolean;
   place_of_supply?: string;
   seller_state?: string;
   total_discount_amount?: string;
@@ -253,11 +277,23 @@ function loadRazorpayScript(): Promise<boolean> {
 
 export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerProps) {
   const { user } = useAuth();
+  const { selectedConfig, exchangeRates } = useMarket();
   const {
     items,
     totalUnits,
     displayedSubtotal,
+    estimatedLocalSubtotal,
+    estimatedLocalCurrency,
     currency,
+    currencies,
+    hasMixedCurrencies,
+    hasMissingCurrency,
+    hasUnsupportedCurrency,
+    canConvertMixedCurrencies,
+    subtotalsByCurrency,
+    mixedCurrencyWarning,
+    currencyValidationError,
+    canCheckoutCurrency,
     groupedBySeller,
     updateQuantity,
     removeItem,
@@ -359,6 +395,14 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
     ? isCountryCheckoutSupported(shippingForm.shipping_country)
     : false;
   const selectedSavedAddress = savedAddresses.find((a) => a.id === selectedAddressId) || null;
+  const buyerDisplayCurrency = normalizeCurrencyCode(selectedConfig?.currency || "");
+  const cartCurrencyBlockReason =
+    hasMissingCurrency ||
+    hasUnsupportedCurrency ||
+    (hasMixedCurrencies && !canConvertMixedCurrencies)
+      ? currencyValidationError ||
+        `Checkout requires a single supported currency (${Array.from(getActiveCheckoutCurrencies()).join(", ") || "INR, GBP"}). Review your cart items before continuing.`
+      : null;
 
   // Show the "select a delivery country" validation on the country field and in the checkout banner.
   const flagDeliveryCountryRequired = () => {
@@ -554,12 +598,14 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
     }
 
     setCheckoutError(null);
-    // Refresh authoritative prices and stock for the new destination country
-    validateInventory({
-      country: newCountry,
-      currency: newCurrency,
-      place_of_supply: validRegion,
-    });
+    // Refresh authoritative prices and stock for the new destination country when cart currencies are valid
+    if (!cartCurrencyBlockReason) {
+      validateInventory({
+        country: newCountry,
+        currency: newCurrency,
+        place_of_supply: validRegion,
+      });
+    }
   };
 
 
@@ -603,15 +649,19 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
       setIsSubmitting(false);
       setConfirmedOrder(order);
       setStep("confirmed");
-      setCheckoutError("Razorpay Checkout SDK could not be loaded directly. You can complete verification in test mode or retry.");
+      setCheckoutError("Razorpay Checkout SDK could not be loaded directly. Please check your network connection and retry.");
       return;
     }
 
     try {
+      const rzpCurr = activeSession?.currency || order.currency || "";
       const options: RazorpayOptions = {
         key: activeSession?.key_id || process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID || "rzp_test_placeholder_key",
-        amount: activeSession?.amount_minor || Math.round(Number(order.total_amount) * 100),
-        currency: activeSession?.currency || order.currency || "INR",
+        amount:
+          activeSession?.amount_minor ||
+          parseMajorToMinor(String(order.total_amount || "0"), getCurrencyDecimalPlaces(rzpCurr)) ||
+          0,
+        currency: rzpCurr,
         name: "DriverXtra Platform",
         description: `Order ${order.order_number}`,
         order_id: activeSession?.provider_order_id || order.payment_reference || "",
@@ -787,12 +837,7 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
     const rawUrl = activeSession?.checkout_url || activeSession?.url;
     const checkoutUrl = typeof rawUrl === "string" ? rawUrl.trim() : "";
 
-    // Validate that the returned URL is a genuine Stripe hosted checkout URL
-    const isStripeHostedUrl =
-      checkoutUrl.startsWith("https://checkout.stripe.com/") ||
-      checkoutUrl.startsWith("https://billing.stripe.com/");
-
-    if (isStripeHostedUrl) {
+    if (isValidStripeCheckoutUrl(checkoutUrl)) {
       setConfirmedOrder(order);
       window.location.assign(checkoutUrl);
       return;
@@ -834,11 +879,17 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
 
   const handleSimulatePayment = async () => {
     if (!confirmedOrder || isVerifyingPayment) return;
+    if (!isSandboxSimulationAllowed(process.env.NODE_ENV, pendingSession?.is_test_mode)) {
+      setCheckoutError("Simulated test-mode payments are strictly disabled in production environments.");
+      return;
+    }
     setIsVerifyingPayment(true);
     setCheckoutError(null);
     try {
       const res = await api.marketplace.simulateTestPayment(confirmedOrder.id);
       if (res.status === "success" && res.order) {
+        clearCart();
+        setIdempotencyKey("");
         setConfirmedOrder(res.order);
         setPaymentVerifiedSuccess("Online payment verified and confirmed via provider sandbox!");
       } else {
@@ -922,6 +973,11 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
       return;
     }
 
+    if (cartCurrencyBlockReason) {
+      setCheckoutError(cartCurrencyBlockReason);
+      return;
+    }
+
     if (!user) {
       setCheckoutError(
         "Please sign in to your DriverXtra account to place an order with verified statutory taxes and delivery details."
@@ -965,6 +1021,12 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
   const handleProceedToReview = async () => {
     setCheckoutError(null);
     setPriceChangeAlert(null);
+
+    if (cartCurrencyBlockReason) {
+      setCheckoutError(cartCurrencyBlockReason);
+      setStep("cart");
+      return;
+    }
 
     const usingSavedAddress = entryMode === "saved" && savedAddresses.length > 0;
 
@@ -1026,6 +1088,14 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
     const activeCountry = usingSavedAddress ? selectedSavedAddress!.country : shippingForm.shipping_country.trim();
     const activeState = usingSavedAddress ? selectedSavedAddress!.state : shippingForm.shipping_state.trim();
     const destCurrency = getCurrencyForCountry(activeCountry);
+
+    if (!destCurrency || !isSupportedCheckoutCurrency(destCurrency)) {
+      setCheckoutError(
+        getCheckoutEligibilityMessage(activeCountry) ||
+          "Selected delivery country does not have a supported checkout currency."
+      );
+      return;
+    }
 
     setIsCalculating(true);
     try {
@@ -1114,6 +1184,11 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
 
   // Step 3 -> Step 4: Final Submit Order
   const handleSubmitOrder = async () => {
+    if (cartCurrencyBlockReason) {
+      setCheckoutError(cartCurrencyBlockReason);
+      setStep("cart");
+      return;
+    }
     if (!calculation || isSubmitting) return;
     const usingSavedAddress = entryMode === "saved" && savedAddresses.length > 0 && Boolean(selectedSavedAddress);
 
@@ -1210,8 +1285,19 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
         } else {
           // ONLINE payment: keep cart until verified! Launch provider checkout
           setConfirmedOrder(res.order);
-          const isStripe = res.payment_session?.provider === "STRIPE" || (res.order.currency && res.order.currency !== "INR") || (destCurrency && destCurrency !== "INR");
-          if (isStripe) {
+          const resolvedProvider = resolvePaymentProvider(
+            res.payment_session?.provider,
+            res.order.currency || destCurrency
+          );
+          if (!resolvedProvider.provider) {
+            setStep("confirmed");
+            setCheckoutError(
+              resolvedProvider.error ||
+                "Unable to determine a valid payment gateway for this order."
+            );
+            return;
+          }
+          if (resolvedProvider.provider === "STRIPE") {
             await openStripeCheckout(res.order, res.payment_session ?? null);
           } else {
             await openRazorpayCheckout(res.order, res.payment_session ?? null);
@@ -1592,8 +1678,70 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                     </div>
                   )}
 
+                  {/* Mixed / Missing / Unsupported Currency Cart Validation Banner */}
+                  {cartCurrencyBlockReason && (
+                    <div className="p-3 bg-rose-50 rounded-xl border border-rose-200 text-rose-900 text-xs flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                      <div className="space-y-0.5">
+                        <span className="font-bold text-rose-900 block">
+                          {hasMissingCurrency
+                            ? "Missing Listing Currency in Cart"
+                            : hasUnsupportedCurrency
+                              ? "Unsupported Listing Currency in Cart"
+                              : "Mixed Listing Currencies in Cart"}
+                        </span>
+                        <p className="text-[11px] text-rose-800">{cartCurrencyBlockReason}</p>
+                      </div>
+                    </div>
+                  )}
+
+                  {!cartCurrencyBlockReason && hasMixedCurrencies && canConvertMixedCurrencies && mixedCurrencyWarning && (
+                    <div className="p-3 bg-amber-50 rounded-xl border border-amber-200 text-amber-900 text-xs flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                      <div className="space-y-0.5">
+                        <span className="font-bold text-amber-900 block">
+                          Multi-Market Cart ({currencies.join(" + ")}) → {estimatedLocalCurrency}
+                        </span>
+                        <p className="text-[11px] text-amber-800">{mixedCurrencyWarning}</p>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Grouped by Seller / Dealership */}
-                  {groupedBySeller.map((group) => (
+                  {groupedBySeller.map((group) => {
+                    const groupSummary = summarizeCartCurrencies(group.items, {
+                      targetCurrency: buyerDisplayCurrency,
+                      exchangeRates,
+                    });
+                    let groupLocalTotal: number | null = buyerDisplayCurrency ? 0 : null;
+                    if (groupLocalTotal !== null && buyerDisplayCurrency) {
+                      for (const gi of group.items) {
+                        const pres = gi.presentment;
+                        const presCurr = normalizeCurrencyCode(pres?.presentment_currency || "");
+                        const presVal = pres?.presentment_price ?? pres?.presentment_total_price;
+                        if (pres && presCurr === buyerDisplayCurrency && presVal !== null && presVal !== undefined && Number.isFinite(Number(presVal))) {
+                          groupLocalTotal += Number(presVal) * gi.quantity;
+                          continue;
+                        }
+                        const conv = convertBuyerCurrencyAmount(gi.price, gi.currency, buyerDisplayCurrency, exchangeRates);
+                        if (!conv) {
+                          groupLocalTotal = null;
+                          break;
+                        }
+                        groupLocalTotal += conv.amount * gi.quantity;
+                      }
+                    }
+                    const nativeGroupStr =
+                      groupSummary.hasMixedCurrencies || groupSummary.hasMissingCurrency
+                        ? Object.keys(groupSummary.subtotalsByCurrency).length > 0
+                          ? formatSubtotalsByCurrency(groupSummary.subtotalsByCurrency)
+                          : formatBuyerMonetaryAmount(group.subtotal, "")
+                        : formatBuyerMonetaryAmount(group.subtotal, groupSummary.singleCurrency);
+                    const hasConvertedGroup =
+                      groupLocalTotal !== null &&
+                      Boolean(buyerDisplayCurrency) &&
+                      (groupSummary.hasMixedCurrencies || groupSummary.singleCurrency !== buyerDisplayCurrency);
+                    return (
                     <div
                       key={group.sellerKey}
                       className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs space-y-3 p-4"
@@ -1620,8 +1768,15 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                             Subtotal
                           </span>
                           <span className="text-xs font-black text-slate-900 font-mono">
-                            {currency} {group.subtotal.toFixed(2)}
+                            {hasConvertedGroup && groupLocalTotal !== null
+                              ? formatBuyerMonetaryAmount(groupLocalTotal, buyerDisplayCurrency)
+                              : nativeGroupStr}
                           </span>
+                          {hasConvertedGroup && (
+                            <span className="block text-[9px] text-slate-400 font-mono">
+                              Lists in {nativeGroupStr}
+                            </span>
+                          )}
                         </div>
                       </div>
 
@@ -1631,13 +1786,16 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                           <CartItemRow
                             key={item.listing_id}
                             item={item}
+                            buyerCurrency={buyerDisplayCurrency}
+                            exchangeRates={exchangeRates}
                             onUpdateQuantity={(qty) => updateQuantity(item.listing_id, qty)}
                             onRemove={() => removeItem(item.listing_id)}
                           />
                         ))}
                       </div>
                     </div>
-                  ))}
+                  );
+                  })}
                 </>
               )}
             </>
@@ -1693,7 +1851,7 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                       setCheckoutError(null);
                     }}
                     initialCountryForNew={
-                      hasDeliveryCountry ? shippingForm.shipping_country : undefined
+                      hasDeliveryCountry ? shippingForm.shipping_country : ""
                     }
                     defaultRecipientName={user?.fullName || shippingForm.shipping_name}
                     defaultPhoneNumber={shippingForm.shipping_phone}
@@ -1778,7 +1936,7 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                         onChange={(e) =>
                           setShippingForm((p) => ({ ...p, shipping_phone: e.target.value }))
                         }
-                        placeholder="e.g. +91 98765 43210"
+                        placeholder={getRegionalPhonePlaceholder(null, shippingForm.shipping_country)}
                         className={`w-full px-3 py-2 bg-slate-50 rounded-xl border ${fieldErrors.shipping_phone ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
                           } focus:outline-hidden focus:border-amber-500 text-slate-900`}
                       />
@@ -2124,6 +2282,12 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                 </div>
 
                 <div className="space-y-2.5">
+                  {(calculation.has_fx_conversion || calculation.items.some((ci) => ci.is_converted)) && (
+                    <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-950">
+                      Delivery destination <strong>{shippingForm.shipping_country}</strong>: Foreign-listed items are converted to{" "}
+                      <strong>{calculation.currency}</strong> using DriverXtra&apos;s approved rate with destination statutory tax applied.
+                    </div>
+                  )}
                   {calculation.items.map((ci) => (
                     <div
                       key={ci.listing_id}
@@ -2140,28 +2304,33 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                             </span>
                           )}
                           <span className="text-[9px] text-slate-600 font-semibold bg-slate-200 px-1 py-0.2 rounded">
-                            GST {ci.gst_rate}%
+                            {getTaxRegimeDisplay(null, { currency: calculation.currency }).label} {ci.gst_rate}%
                           </span>
                         </div>
                         <h5 className="font-bold text-slate-900 truncate" title={ci.title}>
                           {ci.title}
                         </h5>
                         <p className="text-[11px] text-slate-500">
-                          {ci.quantity} × {calculation.currency} {Number(ci.unit_price).toFixed(2)}
+                          {ci.quantity} × {formatCurrencyAmount(ci.unit_price, calculation.currency)}
                           {ci.discount_amount && Number(ci.discount_amount) > 0 && (
                             <span className="text-emerald-600 font-bold ml-1.5">
-                              (Save {calculation.currency} {Number(ci.discount_amount).toFixed(2)} discount)
+                              (Save {formatCurrencyAmount(ci.discount_amount, calculation.currency)} discount)
                             </span>
                           )}
                         </p>
+                        {ci.is_converted && ci.source_currency && ci.source_price && (
+                          <p className="text-[10px] text-slate-400">
+                            Seller lists in {ci.source_currency}: {formatCurrencyAmount(ci.source_price, ci.source_currency)}/unit
+                          </p>
+                        )}
                       </div>
 
                       <div className="text-right shrink-0">
                         <span className="font-mono font-bold text-slate-900 block">
-                          {calculation.currency} {Number(ci.total_amount).toFixed(2)}
+                          {formatCurrencyAmount(ci.total_amount, calculation.currency)}
                         </span>
                         <span className="text-[9px] text-slate-400 block">
-                          Tax: {calculation.currency} {Number(ci.tax_amount).toFixed(2)}
+                          Tax: {formatCurrencyAmount(ci.tax_amount, calculation.currency)}
                         </span>
                       </div>
                     </div>
@@ -2186,15 +2355,17 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                     <div className="flex justify-between text-emerald-400 font-bold bg-emerald-950/40 px-2 py-1 rounded-lg border border-emerald-800/40">
                       <span>Order Discount:</span>
                       <span className="font-mono">
-                        - {calculation.currency} {Number(calculation.total_discount_amount).toFixed(2)}
+                        - {formatCurrencyAmount(calculation.total_discount_amount, calculation.currency)}
                       </span>
                     </div>
                   )}
 
                   <div className="flex justify-between">
-                    <span>Taxable Value (Before GST):</span>
+                    <span>
+                      Taxable Value (Before {getTaxRegimeDisplay(null, { currency: calculation.currency }).label}):
+                    </span>
                     <span className="font-mono text-white">
-                      {calculation.currency} {Number(calculation.subtotal_taxable_amount).toFixed(2)}
+                      {formatCurrencyAmount(calculation.subtotal_taxable_amount, calculation.currency)}
                     </span>
                   </div>
 
@@ -2202,7 +2373,7 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                     <div className="flex justify-between text-[11px] text-slate-400">
                       <span>Central GST (CGST):</span>
                       <span className="font-mono">
-                        + {calculation.currency} {Number(calculation.cgst_amount).toFixed(2)}
+                        + {formatCurrencyAmount(calculation.cgst_amount, calculation.currency)}
                       </span>
                     </div>
                   )}
@@ -2211,7 +2382,7 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                     <div className="flex justify-between text-[11px] text-slate-400">
                       <span>State GST (SGST):</span>
                       <span className="font-mono">
-                        + {calculation.currency} {Number(calculation.sgst_amount).toFixed(2)}
+                        + {formatCurrencyAmount(calculation.sgst_amount, calculation.currency)}
                       </span>
                     </div>
                   )}
@@ -2220,15 +2391,17 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                     <div className="flex justify-between text-[11px] text-slate-400">
                       <span>Integrated GST (IGST - Inter-State):</span>
                       <span className="font-mono">
-                        + {calculation.currency} {Number(calculation.igst_amount).toFixed(2)}
+                        + {formatCurrencyAmount(calculation.igst_amount, calculation.currency)}
                       </span>
                     </div>
                   )}
 
                   <div className="flex justify-between text-amber-400 font-semibold pt-1 border-t border-slate-800">
-                    <span>Total Statutory GST:</span>
+                    <span>
+                      Total Statutory {getTaxRegimeDisplay(null, { currency: calculation.currency }).label}:
+                    </span>
                     <span className="font-mono">
-                      + {calculation.currency} {Number(calculation.total_tax_amount).toFixed(2)}
+                      + {formatCurrencyAmount(calculation.total_tax_amount, calculation.currency)}
                     </span>
                   </div>
                 </div>
@@ -2237,11 +2410,20 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                   <div>
                     <span className="text-sm font-black text-white block">Final Order Total</span>
                     <span className="text-[10px] text-slate-400">
-                      {calculation.currency === "GBP" ? "Inclusive of applicable UK VAT" : "Inclusive of all statutory GST"}
+                      {(() => {
+                        const regime = getTaxRegimeDisplay(null, {
+                          currency: calculation.currency,
+                          country: shippingForm.shipping_country,
+                        });
+                        if (regime.scheme === "VAT") return "Inclusive of applicable VAT";
+                        if (regime.scheme === "GST") return "Inclusive of all statutory GST";
+                        if (regime.scheme === "SALES_TAX") return "Inclusive of applicable sales tax";
+                        return "Inclusive of applicable taxes";
+                      })()}
                     </span>
                   </div>
                   <span className="text-xl font-black text-amber-400 font-mono">
-                    {calculation.currency} {Number(calculation.total_amount).toFixed(2)}
+                    {formatCurrencyAmount(calculation.total_amount, calculation.currency)}
                   </span>
                 </div>
               </div>
@@ -2289,9 +2471,11 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                           <div className="flex items-center justify-between">
                             <span className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
                               <CreditCard className="w-3.5 h-3.5 text-slate-600" />
-                              {calculation.currency === "GBP"
+                              {resolvePaymentProvider(null, calculation.currency).provider === "STRIPE"
                                 ? "Online Card Payment (Stripe)"
-                                : "Online Payment (Razorpay / UPI / NetBanking)"}
+                                : resolvePaymentProvider(null, calculation.currency).provider === "RAZORPAY"
+                                  ? "Online Payment (Razorpay / UPI / NetBanking)"
+                                  : "Online Payment"}
                             </span>
                             <span
                               className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${isOnlineAvailable
@@ -2303,9 +2487,33 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                             </span>
                           </div>
                           <p className="text-[11px] text-slate-500">
-                            {calculation.currency === "GBP"
-                              ? "Secure card checkout via Stripe supporting UK debit/credit cards, Apple Pay, and Google Pay."
-                              : "Instant checkout via Razorpay supporting UPI, RuPay, Indian cards, and NetBanking."}
+                            {(() => {
+                              const resolvedProv = resolvePaymentProvider(null, calculation.currency).provider;
+                              const info = onlineOption?.methods_info;
+                              if (resolvedProv === "RAZORPAY") {
+                                if (info) {
+                                  const enabled: string[] = [];
+                                  if (info.upi || info.upi_intent) enabled.push("UPI");
+                                  if (info.card !== false) enabled.push("Cards");
+                                  if (info.netbanking !== false) enabled.push("NetBanking");
+                                  if (info.wallet) enabled.push("Wallets");
+                                  if (enabled.length > 0) {
+                                    return `Instant checkout via Razorpay (${enabled.join(", ")}).`;
+                                  }
+                                }
+                                return "Instant checkout via Razorpay supporting UPI, RuPay, Indian cards, and NetBanking.";
+                              }
+                              if (resolvedProv === "STRIPE") {
+                                const supported = Array.isArray(info?.supported_methods)
+                                  ? (info?.supported_methods as string[])
+                                  : null;
+                                if (supported && supported.length > 0) {
+                                  return `Secure checkout via Stripe (${supported.join(", ")}).`;
+                                }
+                                return "Secure card checkout via Stripe supporting UK debit/credit cards, Apple Pay, and Google Pay.";
+                              }
+                              return "Online payment availability is determined by the selected transaction currency.";
+                            })()}
                           </p>
                           {!isOnlineAvailable && onlineReason && (
                             <p className="text-[10px] text-rose-600 font-semibold pt-0.5">{onlineReason}</p>
@@ -2450,7 +2658,7 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                 <div className="pt-2 border-t border-slate-100 flex justify-between items-baseline">
                   <span className="text-xs font-bold text-slate-500">Total Order Amount:</span>
                   <span className="text-base font-black text-slate-950 font-mono">
-                    {confirmedOrder.currency} {Number(confirmedOrder.total_amount).toFixed(2)}
+                    {formatCurrencyAmount(confirmedOrder.total_amount, confirmedOrder.currency)}
                   </span>
                 </div>
               </div>
@@ -2469,7 +2677,9 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                       <>
                         <CreditCard className="w-3.5 h-3.5 text-emerald-600" />
                         <span>
-                          {confirmedOrder.currency === "GBP" ? "Online Card (Stripe)" : "Online (Razorpay)"}
+                          {resolvePaymentProvider(null, confirmedOrder.currency).provider === "RAZORPAY"
+                            ? "Online (Razorpay)"
+                            : `Online Card (Stripe${confirmedOrder.currency ? ` · ${confirmedOrder.currency}` : ""})`}
                         </span>
                       </>
                     )}
@@ -2505,7 +2715,7 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                   <p className="text-[11px] text-slate-600 bg-white p-2.5 rounded-xl border border-slate-200">
                     📦 <strong>Cash on Delivery:</strong> Please pay{" "}
                     <strong>
-                      {confirmedOrder.currency} {Number(confirmedOrder.total_amount).toFixed(2)}
+                      {formatCurrencyAmount(confirmedOrder.total_amount, confirmedOrder.currency)}
                     </strong>{" "}
                     to the delivery partner upon arrival. Only authorized operations personnel can mark collection status.
                   </p>
@@ -2514,45 +2724,61 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                 {confirmedOrder.payment_method === "ONLINE" && confirmedOrder.payment_status !== "PAID" && (
                   <div className="pt-2 border-t border-slate-200 space-y-2">
                     {/* Primary Pay Now button (Stripe Card / Razorpay UPI) */}
-                    {confirmedOrder.currency !== "INR" || pendingSession?.provider === "STRIPE" ? (
-                      <button
-                        type="button"
-                        onClick={() => openStripeCheckout(confirmedOrder, pendingSession)}
-                        disabled={isVerifyingPayment || isCancellingOrder}
-                        className="w-full py-3 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 shadow-md cursor-pointer"
-                      >
-                        {isVerifyingPayment ? (
-                          <>
-                            <Loader2 className="w-4 h-4 animate-spin" />
-                            <span>Processing Stripe Payment...</span>
-                          </>
-                        ) : (
-                          <>
-                            <CreditCard className="w-4 h-4" />
-                            <span>Pay Now via Stripe ({formatCurrencyAmount(confirmedOrder.total_amount, confirmedOrder.currency)})</span>
-                          </>
-                        )}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => openRazorpayCheckout(confirmedOrder, pendingSession)}
-                        disabled={isVerifyingPayment || isCancellingOrder}
-                        className="w-full py-3 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 shadow-md cursor-pointer"
-                      >
-                        {isVerifyingPayment ? (
-                          <>
-                            <Loader2 className="w-4 h-4 animate-spin" />
-                            <span>Launching Gateway / Verifying...</span>
-                          </>
-                        ) : (
-                          <>
-                            <CreditCard className="w-4 h-4" />
-                            <span>Pay Now via Razorpay / UPI</span>
-                          </>
-                        )}
-                      </button>
-                    )}
+                    {(() => {
+                      const payNowResolved = resolvePaymentProvider(
+                        pendingSession?.provider,
+                        confirmedOrder.currency
+                      );
+                      if (!payNowResolved.provider) {
+                        return (
+                          <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-semibold">
+                            {payNowResolved.error}
+                          </div>
+                        );
+                      }
+                      if (payNowResolved.provider === "STRIPE") {
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => openStripeCheckout(confirmedOrder, pendingSession)}
+                            disabled={isVerifyingPayment || isCancellingOrder}
+                            className="w-full py-3 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 shadow-md cursor-pointer"
+                          >
+                            {isVerifyingPayment ? (
+                              <>
+                                <Loader2 className="w-4 h-4 animate-spin" />
+                                <span>Processing Stripe Payment...</span>
+                              </>
+                            ) : (
+                              <>
+                                <CreditCard className="w-4 h-4" />
+                                <span>Pay Now via Stripe ({formatCurrencyAmount(confirmedOrder.total_amount, confirmedOrder.currency)})</span>
+                              </>
+                            )}
+                          </button>
+                        );
+                      }
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => openRazorpayCheckout(confirmedOrder, pendingSession)}
+                          disabled={isVerifyingPayment || isCancellingOrder}
+                          className="w-full py-3 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 shadow-md cursor-pointer"
+                        >
+                          {isVerifyingPayment ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                              <span>Launching Gateway / Verifying...</span>
+                            </>
+                          ) : (
+                            <>
+                              <CreditCard className="w-4 h-4" />
+                              <span>Pay Now via Razorpay / UPI</span>
+                            </>
+                          )}
+                        </button>
+                      );
+                    })()}
 
                     {pendingSession?.methods_info && !pendingSession.methods_info.upi && pendingSession.methods_info.upi_intent && (
                       <div className="text-[11px] text-amber-800 bg-amber-50 p-2.5 rounded-xl border border-amber-200 space-y-1">
@@ -2567,15 +2793,16 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
 
 
 
-                    {/* Sandbox test payment simulation button */}
-                    <button
-                      type="button"
-                      onClick={handleSimulatePayment}
-                      disabled={isVerifyingPayment || isCancellingOrder}
-                      className="w-full py-1.5 text-[11px] text-slate-500 hover:text-slate-800 underline text-center font-medium transition-colors cursor-pointer"
-                    >
-                      Simulate Test Verification (Sandbox)
-                    </button>
+                    {isSandboxSimulationAllowed(process.env.NODE_ENV, pendingSession?.is_test_mode) && (
+                      <button
+                        type="button"
+                        onClick={handleSimulatePayment}
+                        disabled={isVerifyingPayment || isCancellingOrder}
+                        className="w-full py-1.5 text-[11px] text-slate-500 hover:text-slate-800 underline text-center font-medium transition-colors cursor-pointer"
+                      >
+                        Simulate Test Verification (Sandbox)
+                      </button>
+                    )}
 
                     {/* Cancel Unpaid Order button (Restores inventory & keeps cart) */}
                     <button
@@ -2659,26 +2886,63 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                     <span className="text-[10px] text-slate-400">
                       {!hasDeliveryCountry
                         ? "Select a delivery country to calculate taxes and payment options"
-                        : getCurrencyForCountry(shippingForm.shipping_country) === "GBP"
-                          ? "Exclusive of applicable UK VAT (calculated at next step)"
-                          : "Exclusive of statutory GST (calculated at next step)"}
+                        : (() => {
+                            const regime = getTaxRegimeDisplay(null, {
+                              country: shippingForm.shipping_country,
+                              currency: getCurrencyForCountry(shippingForm.shipping_country),
+                            });
+                            if (regime.scheme === "VAT") {
+                              return "Exclusive of applicable UK VAT (calculated at next step)";
+                            }
+                            if (regime.scheme === "GST") {
+                              return "Exclusive of statutory GST (calculated at next step)";
+                            }
+                            return "Applicable taxes calculated at next step";
+                          })()}
                     </span>
                   </div>
-                  <span className="text-xl font-black text-slate-950 font-mono">
-                    {!hasDeliveryCountry
-                      ? `${currency} ${displayedSubtotal.toFixed(2)}` // listing prices as added; no destination assumed
-                      : lastValidationResult?.calculatedSummary?.currency === getCurrencyForCountry(shippingForm.shipping_country)
-                        ? `${lastValidationResult.calculatedSummary.currency} ${Number(lastValidationResult.calculatedSummary.subtotal_taxable_amount || lastValidationResult.calculatedSummary.total_amount).toFixed(2)}`
-                        : calculation && calculation.currency === getCurrencyForCountry(shippingForm.shipping_country)
-                          ? `${calculation.currency} ${Number(calculation.subtotal_taxable_amount).toFixed(2)}`
-                          : `${getCurrencyForCountry(shippingForm.shipping_country)} ${displayedSubtotal.toFixed(2)}`}
-                  </span>
+                  <div className="text-right">
+                    <span className="text-xl font-black text-slate-950 font-mono block">
+                      {!hasDeliveryCountry
+                        ? estimatedLocalSubtotal !== null && estimatedLocalCurrency
+                          ? formatBuyerMonetaryAmount(estimatedLocalSubtotal, estimatedLocalCurrency)
+                          : hasMixedCurrencies || hasMissingCurrency
+                            ? Object.keys(subtotalsByCurrency).length > 0
+                              ? formatSubtotalsByCurrency(subtotalsByCurrency)
+                              : formatBuyerMonetaryAmount(displayedSubtotal, "")
+                            : formatBuyerMonetaryAmount(displayedSubtotal, currency)
+                        : lastValidationResult?.calculatedSummary?.currency === getCurrencyForCountry(shippingForm.shipping_country)
+                          ? formatBuyerMonetaryAmount(
+                              lastValidationResult.calculatedSummary.subtotal_taxable_amount || lastValidationResult.calculatedSummary.total_amount,
+                              lastValidationResult.calculatedSummary.currency
+                            )
+                          : calculation && calculation.currency === getCurrencyForCountry(shippingForm.shipping_country)
+                            ? formatBuyerMonetaryAmount(calculation.subtotal_taxable_amount, calculation.currency)
+                            : estimatedLocalSubtotal !== null && estimatedLocalCurrency
+                              ? formatBuyerMonetaryAmount(estimatedLocalSubtotal, estimatedLocalCurrency)
+                              : hasMixedCurrencies || hasMissingCurrency
+                                ? formatSubtotalsByCurrency(subtotalsByCurrency)
+                                : formatBuyerMonetaryAmount(displayedSubtotal, currency)}
+                    </span>
+                    {!hasDeliveryCountry &&
+                      estimatedLocalSubtotal !== null &&
+                      estimatedLocalCurrency &&
+                      (hasMixedCurrencies || (currency && currency !== estimatedLocalCurrency)) && (
+                        <span className="text-[10px] text-slate-500 font-mono block">
+                          Seller totals: {formatSubtotalsByCurrency(subtotalsByCurrency)}
+                        </span>
+                      )}
+                  </div>
                 </div>
 
                 <div className="flex items-center gap-3">
                   <button
                     type="button"
                     onClick={() => {
+                      if (cartCurrencyBlockReason) {
+                        setCheckoutError(cartCurrencyBlockReason);
+                        return;
+                      }
                       if (!hasDeliveryCountry) {
                         flagDeliveryCountryRequired();
                         return;
@@ -2693,7 +2957,7 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                         place_of_supply: shippingForm.shipping_state,
                       });
                     }}
-                    disabled={isValidating}
+                    disabled={isValidating || partItems.length === 0 || !canCheckoutCurrency}
                     className="px-3.5 py-3 rounded-xl border border-slate-200 hover:bg-slate-100 text-slate-700 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
                     title="Verify stock availability and calculate tax"
                   >
@@ -2705,7 +2969,7 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                     type="button"
                     id="cart-proceed-checkout-btn"
                     onClick={handleProceedToShipping}
-                    disabled={isValidating || partItems.length === 0}
+                    disabled={isValidating || partItems.length === 0 || !canCheckoutCurrency}
                     className="flex-1 py-3 px-4 bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black rounded-xl transition-all shadow-md flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <span>Proceed to Delivery & Taxes</span>
@@ -2778,12 +3042,12 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
                     ) : priceChangeAlert ? (
                       <>
                         <Check className="w-4 h-4" />
-                        <span>Confirm & Submit Order ({calculation.currency} {Number(calculation.total_amount).toFixed(2)})</span>
+                        <span>Confirm & Submit Order ({formatCurrencyAmount(calculation.total_amount, calculation.currency)})</span>
                       </>
                     ) : (
                       <>
                         <ShieldCheck className="w-4 h-4 text-slate-950" />
-                        <span>Submit Order ({calculation.currency} {Number(calculation.total_amount).toFixed(2)})</span>
+                        <span>Submit Order ({formatCurrencyAmount(calculation.total_amount, calculation.currency)})</span>
                       </>
                     )}
                   </button>
@@ -2802,15 +3066,42 @@ export default function CartDrawer({ isOpen, onClose, onNavigate }: CartDrawerPr
 
 function CartItemRow({
   item,
+  buyerCurrency,
+  exchangeRates,
   onUpdateQuantity,
   onRemove,
 }: {
   item: CartItem;
+  buyerCurrency: string;
+  exchangeRates: Record<string, Record<string, number>>;
   onUpdateQuantity: (qty: number) => void;
   onRemove: () => void;
 }) {
   const isVehicle = item.listing_type === "vehicle";
-  const lineTotal = item.price * item.quantity;
+  const nativeLineTotal = item.price * item.quantity;
+  const nativeCurr = normalizeCurrencyCode(item.currency);
+  const pres = item.presentment;
+  const presCurr = normalizeCurrencyCode(pres?.presentment_currency || "");
+  const presVal = pres?.presentment_price ?? pres?.presentment_total_price;
+  let displayUnitPrice = item.price;
+  let displayCurrency = item.currency;
+  let isConverted = false;
+
+  if (buyerCurrency && nativeCurr && buyerCurrency !== nativeCurr) {
+    if (pres && presCurr === buyerCurrency && presVal !== null && presVal !== undefined && Number.isFinite(Number(presVal))) {
+      displayUnitPrice = Number(presVal);
+      displayCurrency = buyerCurrency;
+      isConverted = true;
+    } else {
+      const conv = convertBuyerCurrencyAmount(item.price, nativeCurr, buyerCurrency, exchangeRates);
+      if (conv) {
+        displayUnitPrice = conv.amount;
+        displayCurrency = conv.currency;
+        isConverted = conv.isConverted;
+      }
+    }
+  }
+  const lineTotal = displayUnitPrice * item.quantity;
   const isAtMaxStock = item.quantity >= item.stock_quantity;
   const isExceedingStock = item.quantity > item.stock_quantity;
 
@@ -2884,18 +3175,28 @@ function CartItemRow({
         <div className="flex items-baseline justify-between pt-1">
           <div className="text-xs">
             <span className="font-mono font-black text-slate-900">
-              {item.currency} {item.price.toFixed(2)}
+              {formatBuyerMonetaryAmount(displayUnitPrice, displayCurrency)}
             </span>
             <span className="text-[10px] text-slate-400 ml-1">
               {isVehicle ? "/ vehicle" : "/ unit"}
             </span>
+            {isConverted && (
+              <span className="block text-[10px] text-slate-500">
+                Seller lists in {nativeCurr}: {formatBuyerMonetaryAmount(item.price, item.currency)}
+              </span>
+            )}
           </div>
 
           <div className="text-right">
             <span className="text-[10px] text-slate-400 mr-1">Line total:</span>
             <span className="text-xs font-black text-amber-600 font-mono">
-              {item.currency} {lineTotal.toFixed(2)}
+              {formatBuyerMonetaryAmount(lineTotal, displayCurrency)}
             </span>
+            {isConverted && (
+              <span className="block text-[10px] text-slate-400 font-mono">
+                ({formatBuyerMonetaryAmount(nativeLineTotal, item.currency)})
+              </span>
+            )}
           </div>
         </div>
 

@@ -74,7 +74,7 @@ def available_listing(db, seller_user, dealer_org, make_porsche, model_911):
         make=make_porsche,
         model=model_911,
         year=2022,
-        price=95000.00,
+        price=Decimal('95000.00'),
         currency='GBP',
         mileage=8500,
         fuel_type=FuelTypeChoices.PETROL,
@@ -161,7 +161,7 @@ def test_offer_rejected_for_unapproved_or_inactive_listing(api_client, buyer_use
         make=make_porsche,
         model=model_911,
         year=2021,
-        price=80000.00,
+        price=Decimal('80000.00'),
         status=ListingStatusChoices.PENDING_APPROVAL,
         is_active=True,
     )
@@ -765,5 +765,13 @@ def test_postgresql_concurrency_two_buyers_accept_same_listing(api_client, buyer
         status=VehicleOrderStatusChoices.PAYMENT_PENDING,
     )
     assert active_orders.count() == 1
-    assert str(active_orders.first().id) == order_a_id
+    created_order = active_orders.first()
+    assert str(created_order.id) == order_a_id
+
+    # Accepted offer exposes linked vehicle_order id and order_number
+    api_client.force_authenticate(user=buyer_user)
+    offer_res = api_client.get(f"/api/v1/marketplace/buyer/vehicle-offers/{offer_a.id}/")
+    assert offer_res.status_code == status.HTTP_200_OK
+    assert offer_res.json()["order_id"] == order_a_id
+    assert offer_res.json()["order_number"] == created_order.order_number
 

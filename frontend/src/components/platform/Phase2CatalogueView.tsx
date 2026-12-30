@@ -33,6 +33,7 @@ import {
   ShoppingCart,
 } from "lucide-react";
 import { useCart } from "@/context/CartContext";
+import { formatBuyerMonetaryAmount } from "@/lib/buyer-currency";
 
 interface Phase2CatalogueViewProps {
   initialPartId?: string;
@@ -40,7 +41,7 @@ interface Phase2CatalogueViewProps {
 
 export default function Phase2CatalogueView({ initialPartId }: Phase2CatalogueViewProps = {}) {
   const { addItem, getItemQuantity, isItemInCart } = useCart();
-  const [cartFeedback, setCartFeedback] = useState<{ id: string; message: string } | null>(null);
+  const [cartFeedback, setCartFeedback] = useState<{ id: string; message: string; success: boolean } | null>(null);
 
   // Mode switcher: OEM Reference Catalogue vs Approved Marketplace Stock
   const [catalogueMode, setCatalogueMode] = useState<"canonical" | "marketplace">("canonical");
@@ -267,7 +268,7 @@ export default function Phase2CatalogueView({ initialPartId }: Phase2CatalogueVi
         image_url: listing.primary_image_url || null,
         condition: listing.condition,
         price: Number(listing.price),
-        currency: listing.currency || "INR",
+        currency: listing.currency || "",
         gst_rate:
           listing.gst_rate !== undefined && listing.gst_rate !== null
             ? Number(listing.gst_rate)
@@ -280,7 +281,7 @@ export default function Phase2CatalogueView({ initialPartId }: Phase2CatalogueVi
       1
     );
 
-    setCartFeedback({ id: listing.id, message: result.message });
+    setCartFeedback({ id: listing.id, message: result.message, success: result.success });
     setTimeout(() => setCartFeedback(null), 3000);
   };
 
@@ -906,7 +907,7 @@ export default function Phase2CatalogueView({ initialPartId }: Phase2CatalogueVi
                             </div>
                             <div className="text-right">
                               <div className="text-sm font-black text-amber-600">
-                                {listing.currency} {Number(listing.price).toLocaleString("en-GB", { minimumFractionDigits: 2 })}
+                                {formatBuyerMonetaryAmount(listing.price, listing.currency)}
                               </div>
                               <span
                                 className={`inline-block px-1.5 py-0.5 rounded text-[9px] font-bold ${
@@ -930,12 +931,18 @@ export default function Phase2CatalogueView({ initialPartId }: Phase2CatalogueVi
                             <button
                               type="button"
                               onClick={(e) => handleAddToCart(listing, e)}
-                              className="w-full py-1.5 px-3 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-lg transition-colors flex items-center justify-center gap-1.5 shadow-2xs mt-2"
+                              className={`w-full py-1.5 px-3 font-bold text-xs rounded-lg transition-colors flex items-center justify-center gap-1.5 shadow-2xs mt-2 ${
+                                cartFeedback?.id === listing.id && !cartFeedback.success
+                                  ? "bg-rose-600 text-white"
+                                  : "bg-amber-500 hover:bg-amber-400 text-slate-950"
+                              }`}
                             >
                               <ShoppingCart className="w-3.5 h-3.5" />
                               <span>
                                 {cartFeedback?.id === listing.id
-                                  ? "✓ Added to Basket"
+                                  ? cartFeedback.success
+                                    ? "✓ Added to Basket"
+                                    : cartFeedback.message
                                   : isItemInCart(listing.id)
                                   ? `In Basket (${getItemQuantity(listing.id)}) · Add Another`
                                   : "Add to Basket"}
@@ -1046,7 +1053,7 @@ export default function Phase2CatalogueView({ initialPartId }: Phase2CatalogueVi
                       <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
                         <div>
                           <div className="text-base font-black text-amber-600">
-                            {listing.currency} {Number(listing.price).toLocaleString("en-GB", { minimumFractionDigits: 2 })}
+                            {formatBuyerMonetaryAmount(listing.price, listing.currency)}
                           </div>
                           <span className="text-[10px] text-slate-500">
                             {listing.stock_quantity > 0 ? `${listing.stock_quantity} in stock` : "Out of stock"}
@@ -1088,8 +1095,7 @@ export default function Phase2CatalogueView({ initialPartId }: Phase2CatalogueVi
 
                   <div className="mt-3 flex items-baseline gap-2">
                     <span className="text-2xl font-black text-amber-600">
-                      {selectedSellerPart.currency}{" "}
-                      {Number(selectedSellerPart.price).toLocaleString("en-GB", { minimumFractionDigits: 2 })}
+                      {formatBuyerMonetaryAmount(selectedSellerPart.price, selectedSellerPart.currency)}
                     </span>
                     <span className="text-xs text-slate-500 font-medium">
                       ({selectedSellerPart.stock_quantity} available)

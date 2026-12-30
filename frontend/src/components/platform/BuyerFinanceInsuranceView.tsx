@@ -16,8 +16,21 @@ import {
   EnquiryStatus,
   MarketplaceVehicleListing,
 } from "@/lib/api/client";
-import { getCurrencySymbol } from "@/lib/currencies";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
+import {
+  formatAnnualDistance,
+  formatBuyerMonetaryAmount,
+  getCurrencyPrefixSymbol,
+  getRegionalPhonePlaceholder,
+  normalizeCurrencyCode,
+  resolveBuyerRegionContext,
+} from "@/lib/buyer-currency";
+import { isSupportedFICurrency, getFIQuoteTaxNote } from "@/lib/fi-currency";
+import {
+  getActiveCheckoutCurrencies,
+  getCountryConfig,
+  getCurrencyDecimalPlaces,
+} from "@/lib/currencies";
 import {
   Landmark,
   Shield,
@@ -38,8 +51,6 @@ interface BuyerFinanceInsuranceViewProps {
   onNavigateToBrowse?: () => void;
 }
 
-const SUPPORTED_FINANCE_CURRENCIES = ["GBP", "INR"] as const;
-
 const INCOME_RANGES_BY_CURRENCY: Record<string, ReadonlyArray<{ value: string; label: string }>> = {
   GBP: [
     { value: "Under £20,000", label: "Under £20,000" },
@@ -57,14 +68,14 @@ const INCOME_RANGES_BY_CURRENCY: Record<string, ReadonlyArray<{ value: string; l
   ],
 };
 
-function getIncomeRangesForCurrency(currency?: string) {
-  const code = (currency || "GBP").toUpperCase();
-  return INCOME_RANGES_BY_CURRENCY[code] || INCOME_RANGES_BY_CURRENCY.GBP;
+function getIncomeRangesForCurrency(currency?: string | null) {
+  const code = normalizeCurrencyCode(currency);
+  return INCOME_RANGES_BY_CURRENCY[code] || [];
 }
 
-function getDefaultIncomeForCurrency(currency?: string): string {
+function getDefaultIncomeForCurrency(currency?: string | null): string {
   const ranges = getIncomeRangesForCurrency(currency);
-  return ranges[2]?.value || ranges[0].value;
+  return ranges[2]?.value || ranges[0]?.value || "";
 }
 
 function parseFinanceSubmissionError(err: unknown): {
@@ -225,7 +236,9 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
   const [finTenureMonths, setFinTenureMonths] = useState("36");
   const [finDownPayment, setFinDownPayment] = useState("0");
   const [finEmployment, setFinEmployment] = useState<EmploymentStatus>("FULL_TIME");
-  const [finAnnualIncome, setFinAnnualIncome] = useState(() => getDefaultIncomeForCurrency("GBP"));
+  const [finAnnualIncome, setFinAnnualIncome] = useState(() =>
+    getDefaultIncomeForCurrency(resolveBuyerRegionContext(user).currency)
+  );
   const [finPhone, setFinPhone] = useState("");
   const [finNotes, setFinNotes] = useState("");
   const [finShareContact, setFinShareContact] = useState(false);
@@ -234,12 +247,13 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
   const [finSubmitting, setFinSubmitting] = useState(false);
 
   // Selected vehicle & active currency context
+  const buyerRegion = useMemo(() => resolveBuyerRegionContext(user), [user]);
   const selectedFinVehicle = useMemo(
     () => availableVehicles.find((v) => v.id === finVehicleId) || null,
     [availableVehicles, finVehicleId]
   );
-  const finCurrency = (selectedFinVehicle?.currency || "GBP").toUpperCase();
-  const finCurrencySymbol = getCurrencySymbol(finCurrency);
+  const finCurrency = normalizeCurrencyCode(selectedFinVehicle?.currency || buyerRegion.currency);
+  const finCurrencySymbol = getCurrencyPrefixSymbol(finCurrency);
   const finVehiclePrice = selectedFinVehicle ? parseFloat(String(selectedFinVehicle.price || "0")) : 0;
   const finIncomeOptions = useMemo(() => getIncomeRangesForCurrency(finCurrency), [finCurrency]);
 
@@ -308,6 +322,21 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
   const [insShareContact, setInsShareContact] = useState(false);
   const [insSubmitting, setInsSubmitting] = useState(false);
 
+  const selectedInsVehicle = useMemo(
+    () => availableVehicles.find((v) => v.id === insVehicleId) || null,
+    [availableVehicles, insVehicleId]
+  );
+  const insCurrency = normalizeCurrencyCode(selectedInsVehicle?.currency || buyerRegion.currency);
+    const insCountry = (selectedInsVehicle?.country || buyerRegion.countryCode || "").trim().toUpperCase();
+  const insConf = getCountryConfig(insCountry);
+  const insDistanceUnit =
+    insConf?.odometerUnit ||
+    (insCountry === "IN" || insCurrency === "INR"
+      ? "km"
+      : insCountry === "GB" || insCurrency === "GBP"
+      ? "mi"
+      : buyerRegion.odometerUnit);
+
   const loadData = useCallback(async () => {
     if (!user) {
       setFinanceEnquiries([]);
@@ -361,7 +390,7 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
     const vehicle = availableVehicles.find((v) => v.id === vId);
     if (!vehicle) return;
 
-    const vCurrency = (vehicle.currency || "GBP").toUpperCase();
+    const vCurrency = normalizeCurrencyCode(vehicle.currency);
     const validRanges = getIncomeRangesForCurrency(vCurrency);
     if (!validRanges.some((opt) => opt.value === finAnnualIncome)) {
       setFinAnnualIncome(getDefaultIncomeForCurrency(vCurrency));
@@ -389,8 +418,9 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
       validationErrors.listing_id = "Please select a vehicle listing to finance.";
     } else {
       const vehicleCurrency = (vehicle.currency || "").toUpperCase();
-      if (!SUPPORTED_FINANCE_CURRENCIES.includes(vehicleCurrency as "GBP" | "INR")) {
-        validationErrors.listing_id = `Vehicle financing is only available for GBP (£) and INR (₹) listings. Selected vehicle uses ${vehicleCurrency || "an unsupported currency"}.`;
+      if (!isSupportedFICurrency(vehicleCurrency)) {
+        const supportedList = Array.from(getActiveCheckoutCurrencies()).join(", ");
+        validationErrors.listing_id = `Vehicle financing is not currently supported for ${vehicleCurrency || "this currency"}. Supported: ${supportedList}.`;
       }
 
       const vehiclePrice = parseFloat(String(vehicle.price || "0"));
@@ -456,12 +486,13 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
     setError(null);
 
     try {
+      const finDecimals = getCurrencyDecimalPlaces(vehicle?.currency || "");
       const newEnquiry = await api.financeInsurance.buyer.createFinanceEnquiry({
         listing_id: finVehicleId,
-        requested_loan_amount: parseFloat(finLoanAmount).toFixed(2),
+        requested_loan_amount: parseFloat(finLoanAmount).toFixed(finDecimals),
         loan_tenure_months: tenureNum,
-        down_payment_amount: (finDownPayment.trim() === "" ? 0 : parseFloat(finDownPayment)).toFixed(2),
-        currency: (vehicle?.currency || "GBP").toUpperCase(),
+        down_payment_amount: (finDownPayment.trim() === "" ? 0 : parseFloat(finDownPayment)).toFixed(finDecimals),
+        currency: normalizeCurrencyCode(vehicle?.currency),
         employment_status: finEmployment,
         annual_income_range: finAnnualIncome,
         buyer_phone: cleanedPhone,
@@ -478,7 +509,7 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
       setFinDownPayment("0");
       setFinTenureMonths("36");
       setFinEmployment("FULL_TIME");
-      setFinAnnualIncome(getDefaultIncomeForCurrency("GBP"));
+      setFinAnnualIncome(getDefaultIncomeForCurrency(buyerRegion.currency));
       setFinNotes("");
       setFinShareContact(false);
       setFinFieldErrors({});
@@ -499,6 +530,16 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
     e.preventDefault();
     if (!insVehicleId) {
       setError("Please select a vehicle listing.");
+      return;
+    }
+
+    const insVehicle = availableVehicles.find((v) => v.id === insVehicleId);
+    const insCurr = normalizeCurrencyCode(insVehicle?.currency);
+    if (!isSupportedFICurrency(insCurr)) {
+      const supportedList = Array.from(getActiveCheckoutCurrencies()).join(", ");
+      setError(
+        `Vehicle insurance referrals are not currently supported for ${insCurr || "this currency"}. Supported: ${supportedList}.`
+      );
       return;
     }
 
@@ -825,10 +866,10 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                         <p className="text-xs text-slate-500 mt-0.5">
                           Asking:{" "}
                           <span className="font-semibold text-slate-800">
-                            {enquiry.currency}{" "}
-                            {parseFloat(
-                              String(enquiry.listing?.price || enquiry.listing?.asking_price || "0")
-                            ).toLocaleString()}
+                            {formatBuyerMonetaryAmount(
+                              enquiry.listing?.price || enquiry.listing?.asking_price,
+                              enquiry.currency
+                            )}
                           </span>
                         </p>
                       </div>
@@ -839,7 +880,7 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                       <div>
                         <span className="text-slate-400 block">Requested Loan</span>
                         <span className="font-bold text-indigo-700 text-sm">
-                          {enquiry.currency} {parseFloat(enquiry.requested_loan_amount || "0").toLocaleString()}
+                          {formatBuyerMonetaryAmount(enquiry.requested_loan_amount, enquiry.currency)}
                         </span>
                       </div>
                       <div>
@@ -851,7 +892,7 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                       <div>
                         <span className="text-slate-400 block">Down Payment</span>
                         <span className="font-semibold text-slate-800">
-                          {enquiry.currency} {parseFloat(enquiry.down_payment_amount || "0").toLocaleString()}
+                          {formatBuyerMonetaryAmount(enquiry.down_payment_amount, enquiry.currency)}
                         </span>
                       </div>
                       <div>
@@ -990,9 +1031,13 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                       </span>
                     </div>
                     <div>
-                      <span className="text-slate-400 block">Annual Mileage</span>
+                      <span className="text-slate-400 block">Est. Annual Distance</span>
                       <span className="font-semibold text-slate-800">
-                        {enquiry.estimated_annual_mileage.toLocaleString()} mi/yr
+                        {formatAnnualDistance(
+                          enquiry.estimated_annual_mileage,
+                          enquiry.currency,
+                          enquiry.listing?.country || enquiry.country
+                        )}
                       </span>
                     </div>
                     <div>
@@ -1118,7 +1163,7 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                   <option value="">-- Choose from available marketplace vehicles --</option>
                   {availableVehicles.map((v) => (
                     <option key={v.id} value={v.id}>
-                      {v.title} ({(v.currency || "GBP").toUpperCase()} {parseFloat(String(v.price || "0")).toLocaleString()})
+                      {v.title} ({formatBuyerMonetaryAmount(v.price, v.currency)})
                     </option>
                   ))}
                 </select>
@@ -1131,7 +1176,7 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                   <p className="text-xs text-slate-600 mt-1.5 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">
                     Vehicle Price:{" "}
                     <strong className="text-slate-900">
-                      {finCurrency} ({finCurrencySymbol}) {finVehiclePrice.toLocaleString()}
+                      {formatBuyerMonetaryAmount(finVehiclePrice, finCurrency)} ({finCurrency})
                     </strong>
                   </p>
                 )}
@@ -1155,7 +1200,10 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                       id={`${finFormBaseId}-loan`}
                       name="requested_loan_amount"
                       type="number"
-                      step="0.01"
+                      step={(() => {
+                        const dec = getCurrencyDecimalPlaces(finCurrency);
+                        return dec === 0 ? "1" : dec === 3 ? "0.001" : "0.01";
+                      })()}
                       min="1"
                       inputMode="decimal"
                       value={finLoanAmount}
@@ -1193,7 +1241,10 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                       id={`${finFormBaseId}-downpayment`}
                       name="down_payment_amount"
                       type="number"
-                      step="0.01"
+                      step={(() => {
+                        const dec = getCurrencyDecimalPlaces(finCurrency);
+                        return dec === 0 ? "1" : dec === 3 ? "0.001" : "0.01";
+                      })()}
                       min="0"
                       inputMode="decimal"
                       value={finDownPayment}
@@ -1345,7 +1396,7 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                     required
                     aria-invalid={Boolean(finFieldErrors.buyer_phone)}
                     aria-describedby={finFieldErrors.buyer_phone ? `${finFormBaseId}-phone-error` : undefined}
-                    placeholder={finCurrency === "INR" ? "+91 98765 43210" : "+44 7123 456789"}
+                    placeholder={getRegionalPhonePlaceholder(finCurrency, selectedFinVehicle?.country)}
                     className={`w-full text-sm border rounded-xl px-3 py-2 text-slate-800 focus:ring-2 focus:ring-indigo-500 ${
                       finFieldErrors.buyer_phone ? "border-rose-400 bg-rose-50/40" : "border-slate-300"
                     }`}
@@ -1499,7 +1550,7 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Est. Annual Mileage
+                    Est. Annual Distance{insDistanceUnit ? ` (${insDistanceUnit}/yr)` : ""}
                   </label>
                   <input
                     type="number"
@@ -1565,7 +1616,7 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                     type="tel"
                     value={insPhone}
                     onChange={(e) => setInsPhone(e.target.value)}
-                    placeholder="+44 7123 456789"
+                    placeholder={getRegionalPhonePlaceholder(insCurrency, insCountry)}
                     className="w-full text-sm border border-slate-300 rounded-xl px-3 py-2 text-slate-800 focus:ring-2 focus:ring-cyan-500"
                   />
                 </div>
@@ -1732,10 +1783,11 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                   VIN: {selectedEnquiry.listing?.vin || "Not recorded"} | Reg: {selectedEnquiry.listing?.registration_number || "N/A"}
                 </p>
                 <p className="text-xs text-indigo-700 font-bold mt-1">
-                  Listing Price: {selectedEnquiry.currency}{" "}
-                  {parseFloat(
-                    String(selectedEnquiry.listing?.price || selectedEnquiry.listing?.asking_price || "0")
-                  ).toLocaleString()}
+                  Listing Price:{" "}
+                  {formatBuyerMonetaryAmount(
+                    selectedEnquiry.listing?.price || selectedEnquiry.listing?.asking_price,
+                    selectedEnquiry.currency
+                  )}
                 </p>
               </div>
             </div>
@@ -1749,13 +1801,13 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                   <div>
                     <span className="text-slate-400 block">Requested Loan</span>
                     <span className="font-bold text-indigo-700 text-sm">
-                      {selectedEnquiry.currency} {parseFloat(selectedEnquiry.requested_loan_amount || "0").toLocaleString()}
+                      {formatBuyerMonetaryAmount(selectedEnquiry.requested_loan_amount, selectedEnquiry.currency)}
                     </span>
                   </div>
                   <div>
                     <span className="text-slate-400 block">Down Payment</span>
                     <span className="font-semibold text-slate-800">
-                      {selectedEnquiry.currency} {parseFloat(selectedEnquiry.down_payment_amount || "0").toLocaleString()}
+                      {formatBuyerMonetaryAmount(selectedEnquiry.down_payment_amount, selectedEnquiry.currency)}
                     </span>
                   </div>
                   <div>
@@ -1799,7 +1851,11 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                   <div>
                     <span className="text-slate-400 block">Est. Annual Mileage</span>
                     <span className="font-semibold text-slate-800">
-                      {selectedEnquiry.estimated_annual_mileage.toLocaleString()} miles
+                      {formatAnnualDistance(
+                        selectedEnquiry.estimated_annual_mileage,
+                        selectedEnquiry.currency,
+                        selectedEnquiry.listing?.country
+                      )}
                     </span>
                   </div>
                   <div>
@@ -1835,7 +1891,10 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                     <div className="bg-white p-2 rounded-lg border border-emerald-100">
                       <span className="text-slate-400 block">Offered Loan</span>
                       <span className="font-bold text-slate-800">
-                        {selectedEnquiry.approved_quote.currency} {selectedEnquiry.approved_quote.offered_loan_amount}
+                        {formatBuyerMonetaryAmount(
+                          selectedEnquiry.approved_quote.offered_loan_amount,
+                          selectedEnquiry.approved_quote.currency
+                        )}
                       </span>
                     </div>
                   )}
@@ -1843,7 +1902,10 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                     <div className="bg-white p-2 rounded-lg border border-emerald-100">
                       <span className="text-slate-400 block">Monthly Instalment</span>
                       <span className="font-bold text-slate-800">
-                        {selectedEnquiry.approved_quote.currency} {selectedEnquiry.approved_quote.monthly_instalment}
+                        {formatBuyerMonetaryAmount(
+                          selectedEnquiry.approved_quote.monthly_instalment,
+                          selectedEnquiry.approved_quote.currency
+                        )}
                       </span>
                     </div>
                   )}
@@ -1863,7 +1925,10 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                     <div className="bg-white p-2 rounded-lg border border-emerald-100">
                       <span className="text-slate-400 block">Annual Premium</span>
                       <span className="font-bold text-slate-800">
-                        {selectedEnquiry.approved_quote.currency} {selectedEnquiry.approved_quote.annual_premium}
+                        {formatBuyerMonetaryAmount(
+                          selectedEnquiry.approved_quote.annual_premium,
+                          selectedEnquiry.approved_quote.currency
+                        )}
                       </span>
                     </div>
                   )}
@@ -1871,7 +1936,10 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                     <div className="bg-white p-2 rounded-lg border border-emerald-100">
                       <span className="text-slate-400 block">Monthly Premium</span>
                       <span className="font-bold text-slate-800">
-                        {selectedEnquiry.approved_quote.currency} {selectedEnquiry.approved_quote.monthly_premium}
+                        {formatBuyerMonetaryAmount(
+                          selectedEnquiry.approved_quote.monthly_premium,
+                          selectedEnquiry.approved_quote.currency
+                        )}
                       </span>
                     </div>
                   )}
@@ -1879,7 +1947,10 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                     <div className="bg-white p-2 rounded-lg border border-emerald-100">
                       <span className="text-slate-400 block">Policy Excess</span>
                       <span className="font-bold text-slate-800">
-                        {selectedEnquiry.approved_quote.currency} {selectedEnquiry.approved_quote.excess_amount}
+                        {formatBuyerMonetaryAmount(
+                          selectedEnquiry.approved_quote.excess_amount,
+                          selectedEnquiry.approved_quote.currency
+                        )}
                       </span>
                     </div>
                   )}
@@ -1895,7 +1966,35 @@ export default function BuyerFinanceInsuranceView({ onNavigateToBrowse }: BuyerF
                       <span className="font-bold text-slate-800 font-mono">{selectedEnquiry.approved_quote.external_reference}</span>
                     </div>
                   )}
+                  {selectedEnquiry.approved_quote.arrangement_fee && (
+                    <div className="bg-white p-2 rounded-lg border border-emerald-100">
+                      <span className="text-slate-400 block">Indicative Arrangement Fee</span>
+                      <span className="font-bold text-slate-800">
+                        {formatBuyerMonetaryAmount(
+                          selectedEnquiry.approved_quote.arrangement_fee,
+                          selectedEnquiry.approved_quote.currency
+                        )}
+                      </span>
+                    </div>
+                  )}
+                  {selectedEnquiry.approved_quote.total_payable && (
+                    <div className="bg-white p-2 rounded-lg border border-emerald-100">
+                      <span className="text-slate-400 block">Indicative Total Payable</span>
+                      <span className="font-bold text-slate-800">
+                        {formatBuyerMonetaryAmount(
+                          selectedEnquiry.approved_quote.total_payable,
+                          selectedEnquiry.approved_quote.currency
+                        )}
+                      </span>
+                    </div>
+                  )}
                 </div>
+                <p className="text-[11px] text-emerald-900/90 font-medium">
+                  {getFIQuoteTaxNote(
+                    selectedEnquiry.approved_quote.currency,
+                    selectedEnquiry.listing?.country || selectedEnquiry.country
+                  )}
+                </p>
                 {selectedEnquiry.approved_quote.conditions && (
                   <p className="text-xs text-emerald-900 bg-white/80 p-2.5 rounded-lg border border-emerald-100">
                     <strong>Conditions:</strong> {selectedEnquiry.approved_quote.conditions}

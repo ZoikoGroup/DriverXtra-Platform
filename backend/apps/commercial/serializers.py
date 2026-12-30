@@ -146,19 +146,51 @@ class CountryGateSerializer(serializers.ModelSerializer):
     is_open = serializers.BooleanField(read_only=True)
     is_regulated = serializers.BooleanField(read_only=True)
     allowed_next_statuses = serializers.SerializerMethodField()
+    readiness = serializers.SerializerMethodField()
 
     class Meta:
         model = CountryGate
         fields = [
             'id', 'country_code', 'vertical', 'capability', 'status', 'version', 'is_open', 'is_regulated',
-            'allowed_currencies', 'tax_schedule_reference', 'notes', 'allowed_next_statuses', 'created_at',
-            'updated_at',
+            'allowed_currencies', 'tax_schedule_reference', 'notes', 'allowed_next_statuses', 'readiness',
+            'created_at', 'updated_at',
         ]
         read_only_fields = fields
 
     def get_allowed_next_statuses(self, obj):
         from .services.gates import allowed_transitions
         return sorted(allowed_transitions(obj.status))
+
+    def get_readiness(self, obj):
+        from .services.gates import evaluate_country_gate_readiness
+
+        info = evaluate_country_gate_readiness(
+            obj.country_code,
+            vertical=obj.vertical,
+            capability=obj.capability,
+            allowed_currencies=obj.allowed_currencies,
+            tax_schedule_reference=obj.tax_schedule_reference,
+            require_gate_fields=True,
+        )
+        return {
+            'country_code': info['country_code'],
+            'currency': info['currency'],
+            'primary_provider': info['primary_provider'],
+            'provider_ready': info['provider_ready'],
+            'merchant_eligible': info['merchant_eligible'],
+            'tax_ready': info['tax_ready'],
+            'tax_configured': info['tax_configured'],
+            'payment_methods_configured': info['payment_methods_configured'],
+            'advertising_pricing_ready': info['advertising_pricing_ready'],
+            'advertising_tax_ready': info['advertising_tax_ready'],
+            'advertising_ready': info['advertising_ready'],
+            'can_enable': info['can_enable'] and not obj.is_regulated,
+            'blocking_reasons': (
+                ['Regulated finance/insurance gates cannot be enabled in R1.'] + info['blocking_reasons']
+                if obj.is_regulated
+                else info['blocking_reasons']
+            ),
+        }
 
 
 class CountryGateDetailSerializer(CountryGateSerializer):

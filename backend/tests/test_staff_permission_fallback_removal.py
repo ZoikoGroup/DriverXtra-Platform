@@ -128,6 +128,7 @@ def test_migration_graph_order():
     m16 = loader.disk_migrations[('identity', '0016_phase1_staff_rbac_permissions')]
     m17 = loader.disk_migrations[('identity', '0017_staffprofile_pending_totp_secret_and_more')]
     m18 = loader.disk_migrations[('identity', '0018_alter_userrole_role')]
+    m19 = loader.disk_migrations[('identity', '0019_user_ip_suggested_country_user_preferred_country_and_more')]
     assert ('identity', '0011_user_session_version') in m12.dependencies
     assert ('identity', '0012_assign_unassigned_staff_verification_officer') in m13.dependencies
     assert ('identity', '0013_staffprofile_staff_role_protect') in m14.dependencies
@@ -135,7 +136,10 @@ def test_migration_graph_order():
     assert ('identity', '0015_deliveryaddress') in m16.dependencies
     assert ('identity', '0016_phase1_staff_rbac_permissions') in m17.dependencies
     assert ('identity', '0017_staffprofile_pending_totp_secret_and_more') in m18.dependencies
-    assert loader.graph.leaf_nodes('identity') == [('identity', '0018_alter_userrole_role')]
+    assert ('identity', '0018_alter_userrole_role') in m19.dependencies
+    assert loader.graph.leaf_nodes('identity') == [
+        ('identity', '0019_user_ip_suggested_country_user_preferred_country_and_more')
+    ]
 
 
 @pytest.mark.django_db

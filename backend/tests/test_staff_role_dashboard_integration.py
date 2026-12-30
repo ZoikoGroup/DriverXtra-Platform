@@ -1,4 +1,5 @@
 import pytest
+from decimal import Decimal
 from rest_framework import status
 from django.utils import timezone
 from apps.identity.models import (
@@ -193,7 +194,7 @@ class TestStaffRoleDashboardContract:
             action_type="HIGH_VALUE_REFUND",
             target_type="Refund",
             target_id="REF-TEST-001",
-            amount=1500.00,
+            amount=Decimal("1500.00"),
             currency="GBP",
             reason="Customer high value cancellation",
             status=ApprovalStatusChoices.PENDING,

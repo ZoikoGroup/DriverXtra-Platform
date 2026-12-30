@@ -521,6 +521,7 @@ export interface AdminSellerDetailResponse {
     id: string;
     title: string;
     price: string;
+    currency?: string;
     status: string;
     year: number;
     created_at: string | null;
@@ -530,6 +531,7 @@ export interface AdminSellerDetailResponse {
     title: string;
     part_number: string;
     price: string;
+    currency?: string;
     stock_quantity: number;
     status: string;
     created_at: string | null;
@@ -595,6 +597,7 @@ export interface AdminWorkshopDetailResponse {
     state_province: string;
     postal_code: string;
     country: string;
+    currency?: string;
     bay_capacity: number;
     is_accepting_bookings: boolean;
     is_verified: boolean;
@@ -620,6 +623,7 @@ export interface AdminWorkshopDetailResponse {
     id: string;
     name: string;
     price: string;
+    currency?: string;
     estimated_duration_minutes: number;
     is_active: boolean;
   }[];
@@ -637,6 +641,7 @@ export interface AdminWorkshopDetailResponse {
     work_order_number: string;
     status: string;
     total_amount: string;
+    currency?: string;
     created_at: string | null;
   }[];
   metrics: {
@@ -775,6 +780,10 @@ export interface BackendOrganisationSummary {
   organisation_name: string;
   organisation_slug: string;
   organisation_type: string;
+  country?: string;
+  jurisdiction?: string;
+  default_currency?: string;
+  default_odometer_unit?: string;
   role: string;
   joined_at: string;
 }
@@ -797,6 +806,9 @@ export interface BackendUserProfile {
   is_staff: boolean;
   is_superuser: boolean;
   organisations: BackendOrganisationSummary[];
+  preferred_country?: string;
+  preferred_currency?: string;
+  ip_suggested_country?: string;
   date_joined: string;
   created_at: string;
   updated_at: string;
@@ -1526,6 +1538,8 @@ export const api = {
       first_name?: string;
       last_name?: string;
       phone_number?: string;
+      preferred_country?: string;
+      preferred_currency?: string;
     }): Promise<BackendUserProfile> {
       return apiRequest<BackendUserProfile>("/users/me/", {
         method: "PATCH",
@@ -1961,17 +1975,23 @@ export const api = {
       return Array.isArray(res) ? res : res.results || [];
     },
 
-    async getVehicle(id: string): Promise<MarketplaceVehicleListing> {
-      return apiRequest<MarketplaceVehicleListing>(`/marketplace/browse/vehicles/${id}/`, {
+    async getVehicle(id: string, params?: { presentment_country?: string }): Promise<MarketplaceVehicleListing> {
+      const qs = params?.presentment_country
+        ? `?presentment_country=${encodeURIComponent(params.presentment_country)}`
+        : "";
+      return apiRequest<MarketplaceVehicleListing>(`/marketplace/browse/vehicles/${id}/${qs}`, {
         method: "GET",
         requiresAuth: false,
       });
     },
 
     // Buyer Saved Favourites
-    async listFavourites(): Promise<BuyerFavouriteVehicle[]> {
+    async listFavourites(params?: { presentment_country?: string }): Promise<BuyerFavouriteVehicle[]> {
+      const qs = params?.presentment_country
+        ? `?presentment_country=${encodeURIComponent(params.presentment_country)}`
+        : "";
       const res = await apiRequest<BuyerFavouriteVehicle[] | { results: BuyerFavouriteVehicle[] }>(
-        "/marketplace/favourites/",
+        `/marketplace/favourites/${qs}`,
         { method: "GET", requiresAuth: true }
       );
       return Array.isArray(res) ? res : res.results || [];
@@ -1993,9 +2013,12 @@ export const api = {
     },
 
     // Buyer Saved Part Favourites
-    async listPartFavourites(): Promise<BuyerFavouritePart[]> {
+    async listPartFavourites(params?: { presentment_country?: string }): Promise<BuyerFavouritePart[]> {
+      const qs = params?.presentment_country
+        ? `?presentment_country=${encodeURIComponent(params.presentment_country)}`
+        : "";
       const res = await apiRequest<BuyerFavouritePart[] | { results: BuyerFavouritePart[] }>(
-        "/marketplace/favourites/parts/",
+        `/marketplace/favourites/parts/${qs}`,
         { method: "GET", requiresAuth: true }
       );
       return Array.isArray(res) ? res : res.results || [];
@@ -2512,9 +2535,15 @@ export const api = {
       return Array.isArray(res) ? res : res.results || [];
     },
 
-    async getCataloguePartOffers(cataloguePartId: string): Promise<CataloguePartOffer[]> {
+    async getCataloguePartOffers(
+      cataloguePartId: string,
+      params?: { presentment_country?: string }
+    ): Promise<CataloguePartOffer[]> {
+      const qs = params?.presentment_country
+        ? `?presentment_country=${encodeURIComponent(params.presentment_country)}`
+        : "";
       const res = await apiRequest<CataloguePartOffer[] | { results: CataloguePartOffer[] }>(
-        `/marketplace/browse/parts/catalogue/${cataloguePartId}/offers/`,
+        `/marketplace/browse/parts/catalogue/${cataloguePartId}/offers/${qs}`,
         { method: "GET", requiresAuth: false }
       );
       return Array.isArray(res) ? res : res.results || [];
@@ -3702,8 +3731,16 @@ export const api = {
       });
     },
 
-    async downloadBulkUploadTemplate(uploadType: "vehicles" | "spare_parts" | string): Promise<Blob> {
-      return apiRequestBlob(`/marketplace/bulk-upload/templates/${uploadType}/`, {
+    async downloadBulkUploadTemplate(
+      uploadType: "vehicles" | "spare_parts" | string,
+      params?: { organisation_id?: string; country?: string }
+    ): Promise<Blob> {
+      const query = new URLSearchParams();
+      if (params?.organisation_id) query.set("organisation_id", params.organisation_id);
+      if (params?.country) query.set("country", params.country);
+      const qs = query.toString();
+      const suffix = qs ? `?${qs}` : "";
+      return apiRequestBlob(`/marketplace/bulk-upload/templates/${uploadType}/${suffix}`, {
         method: "GET",
         requiresAuth: true,
       });
@@ -3877,8 +3914,19 @@ export const api = {
       });
     },
 
-    async getSponsoredFeed(type: "VEHICLES" | "SPARE_PARTS", country: string = "GB", limit: number = 2): Promise<SponsoredFeedItem[]> {
-      const query = new URLSearchParams({ type, country, limit: String(limit) });
+    async getSponsoredFeed(
+      type: "VEHICLES" | "SPARE_PARTS",
+      country?: string | null,
+      limit: number = 2,
+      presentmentCountry?: string | null
+    ): Promise<SponsoredFeedItem[]> {
+      const query = new URLSearchParams({ type, limit: String(limit) });
+      if (country && country.trim()) {
+        query.set("country", country.trim());
+      }
+      if (presentmentCountry && presentmentCountry.trim()) {
+        query.set("presentment_country", presentmentCountry.trim());
+      }
       return apiRequest<SponsoredFeedItem[]>(`/marketplace/advertising/sponsored-feed/?${query.toString()}`, {
         method: "GET",
       });
@@ -4575,11 +4623,19 @@ export const api = {
   },
 
   workshops: {
-    async list(params?: { city?: string; q?: string; accepting_only?: boolean }): Promise<{ results: WorkshopProfilePublic[]; count: number }> {
+    async list(params?: {
+      city?: string;
+      q?: string;
+      accepting_only?: boolean;
+      country?: string;
+      presentment_country?: string;
+    }): Promise<{ results: WorkshopProfilePublic[]; count: number }> {
       const query = new URLSearchParams();
       if (params?.city) query.set("city", params.city);
       if (params?.q) query.set("q", params.q);
       if (params?.accepting_only) query.set("accepting_only", "true");
+      if (params?.country) query.set("country", params.country);
+      if (params?.presentment_country) query.set("presentment_country", params.presentment_country);
       const qs = query.toString();
       const res = await apiRequest<{ results: WorkshopProfilePublic[]; count: number } | WorkshopProfilePublic[]>(`/workshops/${qs ? `?${qs}` : ""}`, {
         method: "GET",
@@ -4591,8 +4647,11 @@ export const api = {
       return res;
     },
 
-    async get(idOrSlug: string): Promise<WorkshopProfilePublic> {
-      return apiRequest<WorkshopProfilePublic>(`/workshops/${idOrSlug}/`, {
+    async get(idOrSlug: string, params?: { presentment_country?: string }): Promise<WorkshopProfilePublic> {
+      const qs = params?.presentment_country
+        ? `?presentment_country=${encodeURIComponent(params.presentment_country)}`
+        : "";
+      return apiRequest<WorkshopProfilePublic>(`/workshops/${idOrSlug}/${qs}`, {
         method: "GET",
         requiresAuth: false,
       });
@@ -5100,22 +5159,25 @@ export const api = {
         if (params?.status && params.status !== "ALL") query.set("status", params.status);
         if (params?.q) query.set("q", params.q);
         const qs = query.toString();
-        return apiRequest<WorkshopInvoicesResponse>(
+        const raw = await apiRequest<RawWorkshopInvoicesResponse>(
           `/workshops/manage/invoices/${qs ? `?${qs}` : ""}`,
           { method: "GET", requiresAuth: true }
         );
+        return normalizeWorkshopInvoicesResponse(raw);
       },
       async getWorkOrderDetail(workOrderId: string): Promise<WorkOrderSettlementDetail> {
-        return apiRequest<WorkOrderSettlementDetail>(
+        const raw = await apiRequest<RawWorkOrderSettlementDetail>(
           `/workshops/work-orders/${workOrderId}/settle/`,
           { method: "GET", requiresAuth: true }
         );
+        return normalizeWorkOrderSettlementDetail(raw);
       },
       async getWorkOrderInvoice(workOrderId: string): Promise<WorkOrderInvoice> {
-        return apiRequest<WorkOrderInvoice>(
+        const raw = await apiRequest<RawWorkOrderInvoice>(
           `/workshops/work-orders/${workOrderId}/invoice/`,
           { method: "GET", requiresAuth: true }
         );
+        return normalizeWorkOrderInvoice(raw);
       },
     },
 
@@ -5276,10 +5338,11 @@ export const api = {
     },
 
     async getWorkOrderSettlement(workOrderId: string): Promise<WorkOrderSettlementDetail> {
-      return apiRequest<WorkOrderSettlementDetail>(`/workshops/work-orders/${workOrderId}/settle/`, {
+      const raw = await apiRequest<RawWorkOrderSettlementDetail>(`/workshops/work-orders/${workOrderId}/settle/`, {
         method: "GET",
         requiresAuth: true,
       });
+      return normalizeWorkOrderSettlementDetail(raw);
     },
 
     async createWorkOrderSettlementSession(
@@ -5305,10 +5368,11 @@ export const api = {
     },
 
     async getWorkOrderInvoice(workOrderId: string): Promise<WorkOrderInvoice> {
-      return apiRequest<WorkOrderInvoice>(`/workshops/work-orders/${workOrderId}/invoice/`, {
+      const raw = await apiRequest<RawWorkOrderInvoice>(`/workshops/work-orders/${workOrderId}/invoice/`, {
         method: "GET",
         requiresAuth: true,
       });
+      return normalizeWorkOrderInvoice(raw);
     },
 
     messaging: {
@@ -6059,7 +6123,275 @@ export const api = {
       },
     },
   },
+  regions: {
+    async getConfig(): Promise<{
+      supported_countries: Array<{
+        country_code: string;
+        name?: string;
+        country_name?: string;
+        default_currency: string;
+        currency_symbol?: string;
+        currency_exponent?: number;
+        currency_minor_exponent?: number;
+        default_odometer_unit?: string;
+        odometer_unit?: string;
+        checkout_enabled?: boolean;
+        checkout_supported?: boolean;
+        tax_ready?: boolean;
+        provider_ready?: boolean;
+        is_initial_priority?: boolean;
+        payment_config?: {
+          primary_provider?: string;
+          supported_currencies?: string[];
+          domestic_methods?: string[];
+          merchant_eligible?: boolean;
+        };
+        tax_config?: Record<string, unknown>;
+      }>;
+      priority_countries?: Array<{
+        country_code: string;
+        name?: string;
+        country_name?: string;
+        default_currency: string;
+        currency_symbol?: string;
+        currency_exponent?: number;
+        default_odometer_unit?: string;
+        checkout_enabled?: boolean;
+        tax_ready?: boolean;
+        provider_ready?: boolean;
+        payment_config?: {
+          primary_provider?: string;
+          supported_currencies?: string[];
+          domestic_methods?: string[];
+          merchant_eligible?: boolean;
+        };
+      }>;
+      global_countries?: Array<{
+        country_code: string;
+        name?: string;
+        country_name?: string;
+        default_currency: string;
+        currency_symbol?: string;
+        currency_exponent?: number;
+        default_odometer_unit?: string;
+        checkout_enabled?: boolean;
+        tax_ready?: boolean;
+        provider_ready?: boolean;
+        payment_config?: {
+          primary_provider?: string;
+          supported_currencies?: string[];
+          domestic_methods?: string[];
+          merchant_eligible?: boolean;
+        };
+      }>;
+      exchange_rates?: Record<string, Record<string, string>>;
+    }> {
+      return apiRequest("/regions/", {
+        method: "GET",
+        requiresAuth: false,
+      });
+    },
+    async detect(): Promise<{
+      suggested_country: string | null;
+      suggested_currency: string | null;
+      detection_source: string;
+      ip_suggested_country?: string | null;
+      preferred_country?: string | null;
+      preferred_currency?: string | null;
+      resolved_country?: string | null;
+      resolved_currency?: string | null;
+      currency_exponent?: number | null;
+      checkout_enabled?: boolean;
+    }> {
+      return apiRequest("/regions/detect/", {
+        method: "GET",
+        requiresAuth: false,
+      });
+    },
+    async getAdminReadiness(): Promise<AdminRegionalReadinessResponse> {
+      return apiRequest<AdminRegionalReadinessResponse>("/regions/admin/readiness/", {
+        method: "GET",
+      });
+    },
+  },
+  searchV1: {
+    async query(payload: {
+      query: string;
+      market_id?: string;
+      presentment_country?: string;
+      currency?: string;
+      category?: string;
+      location?: { city?: string; postcode?: string; geohash?: string; radius_km?: number };
+      filters?: Record<string, unknown>;
+      sort?: "relevance" | "price_asc" | "price_desc" | "newest";
+      page?: number;
+      page_size?: number;
+      include_sponsored?: boolean;
+      request_external_sourcing?: boolean;
+    }): Promise<SearchV1QueryResponse> {
+      const origin = getBackendOrigin();
+      return apiRequest<SearchV1QueryResponse>(`${origin}/api/search/v1/query`, {
+        method: "POST",
+        requiresAuth: false,
+        body: JSON.stringify(payload),
+      });
+    },
+    async createSourcingRequest(payload: {
+      query: string;
+      category?: string;
+      market_id?: string;
+      search_id?: string;
+      customer_consent_external_sourcing: boolean;
+      idempotency_key?: string;
+    }): Promise<SearchV1SourcingStatus> {
+      const origin = getBackendOrigin();
+      return apiRequest<SearchV1SourcingStatus>(`${origin}/api/search/v1/sourcing-requests`, {
+        method: "POST",
+        requiresAuth: false,
+        body: JSON.stringify(payload),
+      });
+    },
+    async getSourcingRequest(requestId: string, accessToken?: string): Promise<SearchV1SourcingStatus> {
+      const origin = getBackendOrigin();
+      return apiRequest<SearchV1SourcingStatus>(`${origin}/api/search/v1/sourcing-requests/${requestId}/`, {
+        method: "GET",
+        requiresAuth: false,
+        ...(accessToken ? { headers: { "X-Sourcing-Token": accessToken } } : {}),
+      });
+    },
+    async optOutSourcingRequest(requestId: string, accessToken?: string): Promise<SearchV1SourcingStatus> {
+      const origin = getBackendOrigin();
+      return apiRequest<SearchV1SourcingStatus>(`${origin}/api/search/v1/sourcing-requests/${requestId}/opt-out/`, {
+        method: "POST",
+        requiresAuth: false,
+        ...(accessToken ? { headers: { "X-Sourcing-Token": accessToken } } : {}),
+        body: JSON.stringify({}),
+      });
+    },
+    async createConsentReceipt(payload: {
+      sourcing_request_id?: string;
+      named_recipient_type: string;
+      named_recipient_id: string;
+      named_recipient_name: string;
+      information_categories: string[];
+      purpose: string;
+      commercial_relationship: string;
+      policy_version?: string;
+      granted: boolean;
+    }): Promise<{ consent_receipt_id: string; granted: boolean; receipt_hash: string }> {
+      const origin = getBackendOrigin();
+      return apiRequest(`${origin}/api/referrals/v1/consents`, {
+        method: "POST",
+        requiresAuth: false,
+        body: JSON.stringify(payload),
+      });
+    },
+    async createReferralIntent(payload: {
+      partner_agreement_id: string;
+      transaction_mode: "T1" | "T2" | "T3" | "T4";
+      market_country: string;
+      search_id?: string;
+      partner_offer_id?: string;
+      consent_receipt_id?: string;
+      lead_payload_summary?: Record<string, unknown>;
+    }): Promise<{ attribution_id: string; hmac_signature: string; transaction_mode: string; lead_delivery_status: string }> {
+      const origin = getBackendOrigin();
+      return apiRequest(`${origin}/api/referrals/v1/intents`, {
+        method: "POST",
+        requiresAuth: false,
+        body: JSON.stringify(payload),
+      });
+    },
+  },
 };
+
+export interface PartPresentmentSummary {
+  presentment_country: string;
+  presentment_currency: string;
+  presentment_price: string | null;
+  presentment_total_price: string | null;
+  presentment_tax_amount: string | null;
+  presentment_tax_scheme: string;
+  presentment_tax_rate: string | null;
+  presentment_is_converted: boolean;
+  presentment_source_currency: string | null;
+  presentment_source_price?: string | null;
+  exchange_rate?: string | null;
+  cross_border_purchasable: boolean;
+}
+
+export interface SearchV1ResultItem {
+  result_type: "SPARE_PART" | "VEHICLE" | "WORKSHOP" | "PARTNER_OFFER" | "FINANCE_INSURANCE_PARTNER" | "FLEET_B2B_VEHICLE";
+  listing_id: string;
+  id: string;
+  title: string;
+  brand?: string;
+  mpn?: string;
+  masked_vin?: string | null;
+  masked_registration?: string | null;
+  price?: string | null;
+  total_price?: string | null;
+  presentment?: PartPresentmentSummary | null;
+  currency?: string | null;
+  country?: string | null;
+  odometer_unit?: string | null;
+  mileage?: number | null;
+  city?: string | null;
+  location_city?: string | null;
+  availability_status: string;
+  availability_confirmed: boolean;
+  availability_note?: string | null;
+  transaction_mode?: "T1" | "T2" | "T3" | "T4" | "T5";
+  external_checkout_url?: string;
+  fitment?: { status: string; qualifications?: string; warning?: string } | null;
+  seller: { seller_type: string; display_name: string; organisation_id: string | null; is_verified: boolean };
+  seller_verified: boolean;
+  source_type: string;
+  source_label: string;
+  is_sponsored: boolean;
+  organic_score: number | null;
+  ranking_explanation: { factors: string[]; commission_weight: number };
+}
+
+export interface SearchV1SourcingStatus {
+  sourcing_request_id: string;
+  access_token?: string;
+  status: string;
+  category: string;
+  market_country: string;
+  opted_out: boolean;
+  retry_after_seconds: number;
+  blocked_reason: string | null;
+  candidates_identified_count: number;
+  customer_message: string;
+}
+
+export interface SearchV1QueryResponse {
+  search_id: string;
+  stage: "INTERNAL_COMPLETE" | "EXTERNAL_PENDING" | "DEGRADED";
+  degraded?: boolean;
+  degraded_reason?: string;
+  customer_message?: string;
+  results: SearchV1ResultItem[];
+  sponsored: SearchV1ResultItem[];
+  coverage: {
+    status: "SUFFICIENT" | "INSUFFICIENT";
+    threshold_version: string;
+    required_count: number;
+    viable_count: number;
+    total_eligible_count: number;
+    reason_codes: string[];
+    customer_message: string | null;
+  };
+  external_discovery: {
+    invoked: boolean;
+    permitted: boolean;
+    sourcing_request_id?: string;
+    retry_after_seconds?: number;
+    reason?: string;
+  };
+  policy_version: string;
+}
 
 function commercialQuery(params?: Record<string, string>): string {
   if (!params) return "";
@@ -6486,6 +6818,8 @@ export interface GarageVehicle {
   color?: string;
   current_odometer?: number;
   odometer_unit: string;
+  country?: string;
+  currency?: string;
   mot_status: string;
   mot_expiry_date?: string | null;
   mot_data_source?: string;
@@ -6617,7 +6951,10 @@ export interface MarketplaceVehicleListing {
   body_type?: string;
   price: string | number;
   currency: string;
+  country?: string | null;
+  odometer_unit?: string | null;
   quoted_price?: string;
+  presentment?: PartPresentmentSummary | null;
   condition: string;
   description?: string;
   primary_image_url?: string;
@@ -6686,11 +7023,28 @@ export interface BuyerPartFitment {
 }
 
 export interface TaxBreakdown {
+  tax_scheme?: "GST" | "VAT" | string;
   price_before_gst: string | number;
+  price_before_tax?: string | number;
   gst_rate: string | number;
+  vat_rate?: string | number;
   gst_amount: string | number;
+  vat_amount?: string | number;
   total_price: string | number;
-  tax_type?: "INTRA_STATE" | "INTER_STATE" | "NONE";
+  tax_type?:
+  | "INTRA_STATE"
+  | "INTER_STATE"
+  | "NONE"
+  | "UK_VAT"
+  | "ZERO_RATED"
+  | "OUTSIDE_SCOPE"
+  | "UNREGISTERED"
+  | "BLOCKED"
+  | string;
+  document_type?: string;
+  statutory_category?: string;
+  can_collect_tax?: boolean;
+  requires_tax_review?: boolean;
   is_interstate?: boolean;
   place_of_supply?: string;
   seller_state?: string;
@@ -6993,6 +7347,7 @@ export interface PaymentMethodOption {
   // ENG-01: machine-readable reason when unavailable (e.g. MARKET_NOT_SPECIFIED, CURRENCY_NOT_SUPPORTED)
   reason_code?: string | null;
   description: string;
+  methods_info?: Record<string, unknown>;
 }
 
 export interface AvailablePaymentMethodsResponse {
@@ -7023,6 +7378,10 @@ export interface PaymentSessionResponse {
   checkout_url?: string;
   url?: string;
   session_id?: string;
+  amount_minor?: number;
+  is_available?: boolean;
+  is_test_mode?: boolean;
+  error?: string;
 }
 
 export interface PaymentVerifyPayload {
@@ -7107,6 +7466,7 @@ export interface MarketplacePartListing {
     deviation?: string | number | null;
   };
   currency: string;
+  country?: string | null;
   quoted_price?: string;
   stock_quantity: number;
   low_stock_threshold?: number;
@@ -7121,6 +7481,7 @@ export interface MarketplacePartListing {
   gst_amount?: string | number;
   total_price?: string | number;
   tax_breakdown?: TaxBreakdown;
+  presentment?: PartPresentmentSummary | null;
 
   // Ratings & Reputation
   rating?: number;
@@ -7188,6 +7549,9 @@ export interface PaginatedPartListResponse {
 
 export interface BrowsePartsParams {
   search?: string;
+  country?: string;
+  presentment_country?: string;
+  currency?: string;
   category_id?: string;
   brand?: string;
   mpn?: string;
@@ -7315,6 +7679,7 @@ export interface CataloguePartOffer {
   gst_amount?: string | number;
   total_price?: string | number;
   tax_breakdown?: TaxBreakdown;
+  presentment?: PartPresentmentSummary | null;
   created_at: string;
 }
 
@@ -7352,6 +7717,7 @@ export interface VehicleEnquiry {
     quoted_price?: string;
     primary_image_url?: string;
     location_city?: string;
+    country?: string | null;
     status?: string;
   };
   buyer: string;
@@ -7745,6 +8111,7 @@ export interface PlatformReturnRequest {
   requested_quantity: number;
   refund_amount?: string | number;
   return_tracking_number?: string;
+  currency?: string;
   order_currency?: string;
   items?: Array<{
     id?: string;
@@ -8187,6 +8554,7 @@ export interface WorkshopServiceItem {
   base_price: string;
   currency: string;
   quoted_price?: string;
+  presentment?: PartPresentmentSummary | null;
   is_price_variable: boolean;
   is_active: boolean;
 }
@@ -8196,6 +8564,9 @@ export interface WorkshopProfilePublic {
   organisation_id: string;
   organisation_name: string;
   organisation_slug: string;
+  organisation_country?: string | null;
+  organisation_currency?: string | null;
+  default_odometer_unit?: string | null;
   business_name: string;
   display_name: string;
   slug: string;
@@ -8212,6 +8583,7 @@ export interface WorkshopProfilePublic {
   longitude?: string | null;
   currency: string;
   quoted_price?: string;
+  presentment?: PartPresentmentSummary | null;
   bay_capacity: number;
   is_accepting_bookings: boolean;
   is_verified: boolean;
@@ -8370,14 +8742,14 @@ export interface WorkOrderPaymentItem {
   amount: string;
   currency: string;
   status:
-    | "INITIATED"
-    | "PENDING"
-    | "PROCESSING"
-    | "VERIFIED"
-    | "SUCCESS"
-    | "FAILED"
-    | "REFUNDED"
-    | "CANCELLED";
+  | "INITIATED"
+  | "PENDING"
+  | "PROCESSING"
+  | "VERIFIED"
+  | "SUCCESS"
+  | "FAILED"
+  | "REFUNDED"
+  | "CANCELLED";
   status_display?: string;
   paid_at?: string | null;
   refund_status?: string | null;
@@ -8388,21 +8760,57 @@ export interface WorkOrderPaymentItem {
 export interface WorkOrderSettlementDetail {
   work_order_id: string;
   work_order_number: string;
-  workshop_id: string;
+  workshop_id?: string;
   workshop_name: string;
   currency: string;
   status: string;
-  settlement_status: "UNSETTLED" | "PARTIALLY_SETTLED" | "SETTLED" | "REFUNDED";
+  settlement_status:
+  | "UNSETTLED"
+  | "UNPAID"
+  | "PARTIALLY_SETTLED"
+  | "PARTIALLY_PAID"
+  | "SETTLED"
+  | "FULLY_PAID"
+  | "REFUNDED"
+  | string;
   original_quotation_amount: string;
   approved_change_orders_amount: string;
   authorized_total_amount: string;
+  deposit_paid_amount: string;
+  balance_paid_amount: string;
+  total_paid_amount: string;
   verified_deposit_amount: string;
   verified_balance_paid_amount: string;
   total_amount_paid: string;
   outstanding_balance: string;
   is_fully_settled: boolean;
   payments: WorkOrderPaymentItem[];
-  has_pending_change_orders: boolean;
+  invoice?: WorkOrderInvoice | null;
+  has_pending_change_orders?: boolean;
+}
+
+export interface RawWorkOrderSettlementDetail {
+  work_order_id?: string;
+  work_order_number?: string;
+  workshop_id?: string;
+  workshop_name?: string;
+  currency?: string;
+  status?: string;
+  settlement_status?: string;
+  original_quotation_amount?: string;
+  approved_change_orders_amount?: string;
+  authorized_total_amount?: string;
+  deposit_paid_amount?: string;
+  balance_paid_amount?: string;
+  total_paid_amount?: string;
+  verified_deposit_amount?: string;
+  verified_balance_paid_amount?: string;
+  total_amount_paid?: string;
+  outstanding_balance?: string;
+  is_fully_settled?: boolean;
+  payments?: Array<Partial<WorkOrderPaymentItem> & { provider?: string }>;
+  invoice?: RawWorkOrderInvoice | null;
+  has_pending_change_orders?: boolean;
 }
 
 export interface WorkOrderSettlementSessionPayload {
@@ -8468,13 +8876,13 @@ export interface WorkOrderSettlementVerifyResponse {
   amount_paid?: string;
   currency?: string;
   settlement_status:
-    | "UNSETTLED"
-    | "UNPAID"
-    | "PARTIALLY_SETTLED"
-    | "PARTIALLY_PAID"
-    | "SETTLED"
-    | "FULLY_PAID"
-    | "REFUNDED";
+  | "UNSETTLED"
+  | "UNPAID"
+  | "PARTIALLY_SETTLED"
+  | "PARTIALLY_PAID"
+  | "SETTLED"
+  | "FULLY_PAID"
+  | "REFUNDED";
   outstanding_balance: string;
   is_fully_settled: boolean;
   invoice_number?: string | null;
@@ -8485,20 +8893,61 @@ export interface WorkOrderSettlementVerifyResponse {
 export interface WorkOrderInvoiceLineItem {
   id?: string;
   type?: string;
+  item_type?: string;
+  source?: string;
   description: string;
   part_number?: string;
-  quantity: number;
+  quantity: number | string;
   unit_price: string;
   line_total: string;
+}
+
+export interface NestedInvoiceDataSnapshot {
+  workshop?: {
+    name?: string;
+    city?: string;
+    country?: string;
+    address?: string;
+    contact_email?: string;
+    contact_phone?: string;
+    tax_number?: string;
+    can_collect_tax?: boolean;
+  };
+  customer?: {
+    name?: string;
+    email?: string;
+    phone?: string;
+  };
+  vehicle?: {
+    make?: string;
+    model?: string;
+    year?: number | string | null;
+    registration_plate?: string;
+    vin?: string;
+  };
+  work_order_id?: string;
+  work_order_number?: string;
+  booking_number?: string;
+  line_items?: WorkOrderInvoiceLineItem[];
+  payment_history?: Array<Record<string, unknown>>;
+}
+
+export interface RawWorkOrderInvoice extends Partial<WorkOrderInvoice> {
+  work_order_id?: string;
+  total_paid_amount?: string;
+  outstanding_balance?: string;
+  invoice_data?: NestedInvoiceDataSnapshot | Record<string, unknown>;
 }
 
 export interface WorkOrderInvoice {
   id: string;
   invoice_number: string;
   work_order: string;
+  work_order_id?: string;
   work_order_number: string;
   booking_number: string;
   workshop_name: string;
+  workshop_country?: string | null;
   workshop_address?: string;
   workshop_city?: string;
   workshop_phone?: string;
@@ -8515,13 +8964,126 @@ export interface WorkOrderInvoice {
   total_amount: string;
   deposit_paid_amount: string;
   balance_paid_amount: string;
+  total_paid_amount?: string;
   amount_due: string;
-  status: "DRAFT" | "ISSUED" | "PAID" | "VOID" | "REFUNDED";
+  outstanding_balance?: string;
+  status: "DRAFT" | "ISSUED" | "PAID" | "VOID" | "REFUNDED" | string;
   issued_at: string;
   paid_at?: string | null;
   line_items_snapshot: WorkOrderInvoiceLineItem[];
+  invoice_data?: NestedInvoiceDataSnapshot;
   tax_breakdown?: Record<string, unknown>;
   created_at: string;
+}
+
+export function normalizeWorkOrderPaymentItem(
+  raw: Partial<WorkOrderPaymentItem> & { provider?: string }
+): WorkOrderPaymentItem {
+  const resolvedProvider = (raw.payment_provider || raw.provider) as WorkOrderPaymentItem["payment_provider"];
+  return {
+    id: raw.id || "",
+    payment_number: raw.payment_number || "",
+    payment_type: raw.payment_type || "BALANCE",
+    payment_type_display: raw.payment_type_display,
+    amount: raw.amount || "0.00",
+    currency: raw.currency || "",
+    payment_provider: resolvedProvider,
+    provider_order_id: raw.provider_order_id || "",
+    provider_payment_id: raw.provider_payment_id || "",
+    status: (raw.status || "PENDING") as WorkOrderPaymentItem["status"],
+    status_display: raw.status_display,
+    paid_at: raw.paid_at ?? null,
+    refund_status: raw.refund_status ?? null,
+    refunded_amount: raw.refunded_amount,
+    created_at: raw.created_at,
+  };
+}
+
+export function normalizeWorkOrderInvoice(raw: RawWorkOrderInvoice): WorkOrderInvoice {
+  const invData = (raw.invoice_data || {}) as NestedInvoiceDataSnapshot;
+  const rawItems = raw.line_items_snapshot || invData.line_items || [];
+  const normalizedItems: WorkOrderInvoiceLineItem[] = rawItems.map((item) => ({
+    ...item,
+    type: item.type || item.item_type || "SERVICE",
+    unit_price: String(item.unit_price ?? "0.00"),
+    line_total: String(item.line_total ?? "0.00"),
+  }));
+  const depositPaid = String(raw.deposit_paid_amount ?? "0.00");
+  const balancePaid = String(raw.balance_paid_amount ?? "0.00");
+  const amountDue = String(raw.amount_due ?? raw.outstanding_balance ?? "0.00");
+  const workOrderId = String(raw.work_order || raw.work_order_id || invData.work_order_id || raw.id || "");
+
+  return {
+    id: raw.id || "",
+    invoice_number: raw.invoice_number || "",
+    work_order: workOrderId,
+    work_order_id: workOrderId,
+    work_order_number: raw.work_order_number || invData.work_order_number || "",
+    booking_number: raw.booking_number || invData.booking_number || "",
+    workshop_name: raw.workshop_name || invData.workshop?.name || "Workshop Services",
+    workshop_address: raw.workshop_address || invData.workshop?.address || "",
+    workshop_city: raw.workshop_city || invData.workshop?.city || "",
+    workshop_phone: raw.workshop_phone || invData.workshop?.contact_phone || "",
+    workshop_email: raw.workshop_email || invData.workshop?.contact_email || "",
+    workshop_tax_number: raw.workshop_tax_number || invData.workshop?.tax_number || "",
+    customer_name: raw.customer_name || invData.customer?.name || "Valued Customer",
+    customer_email: raw.customer_email || invData.customer?.email || "",
+    customer_phone: raw.customer_phone || invData.customer?.phone || "",
+    currency: raw.currency || "",
+    subtotal_amount: String(raw.subtotal_amount ?? "0.00"),
+    tax_rate_percent: String(raw.tax_rate_percent ?? "0.00"),
+    tax_amount: String(raw.tax_amount ?? "0.00"),
+    discount_amount: String(raw.discount_amount ?? "0.00"),
+    total_amount: String(raw.total_amount ?? "0.00"),
+    deposit_paid_amount: depositPaid,
+    balance_paid_amount: balancePaid,
+    total_paid_amount: String(raw.total_paid_amount ?? "0.00"),
+    amount_due: amountDue,
+    outstanding_balance: amountDue,
+    status: raw.status || "ISSUED",
+    issued_at: raw.issued_at || raw.created_at || "",
+    paid_at: raw.paid_at ?? null,
+    line_items_snapshot: normalizedItems,
+    invoice_data: invData,
+    tax_breakdown: raw.tax_breakdown,
+    created_at: raw.created_at || raw.issued_at || "",
+  };
+}
+
+export function normalizeWorkOrderSettlementDetail(
+  raw: RawWorkOrderSettlementDetail
+): WorkOrderSettlementDetail {
+  const normalizedInvoice = raw.invoice ? normalizeWorkOrderInvoice(raw.invoice) : null;
+  const depositPaid = String(raw.deposit_paid_amount ?? raw.verified_deposit_amount ?? "0.00");
+  const balancePaid = String(raw.balance_paid_amount ?? raw.verified_balance_paid_amount ?? "0.00");
+  const totalPaid = String(raw.total_paid_amount ?? raw.total_amount_paid ?? "0.00");
+
+  return {
+    work_order_id: raw.work_order_id || "",
+    work_order_number: raw.work_order_number || normalizedInvoice?.work_order_number || "",
+    workshop_id: raw.workshop_id,
+    workshop_name:
+      raw.workshop_name ||
+      normalizedInvoice?.workshop_name ||
+      "Workshop Services",
+    currency: raw.currency || normalizedInvoice?.currency || "",
+    status: raw.status || "",
+    settlement_status: raw.settlement_status || (raw.is_fully_settled ? "FULLY_PAID" : "UNPAID"),
+    original_quotation_amount: String(raw.original_quotation_amount ?? "0.00"),
+    approved_change_orders_amount: String(raw.approved_change_orders_amount ?? "0.00"),
+    authorized_total_amount: String(raw.authorized_total_amount ?? "0.00"),
+    deposit_paid_amount: depositPaid,
+    balance_paid_amount: balancePaid,
+    total_paid_amount: totalPaid,
+    verified_deposit_amount: depositPaid,
+    verified_balance_paid_amount: balancePaid,
+    total_amount_paid: totalPaid,
+    outstanding_balance: String(raw.outstanding_balance ?? "0.00"),
+    is_fully_settled: Boolean(raw.is_fully_settled),
+    payments: (raw.payments || []).map(normalizeWorkOrderPaymentItem),
+    invoice: normalizedInvoice,
+    has_pending_change_orders: Boolean(raw.has_pending_change_orders),
+  };
 }
 
 export interface WorkshopRefundDetail {
@@ -8546,12 +9108,26 @@ export interface WorkshopBookingCancellationResponse extends WorkshopBooking {
 }
 
 export interface WorkshopSettlementSummaryMetrics {
-  total_work_order_value: string;
-  advance_deposits_received: string;
-  final_payments_received: string;
-  outstanding_customer_balance: string;
-  total_amount_collected: string;
-  currency: string;
+  total_work_order_value: string | null;
+  advance_deposits_received: string | null;
+  final_payments_received: string | null;
+  outstanding_customer_balance: string | null;
+  total_amount_collected: string | null;
+  currency: string | null;
+  has_mixed_currencies?: boolean;
+  totals_by_currency?: Array<{
+    currency: string;
+    total_work_order_value: string;
+    advance_deposits_received: string;
+    final_payments_received: string;
+    total_amount_collected: string;
+    outstanding_customer_balance: string;
+    total_work_orders: number;
+    fully_paid_count?: number;
+    partially_paid_count?: number;
+    unpaid_count?: number;
+  }>;
+  total_work_orders?: number;
   total_work_orders_count: number;
   fully_paid_count: number;
   partially_paid_count: number;
@@ -8653,7 +9229,7 @@ export function normalizeWorkshopSettlementItem(
     final_balance_paid: raw.final_balance_paid || raw.final_payment || "0.00",
     total_paid: raw.total_paid || "0.00",
     outstanding: raw.outstanding || "0.00",
-    currency: raw.currency || "GBP",
+    currency: raw.currency || "",
     settlement_status: raw.settlement_status || "UNPAID",
     work_order_status: raw.work_order_status || "",
     created_at: raw.created_at || "",
@@ -8673,7 +9249,9 @@ export function normalizeWorkshopSettlementsResponse(
       final_payments_received: rawSummary.final_payments_received || "0.00",
       total_amount_collected: rawSummary.total_amount_collected || "0.00",
       outstanding_customer_balance: rawSummary.outstanding_customer_balance || "0.00",
-      currency: rawSummary.currency || "GBP",
+      currency: rawSummary.currency || "",
+      has_mixed_currencies: rawSummary.has_mixed_currencies,
+      totals_by_currency: rawSummary.totals_by_currency,
       total_work_orders_count:
         rawSummary.total_work_orders_count ?? rawSummary.total_work_orders ?? 0,
       fully_paid_count: rawSummary.fully_paid_count ?? 0,
@@ -8720,6 +9298,55 @@ export interface WorkshopInvoiceItem {
   created_at: string;
 }
 
+export interface RawWorkshopInvoicesResponse {
+  results?: RawWorkOrderInvoice[];
+  count?: number;
+  page?: number;
+  page_size?: number;
+  total_pages?: number;
+}
+
+export function normalizeWorkshopInvoiceItem(raw: RawWorkOrderInvoice): WorkshopInvoiceItem {
+  const normalized = normalizeWorkOrderInvoice(raw);
+  const veh = normalized.invoice_data?.vehicle;
+  const vehYear = veh?.year ? `${veh.year} ` : "";
+  const vehName = `${vehYear}${veh?.make || ""} ${veh?.model || ""}`.trim();
+  const invDate = (raw as Partial<WorkshopInvoiceItem>).invoice_date || (normalized.issued_at ? normalized.issued_at.split("T")[0] : "");
+  return {
+    id: normalized.id,
+    invoice_number: normalized.invoice_number,
+    work_order_id: normalized.work_order_id || normalized.work_order || normalized.id,
+    work_order_number: normalized.work_order_number,
+    booking_id: (raw as Partial<WorkshopInvoiceItem>).booking_id || "",
+    booking_number: normalized.booking_number,
+    customer_name: normalized.customer_name,
+    customer_email: normalized.customer_email,
+    vehicle_display: (raw as Partial<WorkshopInvoiceItem>).vehicle_display || vehName || "Vehicle",
+    vehicle_registration_plate:
+      (raw as Partial<WorkshopInvoiceItem>).vehicle_registration_plate || veh?.registration_plate || "",
+    invoice_date: invDate,
+    due_date: (raw as Partial<WorkshopInvoiceItem>).due_date ?? null,
+    subtotal: (raw as Partial<WorkshopInvoiceItem>).subtotal ?? normalized.subtotal_amount,
+    tax_amount: normalized.tax_amount,
+    total_amount: normalized.total_amount,
+    amount_paid: (raw as Partial<WorkshopInvoiceItem>).amount_paid ?? normalized.total_paid_amount ?? "0.00",
+    outstanding_balance: (raw as Partial<WorkshopInvoiceItem>).outstanding_balance ?? normalized.amount_due,
+    currency: normalized.currency,
+    status: normalized.status,
+    created_at: normalized.created_at,
+  };
+}
+
+export function normalizeWorkshopInvoicesResponse(raw: RawWorkshopInvoicesResponse): WorkshopInvoicesResponse {
+  return {
+    results: (raw.results || []).map(normalizeWorkshopInvoiceItem),
+    count: raw.count ?? 0,
+    page: raw.page ?? 1,
+    page_size: raw.page_size ?? 20,
+    total_pages: raw.total_pages ?? 1,
+  };
+}
+
 export interface WorkshopInvoicesResponse {
   results: WorkshopInvoiceItem[];
   count: number;
@@ -8734,6 +9361,8 @@ export interface WorkshopBooking {
   workshop: string;
   workshop_name: string;
   workshop_city: string;
+  workshop_country?: string;
+  currency?: string;
   workshop_phone: string;
   workshop_email: string;
   buyer: string;
@@ -8969,6 +9598,9 @@ export interface WorkOrderSummary {
   booking_number: string;
   quotation: string;
   quotation_number: string;
+  workshop_country?: string | null;
+  quotation_currency?: string | null;
+  currency?: string | null;
   vehicle_make: string;
   vehicle_model: string;
   vehicle_year: number | null;
@@ -9164,6 +9796,7 @@ export interface TechnicianWorkOrderSummary {
   workshop: string;
   workshop_name: string;
   workshop_city?: string;
+  workshop_country?: string | null;
   buyer_name: string;
   vehicle?: string | null;
   vehicle_make: string;
@@ -9453,6 +10086,85 @@ export interface CountryGateTransitionRecord {
   created_at: string;
 }
 
+export interface CountryGateReadiness {
+  country_code: string;
+  currency: string | null;
+  primary_provider: string | null;
+  provider_ready: boolean;
+  merchant_eligible: boolean;
+  tax_ready: boolean;
+  tax_configured: boolean;
+  payment_methods_configured: boolean;
+  advertising_pricing_ready: boolean;
+  advertising_pricing_status?: "APPROVED" | "PLACEHOLDER" | "UNCONFIGURED";
+  advertising_tax_ready: boolean;
+  advertising_ready: boolean;
+  can_enable: boolean;
+  blocking_reasons: string[];
+}
+
+export interface AdminCountryGateEntry {
+  id: string;
+  vertical: string;
+  capability: string;
+  status: CountryGateStatus;
+  version: number;
+  allowed_currencies: string[];
+  tax_schedule_reference: string;
+  is_open: boolean;
+  is_regulated: boolean;
+}
+
+export interface AdminCountryReadinessItem {
+  country_code: string;
+  name: string;
+  currency: string;
+  currency_symbol: string;
+  currency_exponent: number;
+  primary_provider: string | null;
+  supported_methods: string[];
+  verified_payment_methods?: string[];
+  unverified_payment_methods?: string[];
+  provider_ready: boolean;
+  merchant_eligible: boolean;
+  tax_ready: boolean;
+  tax_configured: boolean;
+  tax_scheme: string;
+  tax_id_label: string;
+  tax_inclusive?: boolean;
+  payment_methods_configured: boolean;
+  advertising_pricing_ready: boolean;
+  advertising_pricing_status?: "APPROVED" | "PLACEHOLDER" | "UNCONFIGURED";
+  advertising_tax_ready: boolean;
+  advertising_ready: boolean;
+  advertising_blocking_reasons: string[];
+  country_gate_status: string;
+  gates: AdminCountryGateEntry[];
+  checkout_enabled: boolean;
+  live_activation_ready: boolean;
+  blocking_reasons: string[];
+}
+
+export interface AdminProviderReadinessSummary {
+  provider: string;
+  test_mode: boolean;
+  is_configured: boolean;
+  has_valid_webhook_secret: boolean;
+  is_ready: boolean;
+}
+
+export interface AdminRegionalReadinessResponse {
+  summary: {
+    total_countries: number;
+    enabled_checkout_count: number;
+    advertising_ready_count: number;
+    live_activation_ready_count: number;
+    live_advertising_charges_enabled: boolean;
+  };
+  providers: Record<string, AdminProviderReadinessSummary>;
+  countries: AdminCountryReadinessItem[];
+}
+
 export interface CountryGate {
   id: string;
   country_code: string;
@@ -9466,6 +10178,7 @@ export interface CountryGate {
   tax_schedule_reference: string;
   notes: string;
   allowed_next_statuses: CountryGateStatus[];
+  readiness?: CountryGateReadiness;
   transitions?: CountryGateTransitionRecord[];
   created_at: string;
   updated_at: string;
@@ -9857,8 +10570,11 @@ export interface SponsoredItemListing {
   model?: string;
   year?: number;
   mileage?: number;
+  odometer_unit?: string | null;
+  country?: string | null;
   price?: number;
   currency?: string;
+  presentment?: PartPresentmentSummary | null;
   seller_name?: string;
   organisation_name?: string;
   part?: { name?: string; part_number?: string };
@@ -9883,6 +10599,7 @@ export interface AdminAdvertisingOverview {
   pending_approval: number;
   scheduled_campaigns: number;
   total_revenue_minor: number;
+  revenue_by_currency?: Record<string, number>;
   total_impressions: number;
   total_clicks: number;
   overall_ctr_percent: number;
@@ -10385,12 +11102,12 @@ export const EMPLOYMENT_STATUS_OPTIONS: ReadonlyArray<{
   value: EmploymentStatus;
   label: string;
 }> = [
-  { value: "FULL_TIME", label: "Employed (Full-Time)" },
-  { value: "PART_TIME", label: "Employed (Part-Time)" },
-  { value: "SELF_EMPLOYED", label: "Self-Employed / Business Owner" },
-  { value: "RETIRED", label: "Retired" },
-  { value: "OTHER", label: "Other" },
-];
+    { value: "FULL_TIME", label: "Employed (Full-Time)" },
+    { value: "PART_TIME", label: "Employed (Part-Time)" },
+    { value: "SELF_EMPLOYED", label: "Self-Employed / Business Owner" },
+    { value: "RETIRED", label: "Retired" },
+    { value: "OTHER", label: "Other" },
+  ];
 
 export function getEmploymentStatusLabel(status?: string | null): string {
   if (!status) return "Not specified";
@@ -10448,6 +11165,8 @@ export interface FinanceInsurancePartner {
   sla_response_hours?: number;
   organisation?: string | null;
   organisation_name?: string;
+  organisation_country?: string | null;
+  organisation_currency?: string | null;
   approved_at?: string | null;
   rejection_reason?: string;
   api_endpoint?: string;
@@ -10471,6 +11190,7 @@ export interface PartnerQuoteSubmission {
   enquiry_type: "FINANCE" | "INSURANCE";
   enquiry_id: string;
   enquiry_number: string;
+  country?: string;
   finance_enquiry?: string | null;
   insurance_enquiry?: string | null;
   partner: string;
@@ -10593,9 +11313,27 @@ export interface PartnerTeamMember {
   joined_at: string;
 }
 
+export interface FIAggregateCurrencyBucket {
+  currency: string;
+  enquiry_count: number;
+  indicative_requested_loan_total: string;
+}
+
+export interface FIQuoteCurrencyBucket {
+  currency: string;
+  quote_count: number;
+  approved_quote_count: number;
+  finance_quote_count?: number;
+  insurance_quote_count?: number;
+  indicative_offered_loan_total: string;
+  indicative_annual_premium_total: string;
+}
+
 export interface PartnerPortalDashboard {
   partner_id: string;
   partner_name: string;
+  organisation_country?: string | null;
+  supported_countries?: string[];
   org_role: string;
   sla_response_hours: number;
   total_assigned_enquiries: number;
@@ -10605,6 +11343,7 @@ export interface PartnerPortalDashboard {
   pending_quote_submissions: number;
   approved_quotes: number;
   rejected_declined_referrals: number;
+  indicative_quotes_by_currency?: FIQuoteCurrencyBucket[];
 }
 
 export interface PartnerPortalEnquiry {
@@ -10614,6 +11353,7 @@ export interface PartnerPortalEnquiry {
   status: EnquiryStatus;
   listing: VehicleListingCompact | null;
   currency: string;
+  country?: string;
   referred_at?: string | null;
   response_deadline_at?: string | null;
   is_sla_overdue: boolean;
@@ -10643,7 +11383,7 @@ export interface PartnerPortalEnquiry {
 
 export interface PartnerQuoteCreatePayload {
   external_reference?: string;
-  currency?: "GBP" | "INR";
+  currency?: string;
   valid_until: string;
   conditions?: string;
   partner_remarks?: string;
@@ -10714,6 +11454,7 @@ export interface VehicleFinanceEnquiry {
   loan_tenure_months: number;
   down_payment_amount: string;
   currency: string;
+  country?: string;
   employment_status?: EmploymentStatus;
   employment_status_display?: string;
   annual_income_range?: string;
@@ -10758,6 +11499,7 @@ export interface VehicleInsuranceEnquiry {
   driver_license_years: number;
   no_claims_bonus_years: number;
   currency?: string;
+  country?: string;
   buyer_notes?: string;
   buyer_phone?: string;
   status: EnquiryStatus;
@@ -10862,6 +11604,9 @@ export interface FinanceInsuranceMetrics {
   total_active_partners?: number;
   pending_partner_applications?: number;
   pending_quote_reviews?: number;
+  has_payment_or_commission_workflow?: boolean;
+  requested_finance_by_currency?: FIAggregateCurrencyBucket[];
+  indicative_quotes_by_currency?: FIQuoteCurrencyBucket[];
   finance_status_counts?: Record<string, number>;
   insurance_status_counts?: Record<string, number>;
   recent_activity_count?: number;

@@ -3,6 +3,7 @@
 import logging
 import re
 import smtplib
+from decimal import Decimal
 from unittest import mock
 
 import pytest
@@ -659,7 +660,7 @@ class TestNotificationMissingSmtpConfigAndRetry:
             make=make,
             model=model,
             year=2023,
-            price=89000.00,
+            price=Decimal('89000.00'),
             mileage=5000,
             status=ListingStatusChoices.PENDING_APPROVAL,
             is_active=True,

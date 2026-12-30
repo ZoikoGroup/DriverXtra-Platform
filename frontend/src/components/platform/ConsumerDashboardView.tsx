@@ -5,6 +5,7 @@ import Image from "next/image";
 import { MOCK_GARAGE_VEHICLES, VehicleInstance } from "@/lib/mock-data/vehicles";
 import { MOCK_ORDERS, PlatformOrder } from "@/lib/mock-data/orders";
 import { MOCK_CATALOG_PARTS } from "@/lib/mock-data/parts";
+import { formatMinorAmount } from "@/lib/regional-formatting";
 import {
   Car,
   Plus,
@@ -308,9 +309,11 @@ export default function ConsumerDashboardView({ activeTab }: { activeTab: string
 
                 <div className="flex flex-col lg:items-end justify-between border-t lg:border-t-0 pt-4 lg:pt-0 border-slate-100">
                   <div className="text-xl font-black text-slate-950">
-                    £{(ord.totalMinorAmount / 100).toFixed(2)}
+                    {formatMinorAmount(ord.totalMinorAmount, ord.currency)}
                   </div>
-                  <div className="text-[11px] text-slate-500 mb-3">Escrow Protected (GBP)</div>
+                  <div className="text-[11px] text-slate-500 mb-3">
+                    Escrow Protected ({ord.currency})
+                  </div>
 
                   <button
                     onClick={() => setActiveHandoverModal(ord)}

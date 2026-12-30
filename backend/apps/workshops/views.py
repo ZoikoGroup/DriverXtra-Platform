@@ -9,6 +9,7 @@ from django.db.models import Q
 from rest_framework import generics, status, views, permissions
 from rest_framework.response import Response
 from rest_framework.exceptions import PermissionDenied, ValidationError as DRFValidationError
+from platform_core.regional import get_supported_country_codes, is_supported_country, normalize_country_code
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +125,7 @@ from apps.workshops.permissions import (
 from apps.organisations.models import Organisation, OrganisationTypeChoices, OrganisationRoleChoices
 
 
-def get_user_workshop_profile(user_or_request, organisation_id=None) -> WorkshopProfile:
+def get_user_workshop_profile(user_or_request, organisation_id=None, workshop_id=None) -> WorkshopProfile:
     """
     Resolves the WorkshopProfile associated with an authenticated user's active WORKSHOP organisation.
 
@@ -136,17 +137,27 @@ def get_user_workshop_profile(user_or_request, organisation_id=None) -> Workshop
         user = request.user
         if not organisation_id:
             organisation_id = request.headers.get('X-Organisation-ID') or request.query_params.get('organisation_id')
+        if not workshop_id:
+            workshop_id = request.headers.get('X-Workshop-ID') or request.query_params.get('workshop_id')
     else:
         user = user_or_request
         if not organisation_id:
             organisation_id = getattr(user, '_target_organisation_id', None)
+        if not workshop_id:
+            workshop_id = getattr(user, '_target_workshop_id', None)
 
     if is_platform_admin_or_staff(user) or can_manage_workshop_tax(user):
+        if workshop_id:
+            profile = WorkshopProfile.objects.filter(id=workshop_id, is_verified=True).first()
+            if not profile:
+                raise NotFound("Requested workshop profile was not found.")
+            return profile
         if organisation_id:
             profile = WorkshopProfile.objects.filter(organisation_id=organisation_id, is_verified=True).first()
-            if profile:
-                return profile
-        # Platform admins default to first active workshop if not linked directly
+            if not profile:
+                raise NotFound("Requested workshop organisation profile was not found.")
+            return profile
+        # Platform admins default to first active workshop if no filter was specified
         profile = WorkshopProfile.objects.filter(is_verified=True).first()
         if profile:
             return profile
@@ -196,6 +207,23 @@ def _enforce_task_update_permissions(user, work_order, task, raw_data):
 # PUBLIC / BUYER BROWSE WORKSHOPS
 # =========================================================
 
+def _resolve_workshop_presentment_country_param(request) -> str | None:
+    raw = (
+        request.query_params.get('presentment_country')
+        or request.query_params.get('country')
+        or ''
+    ).strip()
+    if not raw:
+        return None
+    normalized = normalize_country_code(raw)
+    if not is_supported_country(normalized):
+        supported_list = ', '.join(get_supported_country_codes()) or 'none'
+        raise DRFValidationError({
+            'presentment_country': f"Unsupported market country '{raw}'. Enabled markets: {supported_list}."
+        })
+    return normalized
+
+
 class WorkshopListPublicView(generics.ListAPIView):
     """
     Public listing of approved workshops accepting bookings.
@@ -203,6 +231,13 @@ class WorkshopListPublicView(generics.ListAPIView):
     """
     permission_classes = [permissions.AllowAny]
     serializer_class = WorkshopProfilePublicSerializer
+
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        presentment_country = _resolve_workshop_presentment_country_param(self.request)
+        if presentment_country:
+            ctx['presentment_country'] = presentment_country
+        return ctx
 
     def get_queryset(self):
         from django.db.models import Avg, Count
@@ -217,6 +252,19 @@ class WorkshopListPublicView(generics.ListAPIView):
         city = self.request.query_params.get('city')
         if city:
             qs = qs.filter(city__icontains=city)
+
+        raw_country = (self.request.query_params.get('country') or '').strip()
+        if raw_country:
+            normalized_country = normalize_country_code(raw_country)
+            if not is_supported_country(normalized_country):
+                supported_list = ', '.join(get_supported_country_codes()) or 'none'
+                raise DRFValidationError({
+                    'country': f"Unsupported market country '{raw_country}'. Enabled markets: {supported_list}."
+                })
+            qs = qs.filter(
+                Q(organisation__country=normalized_country)
+                | Q(organisation__isnull=True, country=normalized_country)
+            )
 
         search = self.request.query_params.get('q')
         if search:
@@ -264,7 +312,11 @@ class WorkshopDetailPublicView(views.APIView):
         except (WorkshopProfile.DoesNotExist, ValueError, DjangoValidationError):
             profile = get_object_or_404(public_qs, slug=id_or_slug)
 
-        serializer = WorkshopProfilePublicSerializer(profile)
+        presentment_country = _resolve_workshop_presentment_country_param(request)
+        ctx = {'request': request}
+        if presentment_country:
+            ctx['presentment_country'] = presentment_country
+        serializer = WorkshopProfilePublicSerializer(profile, context=ctx)
         return Response(serializer.data)
 
 
@@ -607,7 +659,11 @@ class WorkshopProfileManageView(views.APIView):
 
     def get(self, request):
         profile = get_user_workshop_profile(request)
-        serializer = WorkshopProfilePublicSerializer(profile)
+        presentment_country = _resolve_workshop_presentment_country_param(request)
+        ctx = {'request': request}
+        if presentment_country:
+            ctx['presentment_country'] = presentment_country
+        serializer = WorkshopProfilePublicSerializer(profile, context=ctx)
         return Response(serializer.data)
 
     def patch(self, request):
@@ -715,9 +771,22 @@ class WorkshopServiceListCreateView(views.APIView):
         if not is_workshop_manager(request.user, profile):
             raise PermissionDenied("Only workshop Owners and Admins can create services.")
 
+        from platform_core.regional import get_supported_currencies, resolve_organisation_currency
+        service_currency = (
+            getattr(profile, 'currency', '')
+            or resolve_organisation_currency(getattr(profile, 'organisation', None))
+            or ''
+        ).strip().upper()
+        supported_currencies = get_supported_currencies()
+        if service_currency not in supported_currencies:
+            return Response(
+                {'currency': f"Workshop currency must be configured to a supported currency ({', '.join(supported_currencies)})."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         serializer = WorkshopServiceSerializer(data=request.data, context={'request': request, 'workshop': profile})
         serializer.is_valid(raise_exception=True)
-        service = serializer.save(workshop=profile, currency=profile.currency)
+        service = serializer.save(workshop=profile, currency=service_currency)
         return Response(WorkshopServiceSerializer(service).data, status=status.HTTP_201_CREATED)
 
 
@@ -1805,7 +1874,7 @@ class WorkshopSettlementManageListView(views.APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        profile = get_user_workshop_profile(request.user)
+        profile = get_user_workshop_profile(request)
         if not is_workshop_manager(request.user, profile):
             raise PermissionDenied("Only workshop Owners and Admins can view workshop settlements.")
 
@@ -1853,44 +1922,118 @@ class WorkshopSettlementManageListView(views.APIView):
             base_queryset.exclude(status=WorkOrderStatusChoices.CANCELLED)
         )
 
-        total_value = Decimal('0.00')
-        advance_deposits = Decimal('0.00')
-        final_payments = Decimal('0.00')
-        total_collected = Decimal('0.00')
-        outstanding_balance = Decimal('0.00')
+        from platform_core.regional import resolve_organisation_currency
+
         fully_paid_count = 0
         partially_paid_count = 0
         unpaid_count = 0
+        buckets = {}
 
         for wo in active_wo_list:
             b_info = WorkOrderSettlementService.calculate_outstanding_balance(wo)
-            total_value += Decimal(b_info["authorized_total_amount"])
-            advance_deposits += Decimal(b_info["deposit_paid_amount"])
-            final_payments += Decimal(b_info["balance_paid_amount"])
-            total_collected += Decimal(b_info["total_paid_amount"])
-            outstanding_balance += Decimal(b_info["outstanding_balance"])
+            wo_curr = str(b_info.get("currency") or "").strip().upper() or "UNKNOWN"
+            if wo_curr not in buckets:
+                buckets[wo_curr] = {
+                    "currency": wo_curr,
+                    "total_value": Decimal('0.00'),
+                    "advance_deposits": Decimal('0.00'),
+                    "final_payments": Decimal('0.00'),
+                    "total_collected": Decimal('0.00'),
+                    "outstanding_balance": Decimal('0.00'),
+                    "total_work_orders": 0,
+                    "fully_paid_count": 0,
+                    "partially_paid_count": 0,
+                    "unpaid_count": 0,
+                }
+            bucket = buckets[wo_curr]
+            bucket["total_value"] += Decimal(b_info["authorized_total_amount"])
+            bucket["advance_deposits"] += Decimal(b_info["deposit_paid_amount"])
+            bucket["final_payments"] += Decimal(b_info["balance_paid_amount"])
+            bucket["total_collected"] += Decimal(b_info["total_paid_amount"])
+            bucket["outstanding_balance"] += Decimal(b_info["outstanding_balance"])
+            bucket["total_work_orders"] += 1
 
             st = b_info["settlement_status"]
             if st == WorkOrderSettlementStatusChoices.FULLY_PAID:
                 fully_paid_count += 1
+                bucket["fully_paid_count"] += 1
             elif st == WorkOrderSettlementStatusChoices.PARTIALLY_PAID:
                 partially_paid_count += 1
+                bucket["partially_paid_count"] += 1
             else:
                 unpaid_count += 1
+                bucket["unpaid_count"] += 1
 
-        currency = (getattr(profile, 'currency', 'GBP') or 'GBP').upper()
-        summary = {
-            "total_work_order_value": str(total_value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)),
-            "advance_deposits_received": str(advance_deposits.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)),
-            "final_payments_received": str(final_payments.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)),
-            "total_amount_collected": str(total_collected.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)),
-            "outstanding_customer_balance": str(outstanding_balance.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)),
-            "currency": currency,
-            "total_work_orders": len(active_wo_list),
-            "fully_paid_count": fully_paid_count,
-            "partially_paid_count": partially_paid_count,
-            "unpaid_count": unpaid_count,
-        }
+        totals_by_currency = [
+            {
+                "currency": curr,
+                "total_work_order_value": str(data["total_value"].quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)),
+                "advance_deposits_received": str(data["advance_deposits"].quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)),
+                "final_payments_received": str(data["final_payments"].quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)),
+                "total_amount_collected": str(data["total_collected"].quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)),
+                "outstanding_customer_balance": str(data["outstanding_balance"].quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)),
+                "total_work_orders": data["total_work_orders"],
+                "fully_paid_count": data["fully_paid_count"],
+                "partially_paid_count": data["partially_paid_count"],
+                "unpaid_count": data["unpaid_count"],
+            }
+            for curr, data in sorted(buckets.items())
+        ]
+
+        has_mixed_currencies = len(buckets) > 1
+        resolved_profile_currency = (
+            getattr(profile, 'currency', '')
+            or resolve_organisation_currency(getattr(profile, 'organisation', None))
+            or ''
+        ).strip().upper() or None
+
+        if len(totals_by_currency) == 1:
+            single = totals_by_currency[0]
+            summary = {
+                "total_work_order_value": single["total_work_order_value"],
+                "advance_deposits_received": single["advance_deposits_received"],
+                "final_payments_received": single["final_payments_received"],
+                "total_amount_collected": single["total_amount_collected"],
+                "outstanding_customer_balance": single["outstanding_customer_balance"],
+                "currency": single["currency"],
+                "has_mixed_currencies": False,
+                "totals_by_currency": totals_by_currency,
+                "total_work_orders": len(active_wo_list),
+                "fully_paid_count": fully_paid_count,
+                "partially_paid_count": partially_paid_count,
+                "unpaid_count": unpaid_count,
+            }
+        elif has_mixed_currencies:
+            # Never merge distinct currencies (e.g. INR and GBP) into a single combined monetary figure.
+            summary = {
+                "total_work_order_value": None,
+                "advance_deposits_received": None,
+                "final_payments_received": None,
+                "total_amount_collected": None,
+                "outstanding_customer_balance": None,
+                "currency": "MIXED",
+                "has_mixed_currencies": True,
+                "totals_by_currency": totals_by_currency,
+                "total_work_orders": len(active_wo_list),
+                "fully_paid_count": fully_paid_count,
+                "partially_paid_count": partially_paid_count,
+                "unpaid_count": unpaid_count,
+            }
+        else:
+            summary = {
+                "total_work_order_value": "0.00",
+                "advance_deposits_received": "0.00",
+                "final_payments_received": "0.00",
+                "total_amount_collected": "0.00",
+                "outstanding_customer_balance": "0.00",
+                "currency": resolved_profile_currency,
+                "has_mixed_currencies": False,
+                "totals_by_currency": [],
+                "total_work_orders": 0,
+                "fully_paid_count": 0,
+                "partially_paid_count": 0,
+                "unpaid_count": 0,
+            }
 
         # Pagination
         try:
@@ -1987,7 +2130,7 @@ class WorkshopInvoiceManageListView(views.APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        profile = get_user_workshop_profile(request.user)
+        profile = get_user_workshop_profile(request)
         if not is_workshop_manager(request.user, profile):
             raise PermissionDenied("Only workshop Owners and Admins can view workshop invoices.")
         queryset = WorkOrderInvoice.objects.filter(

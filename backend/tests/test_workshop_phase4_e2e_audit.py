@@ -559,7 +559,16 @@ class TestPhase4EndToEndAudit:
         webhook_body = json.dumps({
             "id": "evt_stripe_p4_final",
             "type": "checkout.session.completed",
-            "data": {"object": {"id": "cs_settle_p2", "payment_intent": "pi_settle_p2_ok", "payment_status": "paid"}},
+            "data": {
+                "object": {
+                    "id": "cs_settle_p2",
+                    "object": "checkout.session",
+                    "payment_intent": "pi_settle_p2_ok",
+                    "payment_status": "paid",
+                    "amount_total": 17000,
+                    "currency": "gbp",
+                }
+            },
         }).encode("utf-8")
         with (
             patch("apps.marketplace.payments.stripe_provider.StripePaymentProvider.verify_webhook") as mock_wh,

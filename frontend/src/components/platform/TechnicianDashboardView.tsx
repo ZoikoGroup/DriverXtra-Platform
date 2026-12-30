@@ -45,6 +45,7 @@ import {
   getPermittedTechnicianTransitions,
   resolveTechnicianWorkOrderDeepLink,
 } from "@/lib/technician-dashboard-helpers";
+import { formatOdometer } from "@/lib/regional-formatting";
 import { WorkshopChatModal, WorkshopBookingChatSummary } from "./WorkshopChatModal";
 
 const STATUS_BADGE_MAP: Record<string, string> = {
@@ -1021,7 +1022,13 @@ export default function TechnicianDashboardView({
                       )}
                       {selectedDetail.current_odometer !== null && selectedDetail.current_odometer !== undefined && (
                         <span>
-                          Odometer: <strong className="text-slate-800">{selectedDetail.current_odometer.toLocaleString()} {selectedDetail.odometer_unit || "mi"}</strong>
+                          Odometer: <strong className="text-slate-800">
+                            {formatOdometer(
+                              selectedDetail.current_odometer,
+                              selectedDetail.odometer_unit,
+                              selectedDetail.workshop_country
+                            )}
+                          </strong>
                         </span>
                       )}
                     </div>
@@ -1671,7 +1678,9 @@ export default function TechnicianDashboardView({
                             <div className="font-bold text-slate-900">{rec.service_title}</div>
                             <div className="text-[11px] text-slate-500">
                               {rec.service_date || "—"} &bull; {rec.service_centre_name || "Workshop"}
-                              {rec.odometer_reading ? ` • ${rec.odometer_reading} ${rec.odometer_unit || "mi"}` : ""}
+                              {rec.odometer_reading
+                                ? ` • ${formatOdometer(rec.odometer_reading, rec.odometer_unit, selectedDetail.workshop_country)}`
+                                : ""}
                             </div>
                           </div>
                         ))}

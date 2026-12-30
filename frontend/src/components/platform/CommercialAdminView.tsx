@@ -17,6 +17,8 @@ import {
   CommercialRateSchedule,
   PartyRoleProfile,
   CountryGate,
+  AdminCountryReadinessItem,
+  AdminRegionalReadinessResponse,
   CommercialQuote,
   CommercialQuotePreview,
   OutboxEventRecord,
@@ -83,7 +85,7 @@ const CATALOGUE_TRANSITIONS: Record<string, string[]> = {
 const PROFILE_TRANSITIONS: Record<string, string[]> = { DRAFT: ["APPROVED", "RETIRED"], APPROVED: ["RETIRED"], RETIRED: [] };
 const EVIDENCE_STEPS = new Set(["LEGALLY_REVIEWED", "PARTNER_VERIFIED", "FINANCE_SIGNED", "TECHNICAL_REHEARSED"]);
 
-type PanelId = "skus" | "rates" | "profiles" | "gates" | "preview" | "quotes" | "outbox";
+type PanelId = "skus" | "rates" | "profiles" | "gates" | "readiness" | "preview" | "quotes" | "outbox";
 
 // ---------------------------------------------------------------------------
 // Shared helpers & small components
@@ -901,7 +903,14 @@ function GatePanel({ openTransition }: { openTransition: (req: TransitionRequest
                   <div className="text-[10px] text-slate-400 mt-0.5">activation v{gate.version}</div>
                 </td>
                 <td className={td}>{gate.allowed_currencies.length ? gate.allowed_currencies.join(", ") : "—"}</td>
-                <td className={`${td} max-w-[180px] text-slate-500`}>{gate.tax_schedule_reference || "—"}</td>
+                <td className={`${td} max-w-[240px] text-slate-500`}>
+                  <div>{gate.tax_schedule_reference || "—"}</div>
+                  {gate.readiness && !gate.readiness.can_enable && gate.readiness.blocking_reasons.length > 0 && (
+                    <div className="mt-1 text-[10px] text-rose-700 bg-rose-50 border border-rose-200 rounded px-1.5 py-0.5">
+                      Blocked: {gate.readiness.blocking_reasons[0]}
+                    </div>
+                  )}
+                </td>
                 <td className={`${td} whitespace-nowrap`}>
                   <div className="flex gap-1.5">
                     <button
@@ -946,6 +955,216 @@ function GatePanel({ openTransition }: { openTransition: (req: TransitionRequest
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Market & Payment Readiness Matrix
+// ---------------------------------------------------------------------------
+
+function ReadinessBadge({ ok, trueLabel = "Ready", falseLabel = "Blocked" }: { ok: boolean; trueLabel?: string; falseLabel?: string }) {
+  return (
+    <span
+      className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-bold tracking-wide ${
+        ok
+          ? "bg-emerald-50 text-emerald-800 border-emerald-200"
+          : "bg-rose-50 text-rose-700 border-rose-200"
+      }`}
+    >
+      {ok ? trueLabel : falseLabel}
+    </span>
+  );
+}
+
+function ReadinessPanel() {
+  const [data, setData] = useState<AdminRegionalReadinessResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [filterMode, setFilterMode] = useState<"ALL" | "ENABLED" | "BLOCKED">("ALL");
+  const [search, setSearch] = useState("");
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await api.regions.getAdminReadiness();
+      setData(res);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let ignore = false;
+    Promise.resolve().then(() => {
+      if (!ignore) void load();
+    });
+    return () => {
+      ignore = true;
+    };
+  }, [load]);
+
+  const filteredCountries = useMemo(() => {
+    const list: AdminCountryReadinessItem[] = data?.countries || [];
+    const q = search.trim().toLowerCase();
+    return list.filter((c) => {
+      if (filterMode === "ENABLED" && !c.checkout_enabled) return false;
+      if (filterMode === "BLOCKED" && c.checkout_enabled && c.blocking_reasons.length === 0) return false;
+      if (q) {
+        const hay = `${c.country_code} ${c.name} ${c.currency} ${c.primary_provider || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [data, filterMode, search]);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 className="text-sm font-black text-slate-950">Global Market, Payment, Tax &amp; Advertising Readiness</h3>
+          <p className="text-xs text-slate-500">
+            Non-secret readiness audit across all registered markets. Countries require provider readiness, merchant eligibility, tax readiness, and CountryGate approval before live activation.
+          </p>
+        </div>
+        <button
+          onClick={load}
+          disabled={loading}
+          className="h-9 px-3 rounded-lg border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} /> Refresh Readiness
+        </button>
+      </div>
+
+      {data && (
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+          <div className="p-3 rounded-xl border border-slate-200 bg-white">
+            <div className="text-[10px] font-bold uppercase text-slate-400">Registered Markets</div>
+            <div className="text-lg font-black text-slate-900 mt-0.5">{data.summary.total_countries}</div>
+          </div>
+          <div className="p-3 rounded-xl border border-emerald-200 bg-emerald-50/40">
+            <div className="text-[10px] font-bold uppercase text-emerald-700">Enabled Checkout Markets</div>
+            <div className="text-lg font-black text-emerald-800 mt-0.5">{data.summary.enabled_checkout_count}</div>
+          </div>
+          <div className="p-3 rounded-xl border border-sky-200 bg-sky-50/40">
+            <div className="text-[10px] font-bold uppercase text-sky-700">Advertising Ready Markets</div>
+            <div className="text-lg font-black text-sky-800 mt-0.5">{data.summary.advertising_ready_count}</div>
+          </div>
+          <div className="p-3 rounded-xl border border-slate-200 bg-white">
+            <div className="text-[10px] font-bold uppercase text-slate-400">Gateway Config Status</div>
+            <div className="mt-1 space-y-0.5 text-[11px] text-slate-700">
+              {Object.values(data.providers || {}).map((p) => (
+                <div key={p.provider} className="flex items-center justify-between gap-2">
+                  <span className="font-bold">{p.provider}</span>
+                  <span>
+                    {p.test_mode ? "Test Mode" : "Live"} · {p.is_ready ? "Ready" : "Not Ready"}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Search country, code, or currency..."
+          className={`${inputClass} w-64`}
+        />
+        {(["ALL", "ENABLED", "BLOCKED"] as const).map((mode) => (
+          <button
+            key={mode}
+            onClick={() => setFilterMode(mode)}
+            className={`h-9 px-3 rounded-lg text-xs font-bold border ${
+              filterMode === mode
+                ? "bg-slate-950 text-white border-slate-950"
+                : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
+            }`}
+          >
+            {mode === "ALL" ? "All Countries" : mode === "ENABLED" ? "Enabled Only" : "Blocked / Dormant"}
+          </button>
+        ))}
+      </div>
+
+      <ErrorBanner message={error} onRetry={load} />
+      <TableShell loading={loading} empty={!filteredCountries.length}>
+        <table className="w-full">
+          <thead>
+            <tr>
+              <th className={th}>Country &amp; Currency</th>
+              <th className={th}>Provider</th>
+              <th className={th}>Merchant</th>
+              <th className={th}>Tax Engine</th>
+              <th className={th}>Advertising Pricing</th>
+              <th className={th}>CountryGate</th>
+              <th className={th}>Blocking Reasons</th>
+            </tr>
+          </thead>
+          <tbody>
+            {filteredCountries.map((c) => (
+              <tr key={c.country_code}>
+                <td className={td}>
+                  <div className="font-bold text-slate-900">
+                    {c.name} ({c.country_code})
+                  </div>
+                  <div className="text-[10px] text-slate-500">
+                    {c.currency} ({c.currency_symbol}) · {c.primary_provider || "UNASSIGNED"}
+                  </div>
+                </td>
+                <td className={td}>
+                  <ReadinessBadge ok={c.provider_ready} trueLabel="Ready" falseLabel="Not Ready" />
+                  <div className="text-[10px] text-slate-500 mt-1">
+                    Verified: {(c.verified_payment_methods && c.verified_payment_methods.length > 0 ? c.verified_payment_methods : ["None"]).join(", ")}
+                  </div>
+                  {c.unverified_payment_methods && c.unverified_payment_methods.length > 0 && (
+                    <div className="text-[10px] text-amber-700">
+                      Unverified rails: {c.unverified_payment_methods.join(", ")}
+                    </div>
+                  )}
+                </td>
+                <td className={td}>
+                  <ReadinessBadge ok={c.merchant_eligible} trueLabel="Eligible" falseLabel="Unverified" />
+                </td>
+                <td className={td}>
+                  <ReadinessBadge ok={c.tax_ready && c.tax_configured} trueLabel={c.tax_scheme || "Ready"} falseLabel="Missing" />
+                </td>
+                <td className={td}>
+                  <ReadinessBadge
+                    ok={c.advertising_ready}
+                    trueLabel="Ready"
+                    falseLabel={
+                      c.advertising_pricing_ready
+                        ? "Tax/Gate Blocked"
+                        : c.advertising_pricing_status === "PLACEHOLDER"
+                        ? "Placeholder (Unapproved)"
+                        : "Not Configured"
+                    }
+                  />
+                </td>
+                <td className={td}>
+                  <StatusBadge status={c.country_gate_status} />
+                </td>
+                <td className={`${td} max-w-[280px]`}>
+                  {c.blocking_reasons.length === 0 ? (
+                    <span className="text-[11px] font-semibold text-emerald-700">No blocking issues</span>
+                  ) : (
+                    <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-rose-700">
+                      {c.blocking_reasons.slice(0, 3).map((reason) => (
+                        <li key={reason}>{reason}</li>
+                      ))}
+                    </ul>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </TableShell>
     </div>
   );
 }
@@ -1147,6 +1366,7 @@ const PANELS: Array<{ id: PanelId; label: string; icon: React.ComponentType<{ cl
   { id: "rates", label: "Rate Schedules", icon: Percent },
   { id: "profiles", label: "Role Profiles", icon: Users },
   { id: "gates", label: "Country Gates", icon: Globe2 },
+  { id: "readiness", label: "Market Readiness", icon: ShieldAlert },
   { id: "preview", label: "Quote Preview", icon: Calculator },
   { id: "quotes", label: "Quotes", icon: FileText },
   { id: "outbox", label: "Event Outbox", icon: Radio },
@@ -1198,6 +1418,7 @@ export default function CommercialAdminView() {
       {panel === "rates" && <RatePanel openTransition={openTransition} />}
       {panel === "profiles" && <RoleProfilePanel openTransition={openTransition} />}
       {panel === "gates" && <GatePanel openTransition={openTransition} />}
+      {panel === "readiness" && <ReadinessPanel />}
       {panel === "preview" && <PreviewPanel />}
       {panel === "quotes" && <QuotesPanel />}
       {panel === "outbox" && <OutboxPanel />}

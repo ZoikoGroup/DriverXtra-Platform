@@ -9,6 +9,10 @@ import {
 } from "@/lib/api/client";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
 import {
+  formatBuyerCountryName,
+  formatBuyerMonetaryAmount,
+} from "@/lib/buyer-currency";
+import {
   MessageSquare,
   Car,
   Clock,
@@ -416,7 +420,11 @@ export default function BuyerEnquiriesView({ onNavigateToBrowse }: BuyerEnquirie
                         {enq.listing_details?.title || "Vehicle Listing"}
                       </h4>
                       <span className="text-xs font-mono font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-lg border border-amber-200">
-                        £{Number(enq.listing_details?.price || 0).toLocaleString()}
+                        {formatBuyerMonetaryAmount(
+                          enq.listing_details?.price,
+                          enq.listing_details?.currency,
+                          { minimumFractionDigits: 0, maximumFractionDigits: 2 }
+                        )}
                       </span>
                     </div>
 
@@ -428,7 +436,11 @@ export default function BuyerEnquiriesView({ onNavigateToBrowse }: BuyerEnquirie
                       <span>·</span>
                       <span>Year: {enq.listing_details?.year || "N/A"}</span>
                       <span>·</span>
-                      <span>Location: {enq.listing_details?.location_city || "UK"}</span>
+                      <span>
+                        Location:{" "}
+                        {enq.listing_details?.location_city ||
+                          formatBuyerCountryName(enq.listing_details?.country)}
+                      </span>
                       <span>·</span>
                       <span className="font-mono text-[10px] text-slate-400">
                         Ref: #{enq.id.slice(0, 8)}

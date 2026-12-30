@@ -9,6 +9,16 @@ import {
   PartnerQuoteReviewStatus,
 } from "@/lib/api/client";
 import {
+  formatEnquiryAnnualDistance,
+  formatFICountryName,
+  formatFIMonetaryAmount,
+  formatPartnerQuoteOneLiner,
+  getFIQuoteTaxNote,
+  isSupportedFICurrency,
+  resolveEnquiryCountry,
+  resolveEnquiryCurrency,
+} from "@/lib/fi-currency";
+import {
   Search,
   RefreshCw,
   FileText,
@@ -211,9 +221,17 @@ export default function PartnerEnquiriesView() {
       return;
     }
 
+    const enquiryCurr = resolveEnquiryCurrency(selected);
+    if (!isSupportedFICurrency(enquiryCurr)) {
+      const msg = `Cannot submit quote: enquiry currency "${enquiryCurr || "MISSING"}" is unsupported (only INR and GBP are supported).`;
+      setQuoteErrorMsg(msg);
+      setErrorMsg(msg);
+      return;
+    }
+
     const payload: PartnerQuoteCreatePayload = {
       external_reference: externalRef.trim(),
-      currency: (selected.currency as "GBP" | "INR") || "GBP",
+      currency: enquiryCurr,
       valid_until: validUntil,
       conditions: conditions.trim(),
       partner_remarks: partnerRemarks.trim(),
@@ -421,7 +439,12 @@ export default function PartnerEnquiriesView() {
                     </td>
                     <td className="py-3 px-4 text-slate-700">
                       <div className="font-semibold">{item.listing?.title || "Vehicle Listing"}</div>
-                      <div className="text-[11px] text-slate-500">{item.currency}</div>
+                      <div className="text-[11px] text-slate-500">
+                        {resolveEnquiryCurrency(item) || "Currency unavailable"}
+                        {resolveEnquiryCountry(item)
+                          ? ` · ${formatFICountryName(resolveEnquiryCountry(item))}`
+                          : ""}
+                      </div>
                     </td>
                     <td className="py-3 px-4">
                       <div className="font-medium text-slate-800">{item.buyer_display_name}</div>
@@ -485,7 +508,13 @@ export default function PartnerEnquiriesView() {
                       </span>
                     </div>
                     <p className="text-xs text-slate-600 mt-1">
-                      {selected.listing?.title || "Vehicle Enquiry"} • Currency: {selected.currency}
+                      {selected.listing?.title || "Vehicle Enquiry"}
+                      {resolveEnquiryCurrency(selected)
+                        ? ` · Currency: ${resolveEnquiryCurrency(selected)}`
+                        : " · Currency unavailable"}
+                      {resolveEnquiryCountry(selected)
+                        ? ` · Market: ${formatFICountryName(resolveEnquiryCountry(selected))}`
+                        : ""}
                     </p>
                   </div>
                   <button
@@ -524,12 +553,22 @@ export default function PartnerEnquiriesView() {
 
                   <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5 text-xs">
                     <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Underwriting Summary</div>
-                    {Object.entries(selected.underwriting || {}).map(([k, v]) => (
-                      <div key={k} className="flex justify-between gap-2">
-                        <span className="text-slate-600 capitalize">{k.replace(/_/g, " ")}:</span>
-                        <span className="font-semibold text-slate-900">{String(v ?? "—")}</span>
-                      </div>
-                    ))}
+                    {Object.entries(selected.underwriting || {}).map(([k, v]) => {
+                      const curr = resolveEnquiryCurrency(selected);
+                      const ctry = resolveEnquiryCountry(selected);
+                      let displayVal = String(v ?? "—");
+                      if ((k === "requested_loan_amount" || k === "down_payment_amount") && v !== null && v !== undefined) {
+                        displayVal = formatFIMonetaryAmount(v as string | number, curr);
+                      } else if (k === "estimated_annual_mileage" && typeof v === "number") {
+                        displayVal = formatEnquiryAnnualDistance(v, curr, ctry);
+                      }
+                      return (
+                        <div key={k} className="flex justify-between gap-2">
+                          <span className="text-slate-600 capitalize">{k.replace(/_/g, " ")}:</span>
+                          <span className="font-semibold text-slate-900">{displayVal}</span>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
 
@@ -624,14 +663,17 @@ export default function PartnerEnquiriesView() {
                 {/* Quote Submission Form */}
                 {showQuoteForm && (
                   <form onSubmit={handleQuoteSubmit} className="p-4 rounded-xl bg-amber-50/50 border border-amber-200 space-y-3 text-xs">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="font-bold text-slate-900">
-                        Submit {selected.enquiry_type === "FINANCE" ? "Finance" : "Insurance"} Quote
+                        Submit Indicative {selected.enquiry_type === "FINANCE" ? "Finance" : "Insurance"} Quote
                       </span>
                       <span className="text-[11px] text-amber-800 font-semibold">
                         Enters PENDING_STAFF_REVIEW before buyer visibility
                       </span>
                     </div>
+                    <p className="text-[11px] text-amber-900/90">
+                      {getFIQuoteTaxNote(resolveEnquiryCurrency(selected), resolveEnquiryCountry(selected))}
+                    </p>
 
                     {selected.enquiry_type === "FINANCE" ? (
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -765,9 +807,7 @@ export default function PartnerEnquiriesView() {
                               v{q.version} • {q.external_reference || "Standard Quote"}
                             </div>
                             <div className="text-[11px] text-slate-600">
-                              {q.enquiry_type === "FINANCE"
-                                ? `${q.currency} ${q.monthly_instalment}/mo • APR ${q.apr_percent}% • ${q.loan_term_months}m`
-                                : `${q.insurer_name} • ${q.currency} ${q.annual_premium}/yr`}
+                              {formatPartnerQuoteOneLiner(q)}
                               {" • "}Valid until {q.valid_until}
                             </div>
                             {q.review_notes && (

@@ -4,6 +4,7 @@ from datetime import date
 from rest_framework import serializers
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
+from platform_core.regional.money import CurrencySerializerDecimalMixin
 
 from apps.workshops.models import (
     WorkshopProfile,
@@ -96,26 +97,59 @@ class WorkshopServiceSerializer(serializers.ModelSerializer):
 
     def validate_currency(self, value):
         if value:
+            from platform_core.regional import get_supported_currencies
             clean = value.strip().upper()
+            supported = get_supported_currencies()
+            if clean not in supported:
+                raise serializers.ValidationError(
+                    f"Unsupported currency '{clean}'. Supported currencies are {', '.join(supported)}."
+                )
             workshop = self.context.get('workshop')
             if not workshop and self.instance:
                 workshop = self.instance.workshop
-            if workshop and clean != workshop.currency.upper():
+            if workshop and workshop.currency and clean != workshop.currency.upper():
                 raise serializers.ValidationError(
                     f"Conflicting currency '{clean}' rejected. Service must use workshop currency '{workshop.currency}'."
                 )
             return clean
         return value
 
+    def to_representation(self, instance):
+        ret = super().to_representation(instance)
+        presentment_country = self.context.get('presentment_country')
+        if presentment_country:
+            from apps.marketplace.pricing import calculate_listing_presentment_summary
+            src_curr = instance.currency or getattr(instance.workshop, 'currency', '')
+            ret['presentment'] = calculate_listing_presentment_summary(
+                instance.base_price,
+                src_curr,
+                presentment_country,
+                cross_border_purchasable=False,
+            )
+        return ret
+
 
 class WorkshopProfilePublicSerializer(serializers.ModelSerializer):
     organisation_name = serializers.CharField(source='organisation.name', read_only=True)
     organisation_slug = serializers.CharField(source='organisation.slug', read_only=True)
+    organisation_country = serializers.CharField(source='organisation.country', read_only=True, allow_null=True)
+    organisation_currency = serializers.SerializerMethodField()
+    default_odometer_unit = serializers.SerializerMethodField()
     display_name = serializers.CharField(read_only=True)
     services = serializers.SerializerMethodField()
     operating_hours = serializers.SerializerMethodField()
     average_rating = serializers.SerializerMethodField()
     review_count = serializers.SerializerMethodField()
+
+    def get_organisation_currency(self, obj):
+        from platform_core.regional import resolve_organisation_currency
+        return resolve_organisation_currency(getattr(obj, 'organisation', None))
+
+    def get_default_odometer_unit(self, obj):
+        from platform_core.regional import get_global_country_config
+        country = (getattr(obj, 'country', '') or '').strip().upper()
+        spec = get_global_country_config(country) if country else None
+        return spec.default_odometer_unit.value if spec else None
 
     class Meta:
         model = WorkshopProfile
@@ -124,6 +158,9 @@ class WorkshopProfilePublicSerializer(serializers.ModelSerializer):
             'organisation_id',
             'organisation_name',
             'organisation_slug',
+            'organisation_country',
+            'organisation_currency',
+            'default_odometer_unit',
             'business_name',
             'display_name',
             'slug',
@@ -168,7 +205,30 @@ class WorkshopProfilePublicSerializer(serializers.ModelSerializer):
 
     def get_services(self, obj):
         active_services = obj.services.filter(is_active=True).select_related('category')
-        return WorkshopServiceSerializer(active_services, many=True).data
+        return WorkshopServiceSerializer(active_services, many=True, context=self.context).data
+
+    def to_representation(self, instance):
+        ret = super().to_representation(instance)
+        presentment_country = self.context.get('presentment_country')
+        if presentment_country:
+            from apps.marketplace.pricing import calculate_listing_presentment_summary
+            sample_price = Decimal('0.00')
+            services_data = ret.get('services') or []
+            if services_data:
+                prices = [Decimal(str(s.get('base_price') or '0.00')) for s in services_data if s.get('base_price')]
+                positive_prices = [p for p in prices if p > Decimal('0.00')]
+                if positive_prices:
+                    sample_price = min(positive_prices)
+            pres = calculate_listing_presentment_summary(
+                sample_price,
+                instance.currency,
+                presentment_country,
+                cross_border_purchasable=False,
+            )
+            pres['settlement_currency'] = instance.currency
+            pres['starting_price_presentment'] = pres.get('presentment_price') if sample_price > Decimal('0.00') else None
+            ret['presentment'] = pres
+        return ret
 
     def get_operating_hours(self, obj):
         hours = obj.operating_hours.all().order_by('day_of_week')
@@ -176,10 +236,27 @@ class WorkshopProfilePublicSerializer(serializers.ModelSerializer):
 
 
 class WorkshopProfileManageSerializer(serializers.ModelSerializer):
+    organisation_country = serializers.CharField(source='organisation.country', read_only=True, allow_null=True)
+    organisation_currency = serializers.SerializerMethodField()
+    default_odometer_unit = serializers.SerializerMethodField()
+
+    def get_organisation_currency(self, obj):
+        from platform_core.regional import resolve_organisation_currency
+        return resolve_organisation_currency(getattr(obj, 'organisation', None))
+
+    def get_default_odometer_unit(self, obj):
+        from platform_core.regional import get_global_country_config
+        country = (getattr(obj, 'country', '') or '').strip().upper()
+        spec = get_global_country_config(country) if country else None
+        return spec.default_odometer_unit.value if spec else None
+
     class Meta:
         model = WorkshopProfile
         fields = [
             'id',
+            'organisation_country',
+            'organisation_currency',
+            'default_odometer_unit',
             'business_name',
             'description',
             'contact_email',
@@ -221,16 +298,47 @@ class WorkshopProfileManageSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({
                 'can_collect_tax': "Cannot authorize tax collection for a workshop that is not tax registered."
             })
+        target_country = (attrs.get('country', getattr(instance, 'country', '')) or '').strip().upper()
+        target_currency = (attrs.get('currency', getattr(instance, 'currency', '')) or '').strip().upper()
+        if target_country and target_currency:
+            from platform_core.regional import get_global_country_config
+            from platform_core.regional.validators import normalize_country_code
+            norm_country = normalize_country_code(target_country) or target_country
+            spec = get_global_country_config(norm_country)
+            if spec:
+                expected_curr = spec.default_currency.value
+                if target_currency != expected_curr:
+                    raise serializers.ValidationError({
+                        'currency': f"Workshop currency '{target_currency}' conflicts with country '{norm_country}' (expected '{expected_curr}')."
+                    })
         return attrs
 
     def validate_currency(self, value):
         if value:
             clean = value.strip().upper()
             if self.instance and self.instance.organisation_id:
-                expected = self.instance.organisation.regional_specification.default_currency.value
-                if clean != expected:
+                from platform_core.regional import resolve_organisation_currency
+                expected = resolve_organisation_currency(self.instance.organisation)
+                if expected and clean != expected:
                     raise serializers.ValidationError(
                         f"Currency '{clean}' conflicts with workshop organisation currency '{expected}'."
+                    )
+            return clean
+        return value
+
+    def validate_country(self, value):
+        if value:
+            from platform_core.regional.validators import normalize_country_code, validate_country_code
+            from django.core.exceptions import ValidationError as DjangoValidationError
+            try:
+                clean = validate_country_code(normalize_country_code(value) or value)
+            except DjangoValidationError as exc:
+                raise serializers.ValidationError(str(exc.message if hasattr(exc, 'message') else exc))
+            if self.instance and self.instance.organisation_id:
+                expected = (self.instance.organisation.country or '').strip().upper()
+                if clean != expected:
+                    raise serializers.ValidationError(
+                        f"Workshop country '{clean}' conflicts with organisation country '{expected}'."
                     )
             return clean
         return value
@@ -273,7 +381,16 @@ class QuotationLineItemSerializer(serializers.ModelSerializer):
         return None
 
 
-class WorkshopQuotationSerializer(serializers.ModelSerializer):
+class WorkshopQuotationSerializer(CurrencySerializerDecimalMixin, serializers.ModelSerializer):
+    currency_decimal_fields = (
+        'subtotal_labour',
+        'subtotal_parts',
+        'subtotal_other',
+        'discount_amount',
+        'tax_amount',
+        'total_amount',
+        'deposit_amount',
+    )
     line_items = QuotationLineItemSerializer(many=True, read_only=True)
     booking_number = serializers.CharField(source='booking.booking_number', read_only=True)
     created_by_name = serializers.SerializerMethodField()
@@ -330,19 +447,19 @@ class QuotationLineItemInputSerializer(serializers.Serializer):
     part_number = serializers.CharField(max_length=100, required=False, allow_blank=True, default='')
     catalogue_part_id = serializers.UUIDField(required=False, allow_null=True, default=None)
     quantity = serializers.DecimalField(max_digits=10, decimal_places=2, default=Decimal('1.00'))
-    unit_price = serializers.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    unit_price = serializers.DecimalField(max_digits=18, decimal_places=3, default=Decimal('0.00'))
 
 
 class QuotationCreateUpdateSerializer(serializers.Serializer):
     currency = serializers.CharField(max_length=3, required=False, allow_blank=True)
-    discount_amount = serializers.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    discount_amount = serializers.DecimalField(max_digits=18, decimal_places=3, default=Decimal('0.00'))
     tax_rate_percent = serializers.DecimalField(max_digits=5, decimal_places=2, required=False, allow_null=True)
     valid_until = serializers.DateField(required=False, allow_null=True)
     workshop_notes = serializers.CharField(required=False, allow_blank=True, default='')
     terms_and_conditions = serializers.CharField(required=False, allow_blank=True, default='')
     requires_deposit = serializers.BooleanField(required=False, default=None)
     deposit_percentage = serializers.DecimalField(max_digits=5, decimal_places=2, required=False, default=None)
-    deposit_amount = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, default=None)
+    deposit_amount = serializers.DecimalField(max_digits=18, decimal_places=3, required=False, default=None)
     line_items = QuotationLineItemInputSerializer(many=True, required=True)
 
     def validate_currency(self, value):
@@ -385,14 +502,18 @@ class QuotationDepositVerifySerializer(serializers.Serializer):
     razorpay_signature = serializers.CharField(max_length=255, required=False, allow_blank=True, default='')
     payment_intent_id = serializers.CharField(max_length=255, required=False, allow_blank=True, default='')
     stripe_payment_intent_id = serializers.CharField(max_length=255, required=False, allow_blank=True, default='')
+    session_id = serializers.CharField(max_length=255, required=False, allow_blank=True, default='')
+    checkout_session_id = serializers.CharField(max_length=255, required=False, allow_blank=True, default='')
+    provider_order_id = serializers.CharField(max_length=255, required=False, allow_blank=True, default='')
     client_secret = serializers.CharField(max_length=255, required=False, allow_blank=True, default='')
-    amount = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, default=None)
+    amount = serializers.DecimalField(max_digits=18, decimal_places=3, required=False, default=None)
     currency = serializers.CharField(max_length=3, required=False, allow_blank=True, default='')
     preferred_provider = serializers.CharField(max_length=50, required=False, allow_blank=True, default='')
 
 
 
-class WorkshopRefundSerializer(serializers.ModelSerializer):
+class WorkshopRefundSerializer(CurrencySerializerDecimalMixin, serializers.ModelSerializer):
+    currency_decimal_fields = ('amount',)
     status_display = serializers.CharField(source='get_status_display', read_only=True)
 
     class Meta:
@@ -424,6 +545,8 @@ class WorkshopBookingDetailSerializer(serializers.ModelSerializer):
     active_quotation = serializers.SerializerMethodField()
     workshop_name = serializers.CharField(source='workshop.display_name', read_only=True)
     workshop_city = serializers.CharField(source='workshop.city', read_only=True)
+    workshop_country = serializers.CharField(source='workshop.country', read_only=True)
+    currency = serializers.CharField(source='workshop.currency', read_only=True)
     workshop_phone = serializers.CharField(source='workshop.contact_phone', read_only=True)
     workshop_email = serializers.CharField(source='workshop.contact_email', read_only=True)
     buyer_name = serializers.SerializerMethodField()
@@ -438,6 +561,8 @@ class WorkshopBookingDetailSerializer(serializers.ModelSerializer):
             'workshop',
             'workshop_name',
             'workshop_city',
+            'workshop_country',
+            'currency',
             'workshop_phone',
             'workshop_email',
             'buyer',
@@ -728,23 +853,33 @@ class WorkOrderPartUsageSerializer(serializers.ModelSerializer):
 
 class WorkOrderListSerializer(serializers.ModelSerializer):
     workshop_name = serializers.CharField(source='workshop.display_name', read_only=True)
+    workshop_country = serializers.CharField(source='workshop.country', read_only=True)
     booking_number = serializers.CharField(source='booking.booking_number', read_only=True)
     quotation_number = serializers.CharField(source='quotation.quotation_number', read_only=True)
+    quotation_currency = serializers.CharField(source='quotation.currency', read_only=True)
+    currency = serializers.SerializerMethodField()
+
+    def get_currency(self, obj):
+        if obj.quotation_id and getattr(obj.quotation, 'currency', None):
+            return obj.quotation.currency.upper()
+        if obj.workshop_id and getattr(obj.workshop, 'currency', None):
+            return obj.workshop.currency.upper()
+        return None
     buyer_name = serializers.SerializerMethodField()
     lead_technician_name = serializers.SerializerMethodField()
     status_display = serializers.CharField(source='get_status_display', read_only=True)
-    total_parts_cost = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
+    total_parts_cost = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
     total_actual_labour_minutes = serializers.IntegerField(read_only=True)
     total_estimated_labour_minutes = serializers.IntegerField(read_only=True)
     task_count = serializers.SerializerMethodField()
     assigned_technician_ids = serializers.SerializerMethodField()
     lead_technician_is_active = serializers.SerializerMethodField()
-    authorized_total_amount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
-    approved_change_orders_amount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
+    authorized_total_amount = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
+    approved_change_orders_amount = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
     has_pending_change_orders = serializers.BooleanField(read_only=True)
     settlement_status = serializers.CharField(read_only=True)
-    outstanding_balance = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
-    total_amount_paid = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
+    outstanding_balance = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
+    total_amount_paid = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
     is_fully_settled = serializers.BooleanField(read_only=True)
     vehicle_odometer_unit = serializers.SerializerMethodField()
     odometer_unit_mismatch = serializers.SerializerMethodField()
@@ -770,6 +905,9 @@ class WorkOrderListSerializer(serializers.ModelSerializer):
             'quotation_number',
             'workshop',
             'workshop_name',
+            'workshop_country',
+            'quotation_currency',
+            'currency',
             'buyer',
             'buyer_name',
             'vehicle',
@@ -827,10 +965,11 @@ class WorkOrderSerializer(serializers.ModelSerializer):
     tasks = WorkOrderTaskSerializer(many=True, read_only=True)
     parts_used = WorkOrderPartUsageSerializer(many=True, read_only=True)
     workshop_name = serializers.CharField(source='workshop.display_name', read_only=True)
+    workshop_country = serializers.CharField(source='workshop.country', read_only=True)
     workshop_city = serializers.CharField(source='workshop.city', read_only=True)
     booking_number = serializers.CharField(source='booking.booking_number', read_only=True)
     quotation_number = serializers.CharField(source='quotation.quotation_number', read_only=True)
-    quotation_total = serializers.DecimalField(source='quotation.total_amount', max_digits=12, decimal_places=2, read_only=True)
+    quotation_total = serializers.DecimalField(source='quotation.total_amount', max_digits=18, decimal_places=3, read_only=True)
     quotation_currency = serializers.CharField(source='quotation.currency', read_only=True)
     buyer_name = serializers.SerializerMethodField()
     buyer_email = serializers.CharField(source='buyer.email', read_only=True)
@@ -843,17 +982,17 @@ class WorkOrderSerializer(serializers.ModelSerializer):
     assigned_by_name = serializers.SerializerMethodField()
     quality_inspected_by_name = serializers.SerializerMethodField()
     status_display = serializers.CharField(source='get_status_display', read_only=True)
-    total_parts_cost = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
+    total_parts_cost = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
     total_actual_labour_minutes = serializers.IntegerField(read_only=True)
     total_estimated_labour_minutes = serializers.IntegerField(read_only=True)
     planned_parts = serializers.SerializerMethodField()
     change_orders = serializers.SerializerMethodField()
-    authorized_total_amount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
-    approved_change_orders_amount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
+    authorized_total_amount = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
+    approved_change_orders_amount = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
     has_pending_change_orders = serializers.BooleanField(read_only=True)
     settlement_status = serializers.CharField(read_only=True)
-    outstanding_balance = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
-    total_amount_paid = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
+    outstanding_balance = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
+    total_amount_paid = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
     is_fully_settled = serializers.BooleanField(read_only=True)
     vehicle_odometer_unit = serializers.SerializerMethodField()
     odometer_unit_mismatch = serializers.SerializerMethodField()
@@ -888,6 +1027,7 @@ class WorkOrderSerializer(serializers.ModelSerializer):
             'is_fully_settled',
             'workshop',
             'workshop_name',
+            'workshop_country',
             'workshop_city',
             'buyer',
             'buyer_name',
@@ -1008,7 +1148,7 @@ class WorkOrderPartUsageCreateSerializer(serializers.Serializer):
     catalogue_part_id = serializers.UUIDField(required=False, allow_null=True)
     inventory_item_id = serializers.UUIDField(required=False, allow_null=True)
     quantity = serializers.DecimalField(max_digits=10, decimal_places=2, default=Decimal('1.00'), min_value=Decimal('0.01'))
-    unit_cost = serializers.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'), min_value=Decimal('0.00'))
+    unit_cost = serializers.DecimalField(max_digits=18, decimal_places=3, default=Decimal('0.00'), min_value=Decimal('0.00'))
     idempotency_key = serializers.CharField(max_length=128, required=False, allow_blank=True, allow_null=True, default=None)
 
 
@@ -1093,7 +1233,8 @@ class BuyerWorkOrderPartUsageSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
-class WorkOrderPaymentSerializer(serializers.ModelSerializer):
+class WorkOrderPaymentSerializer(CurrencySerializerDecimalMixin, serializers.ModelSerializer):
+    currency_decimal_fields = ('amount',)
     payment_type_display = serializers.CharField(source='get_payment_type_display', read_only=True)
     status_display = serializers.CharField(source='get_status_display', read_only=True)
 
@@ -1119,18 +1260,38 @@ class WorkOrderPaymentSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
-class WorkOrderInvoiceSerializer(serializers.ModelSerializer):
-    subtotal_amount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
-    total_amount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
-    amount_due = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
-    discount_amount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
+class WorkOrderInvoiceSerializer(CurrencySerializerDecimalMixin, serializers.ModelSerializer):
+    currency_decimal_fields = (
+        'quotation_amount',
+        'approved_change_orders_amount',
+        'deposit_paid_amount',
+        'balance_paid_amount',
+        'total_paid_amount',
+        'subtotal_amount',
+        'discount_amount',
+        'tax_amount',
+        'total_amount',
+        'total_authorized_amount',
+        'outstanding_balance',
+        'amount_due',
+    )
+    subtotal_amount = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
+    total_amount = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
+    amount_due = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
+    discount_amount = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
     workshop_name = serializers.CharField(source='work_order.workshop.display_name', read_only=True)
+    workshop_country = serializers.CharField(source='work_order.workshop.country', read_only=True)
     customer_name = serializers.CharField(source='work_order.buyer.full_name', read_only=True)
+    work_order_number = serializers.CharField(source='work_order.work_order_number', read_only=True)
+    booking_number = serializers.CharField(source='work_order.booking.booking_number', read_only=True)
 
     class Meta:
         model = WorkOrderInvoice
         fields = [
             'id',
+            'work_order',
+            'work_order_number',
+            'booking_number',
             'invoice_number',
             'status',
             'document_type',
@@ -1151,31 +1312,51 @@ class WorkOrderInvoiceSerializer(serializers.ModelSerializer):
             'currency',
             'is_fully_settled',
             'workshop_name',
+            'workshop_country',
             'customer_name',
             'invoice_data',
         ]
         read_only_fields = fields
 
 
-class WorkOrderSettlementDetailSerializer(serializers.Serializer):
+class WorkOrderSettlementDetailSerializer(CurrencySerializerDecimalMixin, serializers.Serializer):
+    currency_decimal_fields = (
+        'original_quotation_amount',
+        'approved_change_orders_amount',
+        'authorized_total_amount',
+        'deposit_paid_amount',
+        'balance_paid_amount',
+        'total_paid_amount',
+        'outstanding_balance',
+    )
     work_order_id = serializers.UUIDField()
     work_order_number = serializers.CharField()
     status = serializers.CharField()
     settlement_status = serializers.CharField()
-    original_quotation_amount = serializers.DecimalField(max_digits=12, decimal_places=2)
-    approved_change_orders_amount = serializers.DecimalField(max_digits=12, decimal_places=2)
-    authorized_total_amount = serializers.DecimalField(max_digits=12, decimal_places=2)
-    deposit_paid_amount = serializers.DecimalField(max_digits=12, decimal_places=2)
-    balance_paid_amount = serializers.DecimalField(max_digits=12, decimal_places=2)
-    total_paid_amount = serializers.DecimalField(max_digits=12, decimal_places=2)
-    outstanding_balance = serializers.DecimalField(max_digits=12, decimal_places=2)
+    original_quotation_amount = serializers.DecimalField(max_digits=18, decimal_places=3)
+    approved_change_orders_amount = serializers.DecimalField(max_digits=18, decimal_places=3)
+    authorized_total_amount = serializers.DecimalField(max_digits=18, decimal_places=3)
+    deposit_paid_amount = serializers.DecimalField(max_digits=18, decimal_places=3)
+    balance_paid_amount = serializers.DecimalField(max_digits=18, decimal_places=3)
+    total_paid_amount = serializers.DecimalField(max_digits=18, decimal_places=3)
+    outstanding_balance = serializers.DecimalField(max_digits=18, decimal_places=3)
     is_fully_settled = serializers.BooleanField()
     currency = serializers.CharField()
     payments = WorkOrderPaymentSerializer(many=True)
     invoice = WorkOrderInvoiceSerializer(allow_null=True)
 
 
-class BuyerWorkOrderSerializer(serializers.ModelSerializer):
+class BuyerWorkOrderSerializer(CurrencySerializerDecimalMixin, serializers.ModelSerializer):
+    currency_decimal_fields = (
+        'quotation_total',
+        'authorized_total_amount',
+        'approved_change_orders_amount',
+        'original_quotation_amount',
+        'verified_deposit_amount',
+        'verified_balance_paid_amount',
+        'total_amount_paid',
+        'outstanding_balance',
+    )
     tasks = BuyerWorkOrderTaskSerializer(many=True, read_only=True)
     parts_used = BuyerWorkOrderPartUsageSerializer(many=True, read_only=True)
     change_orders = serializers.SerializerMethodField()
@@ -1185,16 +1366,16 @@ class BuyerWorkOrderSerializer(serializers.ModelSerializer):
     workshop_city = serializers.CharField(source='workshop.city', read_only=True)
     booking_number = serializers.CharField(source='booking.booking_number', read_only=True)
     quotation_number = serializers.CharField(source='quotation.quotation_number', read_only=True)
-    quotation_total = serializers.DecimalField(source='quotation.total_amount', max_digits=12, decimal_places=2, read_only=True)
+    quotation_total = serializers.DecimalField(source='quotation.total_amount', max_digits=18, decimal_places=3, read_only=True)
     quotation_currency = serializers.CharField(source='quotation.currency', read_only=True)
-    authorized_total_amount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
-    approved_change_orders_amount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
+    authorized_total_amount = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
+    approved_change_orders_amount = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
     has_pending_change_orders = serializers.BooleanField(read_only=True)
-    original_quotation_amount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
-    verified_deposit_amount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
-    verified_balance_paid_amount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
-    total_amount_paid = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
-    outstanding_balance = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
+    original_quotation_amount = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
+    verified_deposit_amount = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
+    verified_balance_paid_amount = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
+    total_amount_paid = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
+    outstanding_balance = serializers.DecimalField(max_digits=18, decimal_places=3, read_only=True)
     is_fully_settled = serializers.BooleanField(read_only=True)
     settlement_status_display = serializers.CharField(source='get_settlement_status_display', read_only=True)
     vehicle_odometer_unit = serializers.SerializerMethodField()
@@ -1303,11 +1484,20 @@ class ChangeOrderLineItemCreateSerializer(serializers.Serializer):
     part_number = serializers.CharField(max_length=100, required=False, allow_blank=True, default='')
     catalogue_part_id = serializers.UUIDField(required=False, allow_null=True, default=None)
     quantity = serializers.DecimalField(max_digits=10, decimal_places=2, default=Decimal('1.00'), min_value=Decimal('0.01'))
-    unit_price = serializers.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'), min_value=Decimal('0.00'))
+    unit_price = serializers.DecimalField(max_digits=18, decimal_places=3, default=Decimal('0.00'), min_value=Decimal('0.00'))
     estimated_labour_minutes = serializers.IntegerField(required=False, allow_null=True, min_value=1)
 
 
-class ChangeOrderSerializer(serializers.ModelSerializer):
+class ChangeOrderSerializer(CurrencySerializerDecimalMixin, serializers.ModelSerializer):
+    currency_decimal_fields = (
+        'subtotal_labour',
+        'subtotal_parts',
+        'subtotal_other',
+        'discount_amount',
+        'tax_amount',
+        'additional_amount',
+        'revised_authorized_total',
+    )
     line_items = ChangeOrderLineItemSerializer(many=True, read_only=True)
     work_order_number = serializers.CharField(source='work_order.work_order_number', read_only=True)
     status_display = serializers.CharField(source='get_status_display', read_only=True)
@@ -1366,11 +1556,20 @@ class ChangeOrderSerializer(serializers.ModelSerializer):
         return None
 
 
-class BuyerChangeOrderSerializer(serializers.ModelSerializer):
+class BuyerChangeOrderSerializer(CurrencySerializerDecimalMixin, serializers.ModelSerializer):
     """
     Sanitized change order serializer for customer review and authorization.
     Protects workshop internal operational notes.
     """
+    currency_decimal_fields = (
+        'subtotal_labour',
+        'subtotal_parts',
+        'subtotal_other',
+        'discount_amount',
+        'tax_amount',
+        'additional_amount',
+        'revised_authorized_total',
+    )
     line_items = ChangeOrderLineItemSerializer(many=True, read_only=True)
     work_order_number = serializers.CharField(source='work_order.work_order_number', read_only=True)
     status_display = serializers.CharField(source='get_status_display', read_only=True)
@@ -1407,7 +1606,7 @@ class BuyerChangeOrderSerializer(serializers.ModelSerializer):
 class ChangeOrderCreateSerializer(serializers.Serializer):
     currency = serializers.CharField(max_length=3, required=False, allow_blank=True)
     reason = serializers.CharField(required=True, min_length=5, max_length=2000)
-    discount_amount = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, default=Decimal('0.00'), min_value=Decimal('0.00'))
+    discount_amount = serializers.DecimalField(max_digits=18, decimal_places=3, required=False, default=Decimal('0.00'), min_value=Decimal('0.00'))
     tax_rate_percent = serializers.DecimalField(max_digits=5, decimal_places=2, required=False, allow_null=True)
     workshop_notes = serializers.CharField(required=False, allow_blank=True, default='')
     submit_for_approval = serializers.BooleanField(required=False, default=False)
@@ -1494,19 +1693,13 @@ class WorkshopReviewSerializer(serializers.ModelSerializer):
         ]
 
     def get_buyer_name(self, obj) -> str:
-        if obj.buyer:
-            full = getattr(obj.buyer, 'full_name', '')
-            if full:
-                parts = full.split()
-                if len(parts) > 1:
-                    return f"{parts[0]} {parts[-1][0]}."
-                return full
-            return obj.buyer.email.split('@')[0]
-        return "Customer"
+        from common.privacy import safe_public_abbreviated_name
+        return safe_public_abbreviated_name(getattr(obj, 'buyer', None), fallback="Customer")
 
     def get_workshop_replied_by_name(self, obj) -> str | None:
+        from common.privacy import safe_public_display_name
         if obj.workshop_replied_by:
-            return getattr(obj.workshop_replied_by, 'full_name', None) or obj.workshop_replied_by.email.split('@')[0]
+            return safe_public_display_name(obj.workshop_replied_by, fallback="Workshop Team")
         return None
 
     def get_vehicle_display(self, obj) -> str | None:
@@ -1827,6 +2020,7 @@ def _compute_schedule_urgency(work_order: WorkOrder) -> str:
 class TechnicianWorkOrderListSerializer(serializers.ModelSerializer):
     """Technician-safe work order summary excluding financials and manager internal notes."""
     workshop_name = serializers.CharField(source='workshop.display_name', read_only=True)
+    workshop_country = serializers.CharField(source='workshop.country', read_only=True)
     workshop_city = serializers.CharField(source='workshop.city', read_only=True)
     booking_number = serializers.CharField(source='booking.booking_number', read_only=True)
     quotation_number = serializers.CharField(source='quotation.quotation_number', read_only=True)
@@ -1860,6 +2054,7 @@ class TechnicianWorkOrderListSerializer(serializers.ModelSerializer):
             'quotation_number',
             'workshop',
             'workshop_name',
+            'workshop_country',
             'workshop_city',
             'buyer_name',
             'vehicle',

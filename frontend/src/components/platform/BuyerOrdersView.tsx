@@ -19,6 +19,16 @@ import {
   resolveMediaUrl,
 } from "@/lib/api/client";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
+import { useCart } from "@/context/CartContext";
+import { formatCurrencyAmount, getCurrencyDecimalPlaces } from "@/lib/currencies";
+import { parseMajorToMinor } from "@/lib/money";
+import { formatBuyerMonetaryAmount, getTaxRegimeDisplay } from "@/lib/buyer-currency";
+import {
+  isOrderEligibleForOnlinePayment,
+  isValidStripeCheckoutUrl,
+  resolvePaymentProvider,
+  resolveStripeReturnOrder,
+} from "@/lib/payment-helpers";
 import {
   Package,
   Clock,
@@ -73,6 +83,7 @@ export default function BuyerOrdersView({
   initialSection,
 }: BuyerOrdersViewProps) {
   const { user } = useAuth();
+  const { clearCart } = useCart();
 
   // Navigation: Orders / Vehicles / Returns / Disputes / Reviews
   const [activeSection, setActiveSection] = useState<"orders" | "vehicles" | "returns" | "disputes" | "reviews">(
@@ -304,6 +315,214 @@ export default function BuyerOrdersView({
   }, [initialOrderId, orders]);
 
   const processedStripeSessionsRef = useRef<Set<string>>(new Set());
+  const payingOrderLockRef = useRef<Set<string>>(new Set());
+  const [payingOrderId, setPayingOrderId] = useState<string | null>(null);
+
+  const loadRazorpayScript = (): Promise<boolean> => {
+    return new Promise((resolve) => {
+      if (typeof window === "undefined") {
+        resolve(false);
+        return;
+      }
+      const w = window as unknown as { Razorpay?: unknown };
+      if (w.Razorpay) {
+        resolve(true);
+        return;
+      }
+      const existing = document.getElementById("razorpay-checkout-js");
+      if (existing) {
+        if (w.Razorpay) resolve(true);
+        else {
+          existing.addEventListener("load", () => resolve(true));
+          existing.addEventListener("error", () => resolve(false));
+        }
+        return;
+      }
+      const script = document.createElement("script");
+      script.id = "razorpay-checkout-js";
+      script.src = "https://checkout.razorpay.com/v1/checkout.js";
+      script.async = true;
+      script.onload = () => resolve(true);
+      script.onerror = () => resolve(false);
+      document.body.appendChild(script);
+    });
+  };
+
+  const handlePayNowOrder = async (order: PlatformOrder) => {
+    if (!isOrderEligibleForOnlinePayment(order)) return;
+    if (payingOrderId || payingOrderLockRef.current.has(order.id)) return;
+
+    payingOrderLockRef.current.add(order.id);
+    setPayingOrderId(order.id);
+    setError(null);
+
+    const releaseLock = () => {
+      payingOrderLockRef.current.delete(order.id);
+      setPayingOrderId((prev) => (prev === order.id ? null : prev));
+    };
+
+    try {
+      const origin = typeof window !== "undefined" ? window.location.origin : "";
+      const returnUrl = origin
+        ? `${origin}/platform?tab=my_orders&stripe_checkout=true&order_id=${encodeURIComponent(order.id)}`
+        : undefined;
+      const cancelUrl = origin
+        ? `${origin}/platform?tab=my_orders&stripe_checkout=cancelled&order_id=${encodeURIComponent(order.id)}`
+        : undefined;
+
+      const sessionRes = await api.marketplace.createPaymentSession(order.id, {
+        return_url: returnUrl,
+        cancel_url: cancelUrl,
+      });
+      const session = sessionRes?.payment_session;
+
+      if (!session || session.is_available === false) {
+        setError(session?.error || "Online payment gateway is currently unavailable for this order.");
+        releaseLock();
+        return;
+      }
+
+      if (session.expires_in_seconds !== undefined && session.expires_in_seconds <= 15) {
+        setError("Payment session has expired. Please cancel this unpaid order or contact support.");
+        releaseLock();
+        return;
+      }
+
+      const resolvedProvider = resolvePaymentProvider(
+        session.provider,
+        session.currency || order.currency
+      );
+      if (!resolvedProvider.provider) {
+        setError(
+          resolvedProvider.error ||
+            "Unable to determine a valid payment gateway for this order."
+        );
+        releaseLock();
+        return;
+      }
+
+      const isStripe = resolvedProvider.provider === "STRIPE";
+
+      if (isStripe) {
+        const checkoutUrl = String(session.checkout_url || session.url || "").trim();
+        if (isValidStripeCheckoutUrl(checkoutUrl)) {
+          window.location.assign(checkoutUrl);
+          return;
+        }
+        setError(
+          session.error ||
+            "Unable to launch Stripe Checkout: Payment gateway did not return a valid hosted checkout URL."
+        );
+        releaseLock();
+        return;
+      }
+
+      const loaded = await loadRazorpayScript();
+      const RazorpayClass = (
+        window as unknown as {
+          Razorpay?: new (opts: Record<string, unknown>) => {
+            open: () => void;
+            on: (evt: string, handler: (resp: Record<string, unknown>) => void) => void;
+          };
+        }
+      ).Razorpay;
+
+      if (!loaded || !RazorpayClass) {
+        setError("Unable to load Razorpay Checkout SDK. Please check your network connection and retry.");
+        releaseLock();
+        return;
+      }
+
+      const rzpCurr = session.currency || order.currency || "";
+      const options = {
+        key: session.key_id || process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID || "rzp_test_placeholder_key",
+        amount:
+          session.amount_minor ||
+          parseMajorToMinor(String(order.total_amount || "0"), getCurrencyDecimalPlaces(rzpCurr)) ||
+          0,
+        currency: rzpCurr,
+        name: "DriverXtra Platform",
+        description: `Order ${order.order_number}`,
+        order_id: session.provider_order_id || order.payment_reference || "",
+        prefill: {
+          name: order.shipping_name || user?.fullName || "",
+          email: user?.email || "",
+          contact: order.shipping_phone || "",
+        },
+        notes: {
+          order_number: order.order_number,
+          order_id: order.id,
+        },
+        theme: { color: "#f59e0b" },
+        modal: {
+          confirm_close: true,
+          ondismiss: () => {
+            releaseLock();
+            setError("Payment checkout was dismissed. You can retry Pay Now below at any time.");
+          },
+        },
+        handler: async (resp: {
+          razorpay_payment_id: string;
+          razorpay_order_id: string;
+          razorpay_signature: string;
+        }) => {
+          try {
+            const verifyRes = await api.marketplace.verifyPayment(order.id, {
+              razorpay_payment_id: resp.razorpay_payment_id,
+              razorpay_order_id: resp.razorpay_order_id,
+              razorpay_signature: resp.razorpay_signature,
+              amount: order.total_amount,
+              currency: order.currency,
+            });
+            if (verifyRes.status === "success" && verifyRes.order) {
+              clearCart();
+              setOrders((prev) =>
+                prev.map((o) => (o.id === verifyRes.order!.id ? verifyRes.order! : o))
+              );
+              setSelectedOrder((prev) =>
+                prev?.id === verifyRes.order!.id ? verifyRes.order! : prev
+              );
+              setSuccessBanner(
+                `Payment confirmed for order ${verifyRes.order.order_number}!`
+              );
+            } else {
+              setError(verifyRes.error || "Payment verification failed.");
+            }
+          } catch (vErr: unknown) {
+            setError(vErr instanceof Error ? vErr.message : "Payment verification failed.");
+          } finally {
+            releaseLock();
+          }
+        },
+      };
+
+      const rzp = new RazorpayClass(options);
+      rzp.on("payment.failed", async (resp: Record<string, unknown>) => {
+        const errObj = (resp?.error as Record<string, unknown> | undefined) || {};
+        const desc = String(errObj.description || "Payment failed or was declined.");
+        const meta = (errObj.metadata as Record<string, unknown> | undefined) || {};
+        const payId = String(meta.payment_id || errObj.payment_id || "");
+        const code = String(errObj.code || "");
+        try {
+          await api.marketplace.reportPaymentFailure(order.id, {
+            reason: desc,
+            error_description: desc,
+            payment_id: payId,
+            error_code: code,
+          });
+        } catch (reportErr) {
+          console.warn("Could not report payment failure:", reportErr);
+        }
+        setError(`Payment failed: ${desc}. Please retry using Pay Now.`);
+        releaseLock();
+        void loadOrders();
+      });
+      rzp.open();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to initiate payment session.");
+      releaseLock();
+    }
+  };
 
   const cleanStripeReturnUrl = () => {
     if (typeof window === "undefined") return;
@@ -337,35 +556,41 @@ export default function BuyerOrdersView({
           setError("Stripe payment was cancelled or abandoned. You can complete payment for your order below.");
         }
       });
-      if (orderIdHint) {
-        api.marketplace
-          .listOrders()
-          .then((allOrders) => {
-            if (!ignore && Array.isArray(allOrders)) {
-              setOrders(allOrders);
-              const found = allOrders.find(
-                (o) => o.id === orderIdHint || o.order_number === orderIdHint
-              );
+      api.marketplace
+        .listOrders()
+        .then((allOrders) => {
+          if (!ignore && Array.isArray(allOrders)) {
+            setOrders(allOrders);
+            if (orderIdHint) {
+              const found = resolveStripeReturnOrder(allOrders, orderIdHint, null);
               if (found) {
                 setSelectedOrder(found);
               }
             }
-          })
-          .catch((e) => console.warn("Could not load order for cancelled checkout:", e));
-      }
+          }
+        })
+        .catch((e) => console.warn("Could not load order for cancelled checkout:", e));
       return () => {
         ignore = true;
       };
     }
 
-    if (stripeCheckout === "true" && sessionId) {
+    if (stripeCheckout === "true") {
+      if (!sessionId || !sessionId.trim()) {
+        cleanStripeReturnUrl();
+        queueMicrotask(() => {
+          setError(
+            "Stripe checkout returned without a valid session identifier. Please click Pay Now on your pending order to retry."
+          );
+        });
+        return;
+      }
+
       if (processedStripeSessionsRef.current.has(sessionId)) {
         return;
       }
       processedStripeSessionsRef.current.add(sessionId);
 
-      // Clean Stripe query parameters from the URL immediately so back/refresh doesn't re-trigger,
-      // while preserving tab=my_orders and any other parameters
       cleanStripeReturnUrl();
 
       api.marketplace
@@ -374,48 +599,59 @@ export default function BuyerOrdersView({
           if (Array.isArray(allOrders)) {
             setOrders(allOrders);
 
-            // Prioritize matching order by order_id hint if provided
-            let target: PlatformOrder | undefined;
-            if (orderIdHint) {
-              target = allOrders.find(
-                (o) => o.id === orderIdHint || o.order_number === orderIdHint
-              );
-            }
+            const target = resolveStripeReturnOrder(allOrders, orderIdHint, sessionId);
             if (!target) {
-              target = allOrders.find(
-                (o) => o.payment_reference === sessionId || o.payment_status === "PENDING"
+              setError(
+                "Could not locate the matching order for this Stripe payment session. Please review your orders below."
               );
+              return;
             }
 
-            if (target) {
-              try {
-                const res = await api.marketplace.verifyPayment(target.id, {
-                  session_id: sessionId,
-                });
-                if (res.status === "success") {
-                  setSuccessBanner("Stripe payment confirmed and order verified successfully!");
-                  const updatedOrders = await api.marketplace.listOrders();
-                  if (Array.isArray(updatedOrders)) {
-                    setOrders(updatedOrders);
-                    const updatedTarget = updatedOrders.find((o) => o.id === target?.id);
-                    if (updatedTarget) {
-                      setSelectedOrder(updatedTarget);
-                    }
+            if (target.payment_status === "PAID") {
+              clearCart();
+              setSelectedOrder(target);
+              setSuccessBanner("Stripe payment confirmed and order verified successfully!");
+              return;
+            }
+
+            try {
+              const res = await api.marketplace.verifyPayment(target.id, {
+                session_id: sessionId,
+              });
+              if (res.status === "success") {
+                clearCart();
+                setSuccessBanner("Stripe payment confirmed and order verified successfully!");
+                const updatedOrders = await api.marketplace.listOrders();
+                if (Array.isArray(updatedOrders)) {
+                  setOrders(updatedOrders);
+                  const updatedTarget = updatedOrders.find((o) => o.id === target.id);
+                  if (updatedTarget) {
+                    setSelectedOrder(updatedTarget);
                   }
-                } else {
-                  setError(res.error || "Payment verification could not be completed.");
-                  loadOrders();
                 }
-              } catch (vErr) {
-                console.warn("Stripe verification call failed:", vErr);
-                loadOrders();
+              } else {
+                setError(res.error || "Payment verification could not be completed.");
+                void loadOrders();
               }
+            } catch (vErr: unknown) {
+              setError(
+                vErr instanceof Error
+                  ? vErr.message
+                  : "Payment verification failed or session expired. You can retry payment below."
+              );
+              void loadOrders();
             }
           }
         })
-        .catch((e) => console.warn("Failed to load orders during Stripe return:", e));
+        .catch((e: unknown) => {
+          setError(
+            e instanceof Error
+              ? e.message
+              : "Failed to verify Stripe checkout return. Please refresh and check your order."
+          );
+        });
     }
-  }, [loadOrders]);
+  }, [loadOrders, clearCart]);
 
   // Direct cancel order (before confirmation)
   const handleCancelOrder = async () => {
@@ -1141,7 +1377,9 @@ export default function BuyerOrdersView({
                             </div>
                             {item.mpn && (
                               <div className="text-[10px] text-slate-400 font-mono mt-0.5">
-                                MPN: {item.mpn} · GST: {Number(item.gst_rate)}%
+                                MPN: {item.mpn} ·{" "}
+                                {getTaxRegimeDisplay(null, { currency: order.currency }).label}:{" "}
+                                {Number(item.gst_rate)}%
                               </div>
                             )}
 
@@ -1167,10 +1405,10 @@ export default function BuyerOrdersView({
                           </div>
                           <div className="text-right shrink-0">
                             <span className="text-slate-500 text-[11px] block">
-                              Qty: {item.quantity} × {order.currency} {Number(item.unit_price).toFixed(2)}
+                              Qty: {item.quantity} × {formatCurrencyAmount(item.unit_price, order.currency)}
                             </span>
                             <span className="font-mono font-bold text-slate-900">
-                              {order.currency} {Number(item.total_amount).toFixed(2)}
+                              {formatCurrencyAmount(item.total_amount, order.currency)}
                             </span>
                           </div>
                         </div>
@@ -1191,11 +1429,31 @@ export default function BuyerOrdersView({
                       <div className="text-right">
                         <span className="text-[10px] uppercase font-bold text-slate-400 block">Total</span>
                         <span className="font-mono font-black text-base text-slate-900">
-                          {order.currency} {Number(order.total_amount).toFixed(2)}
+                          {formatCurrencyAmount(order.total_amount, order.currency)}
                         </span>
                       </div>
 
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap justify-end">
+                        {isOrderEligibleForOnlinePayment(order) && (
+                          <button
+                            type="button"
+                            onClick={() => handlePayNowOrder(order)}
+                            disabled={payingOrderId !== null}
+                            className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 text-xs font-black transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+                          >
+                            {payingOrderId === order.id ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                <span>Processing...</span>
+                              </>
+                            ) : (
+                              <>
+                                <CreditCard className="w-3.5 h-3.5" />
+                                <span>Pay Now</span>
+                              </>
+                            )}
+                          </button>
+                        )}
                         {/* Return or Cancel Action */}
                         {order.status !== "CANCELLED" && (
                           <button
@@ -1467,7 +1725,7 @@ export default function BuyerOrdersView({
 
                         <div className="text-right">
                           <span className="font-mono font-black text-base text-slate-900">
-                            {rf.currency} {Number(rf.amount).toFixed(2)}
+                            {formatBuyerMonetaryAmount(rf.amount, rf.currency)}
                           </span>
                         </div>
                       </div>
@@ -2362,10 +2620,10 @@ export default function BuyerOrdersView({
                         </div>
                         <div className="text-right shrink-0">
                           <div className="text-xs text-slate-400">
-                            {item.quantity} × {selectedOrder.currency} {Number(item.unit_price).toFixed(2)}
+                            {item.quantity} × {formatBuyerMonetaryAmount(item.unit_price, selectedOrder.currency)}
                           </div>
                           <div className="font-mono font-black text-sm text-slate-900 mt-0.5">
-                            {selectedOrder.currency} {Number(item.total_amount).toFixed(2)}
+                            {formatBuyerMonetaryAmount(item.total_amount, selectedOrder.currency)}
                           </div>
                         </div>
                       </div>
@@ -2406,7 +2664,10 @@ export default function BuyerOrdersView({
                         <div key={rf.id} className="p-2.5 rounded-xl bg-white border border-slate-200 flex items-center justify-between">
                           <div>
                             <span className="font-mono font-bold text-slate-900">{rf.refund_number}</span>
-                            <span className="text-slate-600"> · {rf.currency} {Number(rf.amount).toFixed(2)} ({rf.refund_method})</span>
+                            <span className="text-slate-600">
+                              {" "}
+                              · {formatBuyerMonetaryAmount(rf.amount, rf.currency)} ({rf.refund_method})
+                            </span>
                           </div>
                           <span className="font-bold text-emerald-700">{rf.status}</span>
                         </div>
@@ -2436,23 +2697,43 @@ export default function BuyerOrdersView({
                   </h4>
                   <div className="flex justify-between">
                     <span>Taxable Subtotal:</span>
-                    <span className="font-mono">{selectedOrder.currency} {Number(selectedOrder.subtotal_taxable_amount).toFixed(2)}</span>
+                    <span className="font-mono">{formatCurrencyAmount(selectedOrder.subtotal_taxable_amount, selectedOrder.currency)}</span>
                   </div>
                   <div className="flex justify-between">
                     <span>Total Taxes:</span>
-                    <span className="font-mono">+{selectedOrder.currency} {Number(selectedOrder.total_tax_amount).toFixed(2)}</span>
+                    <span className="font-mono">+{formatCurrencyAmount(selectedOrder.total_tax_amount, selectedOrder.currency)}</span>
                   </div>
                   <div className="flex justify-between text-base font-black text-amber-400 pt-1 border-t border-slate-800">
                     <span>Grand Total:</span>
-                    <span className="font-mono">{selectedOrder.currency} {Number(selectedOrder.total_amount).toFixed(2)}</span>
+                    <span className="font-mono">{formatCurrencyAmount(selectedOrder.total_amount, selectedOrder.currency)}</span>
                   </div>
                 </div>
               </div>
             </div>
 
             {/* Modal Footer */}
-            <div className="p-4 sm:p-5 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-3 shrink-0">
-              <div className="flex items-center gap-2">
+            <div className="p-4 sm:p-5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
+              <div className="flex flex-wrap items-center gap-2">
+                {isOrderEligibleForOnlinePayment(selectedOrder) && (
+                  <button
+                    type="button"
+                    onClick={() => handlePayNowOrder(selectedOrder)}
+                    disabled={payingOrderId !== null}
+                    className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {payingOrderId === selectedOrder.id ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Processing...</span>
+                      </>
+                    ) : (
+                      <>
+                        <CreditCard className="w-3.5 h-3.5" />
+                        <span>Pay Now ({formatCurrencyAmount(selectedOrder.total_amount, selectedOrder.currency)})</span>
+                      </>
+                    )}
+                  </button>
+                )}
                 {selectedOrder.status !== "CANCELLED" && (
                   <button
                     type="button"

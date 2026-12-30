@@ -772,4 +772,23 @@ test("prompts Seller+Technician to switch to WORKSHOP for WorkOrder notification
     assert.equal(ownerWoCreated.itemData?.subtab, "work_orders");
     assert.equal(ownerWoCreated.itemData?.workOrderId, "wo-9001");
   }
+
+  // 8. Refund / Return notifications with order_id resolve type "order" so BuyerOrdersView opens the order
+  const buyerUser = makeUser({ activeRole: "BUYER", rawRoles: ["BUYER"], organisations: [] });
+  const refundNav = resolveNotificationNavigation(
+    {
+      event_type: "marketplace.refund.approved",
+      link: "/platform?tab=my_orders&order_id=ord-9999",
+      resource_type: "Refund",
+      resource_id: "ref-1111",
+    },
+    "BUYER",
+    buyerUser,
+  );
+  assert.equal(refundNav.kind, "navigate");
+  if (refundNav.kind === "navigate") {
+    assert.equal(refundNav.tab, "my_orders");
+    assert.equal(refundNav.itemData?.type, "order");
+    assert.equal(refundNav.itemData?.id, "ord-9999");
+  }
 });

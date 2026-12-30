@@ -533,9 +533,38 @@ def test_duplicate_fee_sku_is_rejected(subscription_market, customer):
 
 
 @pytest.mark.django_db
-def test_appendix_a_parts_basket_golden_vector(maker, checker, customer, seller_org):
+def test_appendix_a_parts_basket_golden_vector(maker, checker, customer, seller_org, monkeypatch):
     """Goods $100.00; discount $10.00; shipping $6.00; tax $7.20; fee 8% of goods net of discount.
     Expected: buyer payable $103.20; fee base $90.00; platform fee $7.20 (borne by the seller)."""
+    from dataclasses import replace
+    from decimal import Decimal
+    from platform_core.regional.specs import GLOBAL_COUNTRY_CATALOG
+    from platform_core.regional.payment_interface import InternationalStripePaymentRegionalConfig
+    from platform_core.regional.tax_interface import GenericCountryTaxConfig
+    from platform_core.regional.choices import TaxScheme
+
+    base_us = GLOBAL_COUNTRY_CATALOG['US']
+    ready_us = replace(
+        base_us,
+        tax_config=GenericCountryTaxConfig(
+            tax_scheme=TaxScheme.SALES_TAX,
+            tax_id_label='Sales Tax ID',
+            tax_components=['STATE_TAX'],
+            standard_candidate_rate=Decimal('8.00'),
+            tax_inclusive=False,
+            tax_ready=True,
+        ),
+        payment_config=InternationalStripePaymentRegionalConfig(
+            currency_code='USD',
+            domestic_methods=['CARDS'],
+            settlement_currency='GBP',
+            merchant_eligible=True,
+        ),
+        tax_ready=True,
+        provider_ready=True,
+    )
+    monkeypatch.setitem(GLOBAL_COUNTRY_CATALOG, 'US', ready_us)
+
     approve_profile(make_profile(
         maker, code='US-PARTS-FACILITATED', country='US', vertical='PARTS', profile_type='FACILITATED_ORDER',
         seller_of_record='THIRD_PARTY_SELLER', service_performer='NONE', platform_role='MARKETPLACE_FACILITATOR',
@@ -564,7 +593,36 @@ def test_appendix_a_parts_basket_golden_vector(maker, checker, customer, seller_
 
 
 @pytest.mark.django_db
-def test_facilitated_order_requires_named_seller_of_record(maker, checker, customer):
+def test_facilitated_order_requires_named_seller_of_record(maker, checker, customer, monkeypatch):
+    from dataclasses import replace
+    from decimal import Decimal
+    from platform_core.regional.specs import GLOBAL_COUNTRY_CATALOG
+    from platform_core.regional.payment_interface import InternationalStripePaymentRegionalConfig
+    from platform_core.regional.tax_interface import GenericCountryTaxConfig
+    from platform_core.regional.choices import TaxScheme
+
+    base_us = GLOBAL_COUNTRY_CATALOG['US']
+    ready_us = replace(
+        base_us,
+        tax_config=GenericCountryTaxConfig(
+            tax_scheme=TaxScheme.SALES_TAX,
+            tax_id_label='Sales Tax ID',
+            tax_components=['STATE_TAX'],
+            standard_candidate_rate=Decimal('8.00'),
+            tax_inclusive=False,
+            tax_ready=True,
+        ),
+        payment_config=InternationalStripePaymentRegionalConfig(
+            currency_code='USD',
+            domestic_methods=['CARDS'],
+            settlement_currency='GBP',
+            merchant_eligible=True,
+        ),
+        tax_ready=True,
+        provider_ready=True,
+    )
+    monkeypatch.setitem(GLOBAL_COUNTRY_CATALOG, 'US', ready_us)
+
     approve_profile(make_profile(
         maker, code='US-PARTS-FACILITATED', country='US', vertical='PARTS', profile_type='FACILITATED_ORDER',
         seller_of_record='THIRD_PARTY_SELLER', service_performer='NONE', platform_role='MARKETPLACE_FACILITATOR',

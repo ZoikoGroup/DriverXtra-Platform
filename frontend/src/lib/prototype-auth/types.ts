@@ -37,6 +37,9 @@ export interface PrototypeUser {
   is_staff?: boolean;
   is_superuser?: boolean;
   organisations?: BackendOrganisationSummary[];
+  preferred_country?: string;
+  preferred_currency?: string;
+  ip_suggested_country?: string;
   created_at?: string;
   date_joined?: string;
 }
@@ -59,5 +62,11 @@ export interface AuthContextType {
   switchRole: (role: CanonicalRole | string) => Promise<boolean>;
   availablePrototypeUsers: PrototypeUser[];
   refreshProfile: () => Promise<void>;
-  updateProfile: (data: { first_name?: string; last_name?: string; phone_number?: string }) => Promise<boolean>;
+  updateProfile: (data: {
+    first_name?: string;
+    last_name?: string;
+    phone_number?: string;
+    preferred_country?: string;
+    preferred_currency?: string;
+  }) => Promise<boolean>;
 }

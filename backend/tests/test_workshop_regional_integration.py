@@ -1252,3 +1252,88 @@ class TestStageCFinalTaxAuthorizationEnforcement:
         assert resp.status_code == status.HTTP_400_BAD_REQUEST
         assert "not tax registered" in str(resp.data.get('message', '')).lower()
 
+    def test_quotation_issue_and_change_order_submit_block_on_blocked_tax_status(
+        self, db, admin_user, buyer_user
+    ):
+        """Quotations and ChangeOrders with BLOCKED tax_breakdown cannot be issued or submitted."""
+        from apps.workshops.models import QuotationLineItem, ChangeOrder, WorkOrder, WorkOrderStatusChoices
+        from apps.workshops.services import QuotationService, ChangeOrderService
+
+        org = Organisation.objects.create(
+            name="Blocked Tax Garage",
+            slug="blocked-tax-garage",
+            type=OrganisationTypeChoices.WORKSHOP,
+            country="IN",
+            jurisdiction="IN-TG",
+            created_by=admin_user,
+        )
+        org.add_member(admin_user, role=OrganisationRoleChoices.OWNER)
+        profile = WorkshopProfile.objects.create(
+            organisation=org,
+            business_name="Blocked Tax Garage",
+            city="Hyderabad",
+            country="IN",
+            currency="INR",
+            is_tax_registered=True,
+            can_collect_tax=False,
+            is_verified=True,
+        )
+        vehicle = GarageVehicle.objects.create(
+            user=buyer_user,
+            make="Maruti",
+            model="Swift",
+            year=2022,
+            registration_plate="TS09BL0001",
+            odometer_unit="km",
+        )
+        booking = WorkshopBooking.objects.create(
+            workshop=profile,
+            buyer=buyer_user,
+            vehicle=vehicle,
+            preferred_date=date.today(),
+        )
+        quote = QuotationService.create_or_revise_quotation(
+            booking=booking,
+            data={
+                "line_items": [{"item_type": "LABOUR", "description": "Engine tune", "unit_price": "1000.00", "quantity": 1}],
+            },
+            actor=admin_user,
+        )
+        assert (quote.tax_breakdown or {}).get("document_type") == "BLOCKED"
+        assert quote.tax_amount == Decimal("0.00")
+
+        with pytest.raises(DjangoValidationError) as exc:
+            QuotationService.issue_quotation(quote, actor=admin_user)
+        assert "blocked tax status" in str(exc.value).lower()
+
+        # Also check ChangeOrder submission blocks when tax_breakdown.document_type == BLOCKED
+        profile.can_collect_tax = True
+        profile.save(update_fields=["can_collect_tax"])
+        accepted_quote = QuotationService.create_or_revise_quotation(
+            booking=booking,
+            data={
+                "line_items": [{"item_type": "LABOUR", "description": "Baseline check", "unit_price": "1000.00", "quantity": 1}],
+            },
+            actor=admin_user,
+        )
+        QuotationService.issue_quotation(accepted_quote, actor=admin_user)
+        QuotationService.accept_quotation(accepted_quote, buyer=buyer_user)
+        booking.refresh_from_db()
+        wo = booking.work_order
+        profile.can_collect_tax = False
+        profile.save(update_fields=["can_collect_tax"])
+        wo.workshop.refresh_from_db()
+
+        co = ChangeOrderService.create_change_order(
+            work_order=wo,
+            data={
+                "reason": "Extra suspension arm work",
+                "line_items": [{"item_type": "LABOUR", "description": "Arm swap", "unit_price": "500.00", "quantity": 1}],
+            },
+            actor=admin_user,
+        )
+        assert (co.tax_breakdown or {}).get("document_type") == "BLOCKED"
+        with pytest.raises(DjangoValidationError) as exc2:
+            ChangeOrderService.submit_change_order(co, actor=admin_user)
+        assert "blocked tax status" in str(exc2.value).lower()
+

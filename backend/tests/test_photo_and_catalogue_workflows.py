@@ -1,4 +1,5 @@
 import pytest
+from decimal import Decimal
 from rest_framework import status
 from apps.identity.models import User, RoleChoices, Permission
 from apps.catalogue.models import (
@@ -173,7 +174,7 @@ class TestSellerPhotoManagement:
             model=model_m3,
             variant=variant_m3,
             year=2023,
-            price=60000.00,
+            price=Decimal('60000.00'),
             mileage=5000,
             fuel_type=FuelTypeChoices.PETROL,
             transmission=TransmissionChoices.AUTOMATIC,
@@ -287,7 +288,7 @@ class TestPhotoOwnershipAndSecurity:
             model=model_m3,
             variant=variant_m3,
             year=2023,
-            price=60000.00,
+            price=Decimal('60000.00'),
             mileage=5000,
             fuel_type=FuelTypeChoices.PETROL,
             transmission=TransmissionChoices.AUTOMATIC,
@@ -312,7 +313,7 @@ class TestPhotoOwnershipAndSecurity:
             brand='Brembo',
             mpn='P 06 088',
             category=brakes_category,
-            price=65.00,
+            price=Decimal('65.00'),
             stock_quantity=10,
             primary_image_url='https://images.driverxtra.com/a/pads.jpg',
         )
@@ -335,7 +336,7 @@ class TestPhotoOwnershipAndSecurity:
             model=model_m3,
             variant=variant_m3,
             year=2023,
-            price=60000.00,
+            price=Decimal('60000.00'),
             mileage=5000,
             fuel_type=FuelTypeChoices.PETROL,
             transmission=TransmissionChoices.AUTOMATIC,
@@ -610,7 +611,7 @@ class TestSeparationBetweenCatalogueAndSellerImages:
             model=model_m3,
             variant=variant_m3,
             year=2023,
-            price=60000.00,
+            price=Decimal('60000.00'),
             mileage=5000,
             fuel_type=FuelTypeChoices.PETROL,
             transmission=TransmissionChoices.AUTOMATIC,
@@ -660,7 +661,7 @@ class TestFavouritesWithMultiPhotoListings:
             model=model_m3,
             variant=variant_m3,
             year=2023,
-            price=65000.00,
+            price=Decimal('65000.00'),
             mileage=6000,
             fuel_type=FuelTypeChoices.PETROL,
             transmission=TransmissionChoices.AUTOMATIC,

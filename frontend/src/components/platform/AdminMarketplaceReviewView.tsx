@@ -4,6 +4,11 @@ import React, { useState, useEffect, useCallback } from "react";
 import Image from "next/image";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
 import {
+  formatAdminMonetaryAmount,
+  formatAdminOdometer,
+  getTaxRegimeDisplay,
+} from "@/lib/admin-currency";
+import {
   getMarketplaceReviewPermissions,
   resolveMarketplaceReviewQueue,
 } from "@/lib/rbac-view-permissions";
@@ -657,7 +662,7 @@ export default function AdminMarketplaceReviewView({
                           <span>{v.organisation_name}</span>
                         </span>
                       )}
-                      <span>Mileage: {v.mileage.toLocaleString()} mi</span>
+                      <span>Mileage: {formatAdminOdometer(v.mileage, v.odometer_unit, v.country)}</span>
                       <span className="font-mono text-[10px] bg-slate-100 px-1 rounded">
                         VIN: {v.masked_vin}
                       </span>
@@ -668,7 +673,10 @@ export default function AdminMarketplaceReviewView({
                     <div className="text-right">
                       <span className="text-xs text-slate-400">Asking Price</span>
                       <p className="text-lg font-black text-slate-950">
-                        £{Number(v.price).toLocaleString()}
+                        {formatAdminMonetaryAmount(v.price, v.currency, {
+                          minimumFractionDigits: 0,
+                          maximumFractionDigits: 2,
+                        })}
                       </p>
                     </div>
 
@@ -743,6 +751,16 @@ export default function AdminMarketplaceReviewView({
                         </span>
                       )}
                       <span>Stock: {p.stock_quantity} units</span>
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-700">
+                        {
+                          getTaxRegimeDisplay(p.tax_breakdown, {
+                            currency: p.currency,
+                            country: p.country,
+                            hsnCode: p.hsn_code,
+                            rate: p.gst_rate,
+                          }).summary
+                        }
+                      </span>
                     </div>
                   </div>
 
@@ -750,7 +768,7 @@ export default function AdminMarketplaceReviewView({
                     <div className="text-right">
                       <span className="text-xs text-slate-400">Retail Price</span>
                       <p className="text-lg font-black text-slate-950">
-                        £{Number(p.price).toFixed(2)}
+                        {formatAdminMonetaryAmount(p.price, p.currency)}
                       </p>
                     </div>
 
@@ -1338,7 +1356,12 @@ export default function AdminMarketplaceReviewView({
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   <div className="p-3 bg-slate-50 rounded-xl">
                     <span className="text-slate-500">Asking Price</span>
-                    <p className="font-bold text-slate-900">£{Number(inspectVehicle.price).toLocaleString()}</p>
+                    <p className="font-bold text-slate-900">
+                      {formatAdminMonetaryAmount(inspectVehicle.price, inspectVehicle.currency, {
+                        minimumFractionDigits: 0,
+                        maximumFractionDigits: 2,
+                      })}
+                    </p>
                   </div>
                   <div className="p-3 bg-slate-50 rounded-xl">
                     <span className="text-slate-500">Year / Transmission</span>
@@ -1346,7 +1369,13 @@ export default function AdminMarketplaceReviewView({
                   </div>
                   <div className="p-3 bg-slate-50 rounded-xl">
                     <span className="text-slate-500">Mileage</span>
-                    <p className="font-bold text-slate-900">{inspectVehicle.mileage.toLocaleString()} mi</p>
+                    <p className="font-bold text-slate-900">
+                      {formatAdminOdometer(
+                        inspectVehicle.mileage,
+                        inspectVehicle.odometer_unit,
+                        inspectVehicle.country
+                      )}
+                    </p>
                   </div>
                   <div className="p-3 bg-slate-50 rounded-xl">
                     <span className="text-slate-500">Status</span>
@@ -1453,10 +1482,12 @@ export default function AdminMarketplaceReviewView({
                     <div className="flex items-baseline gap-1.5 mt-0.5">
                       {inspectPart.compare_at_price && Number(inspectPart.compare_at_price) > Number(inspectPart.price) && (
                         <span className="text-xs text-slate-400 line-through">
-                          £{Number(inspectPart.compare_at_price).toFixed(2)}
+                          {formatAdminMonetaryAmount(inspectPart.compare_at_price, inspectPart.currency)}
                         </span>
                       )}
-                      <p className="font-bold text-slate-900">£{Number(inspectPart.price).toFixed(2)}</p>
+                      <p className="font-bold text-slate-900">
+                        {formatAdminMonetaryAmount(inspectPart.price, inspectPart.currency)}
+                      </p>
                     </div>
                   </div>
                   <div className="p-3 bg-slate-50 rounded-xl">
@@ -1473,6 +1504,41 @@ export default function AdminMarketplaceReviewView({
                   </div>
                 </div>
 
+                {(() => {
+                  const taxDisplay = getTaxRegimeDisplay(inspectPart.tax_breakdown, {
+                    currency: inspectPart.currency,
+                    country: inspectPart.country,
+                    hsnCode: inspectPart.hsn_code,
+                    rate: inspectPart.gst_rate,
+                  });
+                  const tb = inspectPart.tax_breakdown;
+                  const taxAmt = tb?.vat_amount ?? tb?.gst_amount;
+                  return (
+                    <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <div>
+                        <span className="text-slate-500 font-semibold">Tax Classification: </span>
+                        <strong className="text-slate-900">{taxDisplay.summary}</strong>
+                      </div>
+                      {tb && (
+                        <div className="flex flex-wrap items-center gap-3 text-slate-700 font-medium">
+                          <span>
+                            {taxDisplay.label} Amount:{" "}
+                            <strong className="text-slate-900">
+                              {formatAdminMonetaryAmount(taxAmt, inspectPart.currency)}
+                            </strong>
+                          </span>
+                          <span>
+                            Total:{" "}
+                            <strong className="text-slate-900">
+                              {formatAdminMonetaryAmount(tb.total_price, inspectPart.currency)}
+                            </strong>
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {inspectPart.price_flags && (
                   <div className="p-3.5 rounded-2xl border text-xs space-y-1.5 transition-colors">
                     {inspectPart.price_flags.flag === "OUTLIER_VS_MEDIAN" ? (
@@ -1481,9 +1547,9 @@ export default function AdminMarketplaceReviewView({
                         <div>
                           <span className="font-bold block">Advisory Flag: Potential Price Outlier (vs Catalogue Median)</span>
                           <p className="text-[11px] text-amber-800 leading-relaxed mt-0.5">
-                            This listing price (£{Number(inspectPart.price).toFixed(2)}) deviates by{" "}
+                            This listing price ({formatAdminMonetaryAmount(inspectPart.price, inspectPart.currency)}) deviates by{" "}
                             <strong>{Math.round(Number(inspectPart.price_flags.deviation ?? 0) * 100)}%</strong> from the
-                            median of comparable listings (£{Number(inspectPart.price_flags.median).toFixed(2)}) across{" "}
+                            median of comparable listings ({formatAdminMonetaryAmount(inspectPart.price_flags.median, inspectPart.currency)}) across{" "}
                             {inspectPart.price_flags.comparable_count} active comparable offers.
                           </p>
                         </div>

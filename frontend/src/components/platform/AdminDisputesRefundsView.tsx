@@ -13,6 +13,7 @@ import {
   RefundMethod,
   resolveMediaUrl,
 } from "@/lib/api/client";
+import { formatAdminMonetaryAmount } from "@/lib/admin-currency";
 import {
   Scale,
   RotateCcw,
@@ -38,16 +39,6 @@ function parseFiniteAmount(value: unknown): number | null {
   if (value === null || value === undefined || value === "") return null;
   const num = Number(value);
   return Number.isFinite(num) ? num : null;
-}
-
-/**
- * Formats a numeric or string monetary value safely.
- * Returns '0.00' if non-finite, preventing any 'NaN' or 'undefined' outputs.
- */
-function formatMonetaryAmount(value: unknown): string {
-  const parsed = parseFiniteAmount(value);
-  if (parsed === null) return "0.00";
-  return parsed.toFixed(2);
 }
 
 export default function AdminDisputesRefundsView() {
@@ -366,7 +357,7 @@ export default function AdminDisputesRefundsView() {
 
     if (amt > maxAvail) {
       setIssueRefundError(
-        `Refund amount (${refundSummary.currency} ${amt.toFixed(2)}) exceeds available balance (${refundSummary.currency} ${maxAvail.toFixed(2)}).`
+        `Refund amount (${formatAdminMonetaryAmount(amt, refundSummary.currency)}) exceeds available balance (${formatAdminMonetaryAmount(maxAvail, refundSummary.currency)}).`
       );
       setIsSubmittingRefund(false);
       return;
@@ -384,7 +375,7 @@ export default function AdminDisputesRefundsView() {
 
       if (res.status === "success" && res.refund) {
         setSuccessBanner(
-          `Refund ${res.refund.refund_number} for ${res.refund.currency} ${formatMonetaryAmount(res.refund.amount)} created successfully (${res.refund.status}).`
+          `Refund ${res.refund.refund_number} for ${formatAdminMonetaryAmount(res.refund.amount, res.refund.currency)} created successfully (${res.refund.status}).`
         );
         // Refresh summary
         handleFetchOrderSummary();
@@ -867,7 +858,7 @@ export default function AdminDisputesRefundsView() {
                     <div className="text-right">
                       <span className="text-[10px] uppercase font-bold text-slate-400 block">Refund Amount</span>
                       <span className="font-mono font-black text-lg text-slate-900">
-                        {refund.currency} {formatMonetaryAmount(refund.amount)}
+                        {formatAdminMonetaryAmount(refund.amount, refund.currency)}
                       </span>
                     </div>
 
@@ -1002,7 +993,7 @@ export default function AdminDisputesRefundsView() {
                     <div className="flex justify-between">
                       <span>Order Total:</span>
                       <strong className="font-mono text-slate-900">
-                        {refundSummary.currency} {formatMonetaryAmount(refundSummary.total_amount)}
+                        {formatAdminMonetaryAmount(refundSummary.total_amount, refundSummary.currency)}
                       </strong>
                     </div>
                     <div className="flex justify-between">
@@ -1024,19 +1015,19 @@ export default function AdminDisputesRefundsView() {
                     <div className="flex justify-between">
                       <span>Paid Amount:</span>
                       <strong className="font-mono text-emerald-700">
-                        {refundSummary.currency} {formatMonetaryAmount(refundSummary.paid_amount)}
+                        {formatAdminMonetaryAmount(refundSummary.paid_amount, refundSummary.currency)}
                       </strong>
                     </div>
                     <div className="flex justify-between">
                       <span>Active Refunds:</span>
                       <strong className="font-mono text-rose-700">
-                        -{refundSummary.currency} {formatMonetaryAmount(refundSummary.active_refunded_amount)}
+                        -{formatAdminMonetaryAmount(refundSummary.active_refunded_amount, refundSummary.currency)}
                       </strong>
                     </div>
                     <div className="flex justify-between pt-2 border-t border-slate-200 font-bold text-slate-900 text-sm">
                       <span>Available Balance:</span>
                       <span className="font-mono text-indigo-700">
-                        {refundSummary.currency} {formatMonetaryAmount(refundSummary.available_refundable_balance)}
+                        {formatAdminMonetaryAmount(refundSummary.available_refundable_balance, refundSummary.currency)}
                       </span>
                     </div>
                   </div>
@@ -1188,7 +1179,13 @@ export default function AdminDisputesRefundsView() {
                   ) : (
                     <>
                       <CreditCard className="w-4 h-4 text-emerald-400" />
-                      <span>Issue Refund ({refundSummary ? `${refundSummary.currency} ${formatMonetaryAmount(refundAmountInput)}` : "Select Order"})</span>
+                      <span>
+                        Issue Refund (
+                        {refundSummary
+                          ? formatAdminMonetaryAmount(refundAmountInput || 0, refundSummary.currency)
+                          : "Select Order"}
+                        )
+                      </span>
                     </>
                   )}
                 </button>
@@ -1421,7 +1418,9 @@ export default function AdminDisputesRefundsView() {
             <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1">
               <div className="flex justify-between">
                 <span className="text-slate-500">Amount:</span>
-                <strong className="font-mono text-slate-900">{processModalRefund.currency} {formatMonetaryAmount(processModalRefund.amount)}</strong>
+                <strong className="font-mono text-slate-900">
+                  {formatAdminMonetaryAmount(processModalRefund.amount, processModalRefund.currency)}
+                </strong>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-500">Method:</span>
@@ -1504,7 +1503,9 @@ export default function AdminDisputesRefundsView() {
             <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1">
               <div className="flex justify-between">
                 <span className="text-slate-500">Amount:</span>
-                <strong className="font-mono text-slate-900">{rejectModalRefund.currency} {formatMonetaryAmount(rejectModalRefund.amount)}</strong>
+                <strong className="font-mono text-slate-900">
+                  {formatAdminMonetaryAmount(rejectModalRefund.amount, rejectModalRefund.currency)}
+                </strong>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-500">Order:</span>

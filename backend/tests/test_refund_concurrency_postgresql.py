@@ -64,7 +64,7 @@ pytestmark = [
         connection.vendor != "postgresql",
         reason="PostgreSQL row-lock concurrency tests; run with TEST_USE_SQLITE=False against PostgreSQL.",
     ),
-    pytest.mark.django_db(transaction=True, serialized_rollback=True),
+    pytest.mark.django_db(transaction=True),
 ]
 
 ORDER_TOTAL = SHARE_A + SHARE_B  # 5192.00

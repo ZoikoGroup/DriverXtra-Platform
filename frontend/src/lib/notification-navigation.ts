@@ -193,11 +193,12 @@ export function extractDeepLinkItemData(
         subtab: "disputes",
       };
     }
-    if (resType === "Order" && cleanResId) {
-      return { type: "order", id: cleanResId };
+    const targetOrderId = orderId || (resType === "Order" ? cleanResId : undefined);
+    if (targetOrderId) {
+      return { type: "order", id: targetOrderId, subtab };
     }
     if (cleanResId) {
-      return { type: resType || "order", id: cleanResId };
+      return { type: resType || "order", id: cleanResId, subtab };
     }
     return undefined;
   }

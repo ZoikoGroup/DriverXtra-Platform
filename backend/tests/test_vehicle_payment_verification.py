@@ -101,7 +101,7 @@ def available_listing(db, seller_user, dealer_org, make_bmw, model_m3):
         make=make_bmw,
         model=model_m3,
         year=2023,
-        price=82000.00,
+        price=Decimal('82000.00'),
         currency='GBP',
         mileage=5200,
         fuel_type=FuelTypeChoices.PETROL,

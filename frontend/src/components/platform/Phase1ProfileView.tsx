@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
+import { useMarket } from "@/context/MarketContext";
 import { PrototypeUser } from "@/lib/prototype-auth/types";
 import { api, ApiError } from "@/lib/api/client";
 import AddressBookSection from "./AddressBookSection";
@@ -519,8 +520,20 @@ function MFAEnrolmentSection({
 
 export default function Phase1ProfileView() {
   const { user, updateProfile, refreshProfile, isLoading } = useAuth();
+  const {
+    allCountries,
+    activeCountries,
+    preferredCountry,
+    selectedConfig,
+    ipSuggestedCountry,
+    marketSource,
+    setPreferredCountry,
+  } = useMarket();
+  const [savingMarket, setSavingMarket] = useState(false);
 
   if (!user) return null;
+
+  const activeCodeSet = new Set(activeCountries.map((c) => c.code));
 
   return (
     <div className="p-6 max-w-5xl mx-auto space-y-6">
@@ -569,6 +582,78 @@ export default function Phase1ProfileView() {
               user={user}
               onUpdate={updateProfile}
             />
+          </div>
+
+          {/* Regional Market & Currency Preference Card */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">Market &amp; Currency Preference</h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Choose your default browse country and local display currency. Verified delivery country and organisation country still govern binding checkout and invoicing.
+                </p>
+              </div>
+              {selectedConfig && (
+                <span className="text-[10px] font-bold px-2.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 shrink-0">
+                  {selectedConfig.flag} {selectedConfig.currency} ({selectedConfig.symbol})
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+              <div>
+                <label
+                  htmlFor="profile-preferred-country"
+                  className="block text-xs font-bold text-slate-700 mb-1"
+                >
+                  Preferred Market Country
+                </label>
+                <select
+                  id="profile-preferred-country"
+                  value={preferredCountry}
+                  disabled={savingMarket}
+                  onChange={async (e) => {
+                    const nextCode = e.target.value;
+                    if (!nextCode) return;
+                    setSavingMarket(true);
+                    try {
+                      await setPreferredCountry(nextCode);
+                    } finally {
+                      setSavingMarket(false);
+                    }
+                  }}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-300 text-xs text-slate-900 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500 bg-slate-50/50 disabled:opacity-60"
+                >
+                  <option value="">Select preferred country...</option>
+                  {allCountries.map((c) => (
+                    <option key={c.code} value={c.code}>
+                      {c.flag} {c.name} — {c.currency} ({c.symbol})
+                      {activeCodeSet.has(c.code) ? "" : " [Display Only]"}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="text-xs text-slate-600 bg-slate-50 rounded-xl border border-slate-200 p-3 space-y-1">
+                <div>
+                  <span className="font-bold text-slate-800">Source:</span>{" "}
+                  <span>
+                    {marketSource === "user"
+                      ? "Saved user preference"
+                      : marketSource === "organisation"
+                      ? "Primary organisation market"
+                      : marketSource === "ip"
+                      ? "IP geolocation suggestion"
+                      : "Not set"}
+                  </span>
+                </div>
+                {ipSuggestedCountry && (
+                  <div className="text-[11px] text-slate-500">
+                    Detected region hint: <span className="font-semibold text-slate-700">{ipSuggestedCountry}</span>
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
 
           {/* Saved Delivery Addresses Book Card */}

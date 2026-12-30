@@ -23,6 +23,8 @@ import {
   getCheckoutEligibilityMessage,
   isCountryCheckoutSupported,
 } from "@/lib/currencies";
+import { resolveAddressInitialCountry } from "@/lib/buyer-currency";
+import { useAuth } from "@/lib/prototype-auth/auth-context";
 import AddressFormModal from "./AddressFormModal";
 
 interface AddressBookSectionProps {
@@ -57,11 +59,13 @@ export default function AddressBookSection({
   onAddressSaved,
   onAddressDeleted,
   onUseOneTimeAddress,
-  initialCountryForNew = "India",
+  initialCountryForNew = "",
   defaultRecipientName = "",
   defaultPhoneNumber = "",
   refreshKey = 0,
 }: AddressBookSectionProps) {
+  const { user } = useAuth();
+  const resolvedInitialCountry = resolveAddressInitialCountry(user, initialCountryForNew);
   const [addresses, setAddresses] = useState<DeliveryAddress[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -535,7 +539,7 @@ export default function AddressBookSection({
         }}
         onSuccess={handleModalSuccess}
         editingAddress={editingAddress}
-        initialCountry={initialCountryForNew}
+        initialCountry={resolvedInitialCountry}
         initialRecipientName={defaultRecipientName}
         initialPhoneNumber={defaultPhoneNumber}
         defaultIsDefault={addresses.length === 0}

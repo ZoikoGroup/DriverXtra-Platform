@@ -594,7 +594,7 @@ def _vehicle_order_verification_escalated_120h(entry):
         ),
     ]
 
-    staff_users = get_platform_staff_recipients(permission_code='order.refund')
+    staff_users = get_platform_staff_recipients(permission_code='order.view')
     for staff in staff_users:
         if staff.id in (order.seller_id, order.buyer_id):
             continue
@@ -1807,6 +1807,52 @@ def _refund_manual_resolution(entry):
     ]
 
 
+def _refund_gateway_timeout(entry):
+    from apps.marketplace.models import Refund
+
+    refund = Refund.objects.select_related('order').filter(pk=entry.resource_id).first()
+    if refund is None:
+        return []
+
+    order_num = refund.order.order_number if refund.order else ''
+    reason = refund.failure_reason or (entry.metadata or {}).get('error', 'Gateway request timed out.')
+    return [
+        NotificationSpec(
+            recipient=staff_user,
+            title=f"Refund Gateway Timeout: {refund.refund_number}",
+            message=(
+                f"Refund {refund.refund_number} ({refund.currency} {refund.amount}) "
+                f"for order {order_num} timed out at the gateway and requires reconciliation: {reason}"
+            ),
+            link="/platform?tab=admin_disputes_refunds",
+        )
+        for staff_user in get_platform_staff_recipients('order.refund')
+    ]
+
+
+def _refund_webhook_conflict(entry):
+    from apps.marketplace.models import Refund
+
+    refund = Refund.objects.select_related('order').filter(pk=entry.resource_id).first()
+    if refund is None:
+        return []
+
+    order_num = refund.order.order_number if refund.order else ''
+    conflict_type = (entry.metadata or {}).get('conflict_type', 'WEBHOOK_CONFLICT')
+    return [
+        NotificationSpec(
+            recipient=staff_user,
+            title=f"Refund Reconciliation Conflict: {refund.refund_number}",
+            message=(
+                f"Refund {refund.refund_number} ({refund.currency} {refund.amount}) for order {order_num} "
+                f"flagged a gateway webhook conflict ({conflict_type}). Manual financial reconciliation required."
+            ),
+            link="/platform?tab=admin_disputes_refunds",
+        )
+        for staff_user in get_platform_staff_recipients('order.refund')
+    ]
+
+
 def _vehicle_offer_withdrawn(entry):
     from apps.marketplace.models import VehiclePurchaseOffer
 
@@ -1951,6 +1997,55 @@ def _workshop_governance_decision(entry):
     ]
 
 
+def _workshop_quotation_deposit_paid(entry):
+    from apps.workshops.models import WorkshopQuotation
+    from apps.workshops.notification_helpers import (
+        buyer_workshop_booking_link,
+        get_workshop_manager_recipients,
+        workshop_manager_booking_link,
+    )
+
+    quotation = (
+        WorkshopQuotation.objects.select_related(
+            'booking', 'booking__buyer', 'booking__workshop', 'booking__workshop__organisation'
+        )
+        .filter(pk=entry.resource_id)
+        .first()
+    )
+    if not quotation or not quotation.booking:
+        return []
+
+    booking = quotation.booking
+    specs = []
+    buyer = booking.buyer
+    if buyer and buyer.is_active:
+        specs.append(
+            NotificationSpec(
+                recipient=buyer,
+                title=f"Deposit Confirmed #{quotation.quotation_number}",
+                message=(
+                    f"Your deposit payment of {quotation.currency} {quotation.deposit_amount} for "
+                    f"#{quotation.quotation_number} was successfully processed. Your booking is confirmed!"
+                ),
+                link=buyer_workshop_booking_link(booking.id, quotation_id=quotation.id),
+            )
+        )
+    customer_label = (buyer.full_name or buyer.email) if buyer else 'Customer'
+    for mgr in get_workshop_manager_recipients(booking.workshop, exclude_user_id=booking.buyer_id):
+        specs.append(
+            NotificationSpec(
+                recipient=mgr,
+                title=f"Quotation Deposit Received #{quotation.quotation_number}",
+                message=(
+                    f"Customer {customer_label} has paid the upfront deposit of "
+                    f"{quotation.currency} {quotation.deposit_amount} for #{quotation.quotation_number}."
+                ),
+                link=workshop_manager_booking_link(booking.id),
+            )
+        )
+    return specs
+
+
 def _workshop_quotation_deposit_failed(entry):
     from apps.workshops.models import WorkshopQuotation
     from apps.workshops.notification_helpers import buyer_workshop_booking_link
@@ -2090,6 +2185,56 @@ def _workshop_refund_processed(entry):
                     f"for booking #{booking.booking_number} succeeded."
                 ),
                 link=workshop_manager_booking_link(booking.id),
+            )
+        )
+    return specs
+
+
+def _workshop_refund_gateway_timeout(entry):
+    from apps.workshops.models import WorkshopRefund
+    from apps.workshops.notification_helpers import (
+        get_workshop_manager_recipients,
+        workshop_manager_booking_link,
+    )
+
+    refund = (
+        WorkshopRefund.objects.select_related('booking', 'booking__workshop', 'booking__workshop__organisation')
+        .filter(pk=entry.resource_id)
+        .first()
+    )
+    if not refund or not refund.booking:
+        return []
+
+    booking = refund.booking
+    reason = refund.failure_reason or (entry.metadata or {}).get('error', 'Gateway timeout.')
+    specs = []
+    seen_ids = set()
+    for mgr in get_workshop_manager_recipients(booking.workshop):
+        seen_ids.add(mgr.id)
+        specs.append(
+            NotificationSpec(
+                recipient=mgr,
+                title=f"Workshop Refund Timeout #{refund.refund_number}",
+                message=(
+                    f"Refund #{refund.refund_number} ({refund.currency} {refund.amount}) for "
+                    f"booking #{booking.booking_number} timed out at gateway and is queued for reconciliation: {reason}"
+                ),
+                link=workshop_manager_booking_link(booking.id),
+            )
+        )
+    for staff_user in get_platform_staff_recipients(permission_code='order.refund'):
+        if staff_user.id in seen_ids:
+            continue
+        seen_ids.add(staff_user.id)
+        specs.append(
+            NotificationSpec(
+                recipient=staff_user,
+                title=f"Workshop Refund Timeout #{refund.refund_number}",
+                message=(
+                    f"Refund #{refund.refund_number} ({refund.currency} {refund.amount}) for "
+                    f"{booking.workshop.display_name} booking #{booking.booking_number} requires gateway reconciliation."
+                ),
+                link=f"/platform?tab=admin_workshop_oversight&booking_id={booking.id}",
             )
         )
     return specs
@@ -2303,6 +2448,8 @@ EVENT_RESOLVERS = {
     'marketplace.refund.reconciled_success': _refund_reconciled_success,
     'marketplace.refund.reconciled_failed': _refund_reconciled_failed,
     'marketplace.refund.manual_resolution': _refund_manual_resolution,
+    'marketplace.refund.gateway_timeout': _refund_gateway_timeout,
+    'marketplace.refund.webhook_conflict': _refund_webhook_conflict,
 
     # Disputes
     'marketplace.dispute.created': _dispute_created,
@@ -2337,11 +2484,13 @@ EVENT_RESOLVERS = {
     'workshop.unverified': _workshop_governance_decision,
     'workshop.suspended': _workshop_governance_decision,
     'workshop.reactivated': _workshop_governance_decision,
+    'workshop.quotation.deposit_paid': _workshop_quotation_deposit_paid,
     'workshop.quotation.deposit_failed': _workshop_quotation_deposit_failed,
     'workshop.work_order.settlement_failed': _workshop_settlement_failed,
     'workshop.work_order.late_settlement_refunded': _workshop_late_settlement_refunded,
     'workshop.refund.processed': _workshop_refund_processed,
     'workshop.refund.failed': _workshop_refund_failed,
+    'workshop.refund.gateway_timeout': _workshop_refund_gateway_timeout,
     'workshop.refund.reconciled_failed': _workshop_refund_failed,
     'workshop.refund.reconciled_succeeded': _workshop_refund_reconciled_succeeded,
 }

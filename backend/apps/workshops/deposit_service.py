@@ -54,7 +54,10 @@ class QuotationDepositAdapter:
             or 'Valued Customer'
         )
         self.shipping_phone = getattr(buyer, 'phone_number', '') or ''
-        self.shipping_country = getattr(quotation.booking.workshop, 'country', 'GB') or 'GB'
+        workshop = getattr(quotation.booking, 'workshop', None)
+        raw_ws_country = getattr(workshop, 'country', '') if workshop else ''
+        self.country_code = raw_ws_country.strip() if isinstance(raw_ws_country, str) and raw_ws_country.strip() else ''
+        self.shipping_country = self.country_code
 
 
 class WorkshopDepositPaymentService:
@@ -67,18 +70,32 @@ class WorkshopDepositPaymentService:
     @classmethod
     def get_provider(cls, quotation: WorkshopQuotation, preferred_provider: Optional[str] = None) -> BasePaymentProvider:
         """
-        Resolves payment gateway provider for quotation deposit based on preference or currency/country.
+        Resolves payment gateway provider for quotation deposit from authoritative currency/country,
+        rejecting explicit preferred_provider overrides that conflict with transaction currency/country.
         """
-        if preferred_provider:
-            p_clean = preferred_provider.strip().upper()
-            if p_clean == 'RAZORPAY':
-                return RazorpayPaymentProvider()
-            elif p_clean == 'STRIPE':
-                return StripePaymentProvider()
-
         workshop = getattr(quotation.booking, 'workshop', None)
         country = getattr(workshop, 'country', None) if workshop else None
-        return PaymentService.get_provider_for_currency_and_country(quotation.currency, country)
+        currency = str(
+            quotation.currency
+            or (getattr(workshop, 'currency', '') if workshop else '')
+            or ''
+        ).strip().upper()
+        if not currency:
+            raise DjangoValidationError("Quotation or workshop currency is required to determine payment provider.")
+        authoritative_provider = PaymentService.get_provider_for_currency_and_country(currency, country)
+
+        if preferred_provider and str(preferred_provider).strip():
+            p_clean = str(preferred_provider).strip().upper()
+            if p_clean not in ('RAZORPAY', 'STRIPE'):
+                raise DjangoValidationError(f"Unsupported payment provider '{preferred_provider}'.")
+            if p_clean != authoritative_provider.provider_name:
+                country_code = PaymentService.normalize_country_code(country) or country or 'UNKNOWN'
+                raise DjangoValidationError(
+                    f"Payment provider '{p_clean}' is not permitted for currency '{currency}' "
+                    f"in country '{country_code}'. Expected '{authoritative_provider.provider_name}'."
+                )
+
+        return authoritative_provider
 
     @classmethod
     def create_deposit_session(
@@ -96,6 +113,21 @@ class WorkshopDepositPaymentService:
         """
         if quotation.booking.buyer_id != buyer.id:
             raise DjangoValidationError("Only the buyer who booked this service can initiate deposit payment.")
+
+        from platform_core.regional.specs import is_country_gate_enabled
+
+        workshop = getattr(quotation.booking, 'workshop', None)
+        ws_country = getattr(workshop, 'country', None) if workshop else None
+        ws_currency = (quotation.currency or (getattr(workshop, 'currency', '') if workshop else '')).strip().upper()
+        if ws_country:
+            gate_ok, gate_reason = is_country_gate_enabled(
+                ws_country,
+                vertical='SERVICES',
+                capability='BINDING_QUOTE',
+                currency=ws_currency,
+            )
+            if not gate_ok:
+                raise DjangoValidationError(gate_reason or f"Workshop deposit payments are not enabled in '{ws_country}'.")
 
         if quotation.booking.status == BookingStatusChoices.CANCELLED:
             raise DjangoValidationError(f"Cannot pay deposit for cancelled booking #{quotation.booking.booking_number}.")
@@ -119,6 +151,13 @@ class WorkshopDepositPaymentService:
             raise DjangoValidationError("Deposit amount must be greater than zero.")
 
         provider = cls.get_provider(quotation, preferred_provider=preferred_provider)
+        eligibility = PaymentService.check_country_payment_eligibility(ws_country, ws_currency, provider)
+        if eligibility:
+            raise DjangoValidationError(eligibility[1])
+        if not provider.is_ready:
+            raise DjangoValidationError(
+                f"Payment provider '{provider.provider_name}' is not configured securely for workshop deposit payments."
+            )
         adapter = QuotationDepositAdapter(quotation, buyer)
 
         # Call payment gateway provider to create order/session
@@ -437,11 +476,11 @@ class WorkshopDepositPaymentService:
             order_id = data_obj.get('id', '')
             payment_id = data_obj.get('payment_intent') or data_obj.get('id', '')
 
-            if event_type == 'checkout.session.completed':
+            if event_type in ('checkout.session.completed', 'checkout.session.async_payment_succeeded'):
                 stripe_pay_status = str(data_obj.get('payment_status') or '').strip().lower()
                 confirmed_status_ok = stripe_pay_status == 'paid'
                 if not confirmed_status_ok:
-                    status_reject_reason = f"Stripe checkout.session.completed rejected: payment_status is '{data_obj.get('payment_status')}'."
+                    status_reject_reason = f"Stripe {event_type} rejected: payment_status is '{data_obj.get('payment_status')}'."
                 confirmed_minor_raw = data_obj.get('amount_total')
                 confirmed_currency = str(data_obj.get('currency') or '').strip().upper()
             elif event_type == 'payment_intent.succeeded':
@@ -466,7 +505,13 @@ class WorkshopDepositPaymentService:
             event_record.quotation = quotation
 
             # Handle payment capture / success
-            if event_type in ('payment.captured', 'order.paid', 'checkout.session.completed', 'payment_intent.succeeded'):
+            if event_type in (
+                'payment.captured',
+                'order.paid',
+                'checkout.session.completed',
+                'checkout.session.async_payment_succeeded',
+                'payment_intent.succeeded',
+            ):
                 if not confirmed_status_ok:
                     err_msg = status_reject_reason or f"Unconfirmed payment state for webhook event '{event_type}'."
                     event_record.error_message = err_msg
@@ -480,7 +525,15 @@ class WorkshopDepositPaymentService:
                     ).get(id=quotation.id)
 
                     expected_currency = str(locked_q.currency or '').strip().upper()
-                    expected_minor = int(round(Decimal(str(locked_q.deposit_amount or Decimal('0.00'))) * 100))
+                    from platform_core.regional.money import (
+                        to_minor_units as regional_to_minor,
+                        to_stripe_presentment_amount,
+                    )
+
+                    if provider.provider_name == 'STRIPE':
+                        expected_minor = to_stripe_presentment_amount(locked_q.deposit_amount or Decimal('0.00'), expected_currency)
+                    else:
+                        expected_minor = regional_to_minor(locked_q.deposit_amount or Decimal('0.00'), expected_currency)
 
                     def _reject_capture(err_msg: str) -> Tuple[bool, str]:
                         record_audit_entry(
@@ -563,6 +616,10 @@ class WorkshopDepositPaymentService:
                     if q_refunded_total >= (locked_q.deposit_amount or Decimal('0.00')):
                         locked_q.deposit_status = DepositStatusChoices.REFUNDED
                         locked_q.save(update_fields=['deposit_status', 'updated_at'])
+            elif event_type == 'payment_intent.processing':
+                event_record.processed = True
+                event_record.save(update_fields=['quotation', 'processed', 'updated_at'])
+                return True, f"Webhook {event_id} recorded async deposit payment in processing state."
             elif event_type in ('payment.failed', 'payment_intent.payment_failed', 'checkout.session.expired', 'checkout.session.async_payment_failed'):
                 with transaction.atomic():
                     locked_q = WorkshopQuotation.objects.select_for_update().get(id=quotation.id)

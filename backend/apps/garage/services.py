@@ -75,14 +75,34 @@ class VehicleServiceHistoryService:
         # Service date from completed_at timestamp
         service_date = work_order.completed_at.date() if work_order.completed_at else timezone.now().date()
 
+        from platform_core.regional import (
+            get_default_odometer_unit_for_country,
+            resolve_organisation_currency,
+        )
+        from platform_core.regional.validators import normalize_country_code
+
+        workshop_country = normalize_country_code(getattr(workshop, 'country', None))
+        default_odometer_unit = (
+            get_default_odometer_unit_for_country(workshop_country)
+            if workshop_country in ('IN', 'GB')
+            else 'mi'
+        )
         # Odometer and units
         odometer_reading = work_order.current_odometer
-        odometer_unit = work_order.odometer_unit or vehicle.odometer_unit or 'mi'
+        odometer_unit = work_order.odometer_unit or vehicle.odometer_unit or default_odometer_unit
 
         # Financials from quotation and approved change orders
         quotation = work_order.quotation
         total_cost = work_order.authorized_total_amount if hasattr(work_order, 'authorized_total_amount') else (quotation.total_amount if quotation else None)
-        currency = quotation.currency.upper() if quotation and quotation.currency else (workshop.currency.upper() if workshop.currency else 'GBP')
+        currency = (
+            quotation.currency.upper()
+            if quotation and quotation.currency
+            else (
+                workshop.currency.upper()
+                if workshop.currency
+                else (resolve_organisation_currency(getattr(workshop, 'organisation', None)) or '')
+            )
+        )
 
         # Document approved change orders in service description
         approved_cos = list(work_order.change_orders.filter(status='APPROVED')) if hasattr(work_order, 'change_orders') else []

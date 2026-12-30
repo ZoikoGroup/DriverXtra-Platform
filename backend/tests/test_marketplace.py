@@ -1,4 +1,5 @@
 import pytest
+from decimal import Decimal
 from rest_framework import status
 from apps.identity.models import User, RoleChoices
 from apps.organisations.models import (
@@ -362,7 +363,7 @@ class TestMarketplaceWorkflow:
             brand='Brembo',
             mpn='P 06 088',
             category=brakes_category,
-            price=65.00,
+            price=Decimal('65.00'),
             stock_quantity=10,
             status=ListingStatusChoices.APPROVED,
             is_active=True,
@@ -376,7 +377,7 @@ class TestMarketplaceWorkflow:
             brand='Bosch',
             mpn='0986479C12',
             category=brakes_category,
-            price=120.00,
+            price=Decimal('120.00'),
             stock_quantity=5,
             status=ListingStatusChoices.APPROVED,
             is_active=True,
@@ -506,7 +507,7 @@ class TestMarketplaceWorkflow:
             brand='Generic',
             mpn='GEN-001',
             category=brakes_category,
-            price=15.00,
+            price=Decimal('15.00'),
             status=ListingStatusChoices.PENDING_APPROVAL,
         )
 
@@ -585,7 +586,7 @@ class TestMarketplaceWorkflow:
             brand='Brembo',
             mpn='CAL-001',
             category=brakes_category,
-            price=150.00,
+            price=Decimal('150.00'),
             stock_quantity=5,
             status=ListingStatusChoices.APPROVED,
             is_active=True,
@@ -616,7 +617,7 @@ class TestMarketplaceWorkflow:
             brand='Brembo',
             mpn='CAL-001',
             category=brakes_category,
-            price=150.00,
+            price=Decimal('150.00'),
             stock_quantity=5,
             status=ListingStatusChoices.APPROVED,
             is_active=True,
@@ -643,7 +644,7 @@ class TestMarketplaceWorkflow:
             brand='Brembo',
             mpn='CAL-002',
             category=brakes_category,
-            price=150.00,
+            price=Decimal('150.00'),
             stock_quantity=5,
             status=ListingStatusChoices.APPROVED,
             is_active=True,

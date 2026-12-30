@@ -12,6 +12,12 @@ import {
   CreateServiceRecordPayload,
   ApiError,
 } from "@/lib/api/client";
+import { useAuth } from "@/lib/prototype-auth/auth-context";
+import {
+  formatBuyerMonetaryAmount,
+  formatBuyerOdometer,
+  resolveBuyerRegionContext,
+} from "@/lib/buyer-currency";
 import {
   Car,
   Plus,
@@ -40,6 +46,8 @@ interface Phase2GarageViewProps {
 }
 
 export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewProps = {}) {
+  const { user } = useAuth();
+  const buyerRegion = resolveBuyerRegionContext(user);
   const [vehicles, setVehicles] = useState<GarageVehicle[]>([]);
   const [selectedVehicle, setSelectedVehicle] = useState<GarageVehicle | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -79,7 +87,7 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
   const [serviceFormCentre, setServiceFormCentre] = useState("");
   const [serviceFormOdometer, setServiceFormOdometer] = useState<number | "">("");
   const [serviceFormCost, setServiceFormCost] = useState("");
-  const [serviceFormCurrency, setServiceFormCurrency] = useState("GBP");
+  const [serviceFormCurrency, setServiceFormCurrency] = useState("");
   const [serviceFormDesc, setServiceFormDesc] = useState("");
   const [serviceFormNotes, setServiceFormNotes] = useState("");
   const [serviceFormError, setServiceFormError] = useState<string | null>(null);
@@ -89,6 +97,7 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
   const [formVin, setFormVin] = useState("");
   const [formNickname, setFormNickname] = useState("");
   const [formOdometer, setFormOdometer] = useState<number | "">("");
+  const [formOdometerUnit, setFormOdometerUnit] = useState<string>("");
   const [formColor, setFormColor] = useState("");
 
   // Manual Add Form fields
@@ -103,6 +112,7 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
   const [editPlate, setEditPlate] = useState("");
   const [editNickname, setEditNickname] = useState("");
   const [editOdometer, setEditOdometer] = useState<number | "">("");
+  const [editOdometerUnit, setEditOdometerUnit] = useState<string>("");
   const [editColor, setEditColor] = useState("");
 
   const showSuccess = (msg: string) => {
@@ -179,7 +189,12 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
     setServiceFormCentre("");
     setServiceFormOdometer(selectedVehicle?.current_odometer ?? "");
     setServiceFormCost("");
-    setServiceFormCurrency("GBP");
+    setServiceFormCurrency(
+      selectedVehicle?.currency ||
+        serviceRecords.find((r) => Boolean(r.currency))?.currency ||
+        buyerRegion.currency ||
+        ""
+    );
     setServiceFormDesc("");
     setServiceFormNotes("");
     setServiceFormError(null);
@@ -218,7 +233,7 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
     setServiceFormCentre(rec.service_centre_name || "");
     setServiceFormOdometer(rec.odometer_reading ?? "");
     setServiceFormCost(rec.total_cost ?? "");
-    setServiceFormCurrency(rec.currency || "GBP");
+    setServiceFormCurrency(rec.currency || selectedVehicle?.currency || "");
     setServiceFormDesc(rec.description || "");
     setServiceFormNotes(rec.notes || "");
     setServiceFormError(null);
@@ -253,9 +268,9 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
         service_type: serviceFormType,
         service_centre_name: serviceFormCentre.trim() || undefined,
         odometer_reading: serviceFormOdometer === "" ? null : Number(serviceFormOdometer),
-        odometer_unit: selectedVehicle.odometer_unit || "mi",
+        odometer_unit: selectedVehicle.odometer_unit || buyerRegion.odometerUnit || undefined,
         total_cost: serviceFormCost === "" ? null : serviceFormCost,
-        currency: serviceFormCurrency || "GBP",
+        currency: serviceFormCurrency || undefined,
         description: serviceFormDesc.trim() || undefined,
         notes: serviceFormNotes.trim() || undefined,
       };
@@ -401,6 +416,7 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
         nickname: formNickname.trim() || undefined,
         color: formColor.trim() || undefined,
         current_odometer: formOdometer === "" ? undefined : Number(formOdometer),
+        odometer_unit: (formOdometerUnit || buyerRegion.odometerUnit || "").trim() || undefined,
       };
 
       if (addMode === "catalogue") {
@@ -449,6 +465,7 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
         nickname: editNickname.trim() || undefined,
         color: editColor.trim() || undefined,
         current_odometer: editOdometer === "" ? undefined : Number(editOdometer),
+        odometer_unit: editOdometerUnit || selectedVehicle.odometer_unit || undefined,
       });
       showSuccess(`Vehicle ${updated.make} ${updated.model} details updated.`);
       setIsEditModalOpen(false);
@@ -466,6 +483,7 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
     setEditPlate(vehicle.registration_plate || "");
     setEditNickname(vehicle.nickname || "");
     setEditOdometer(vehicle.current_odometer ?? "");
+    setEditOdometerUnit(vehicle.odometer_unit || buyerRegion.odometerUnit || "");
     setEditColor(vehicle.color || "");
     setIsEditModalOpen(true);
   };
@@ -478,6 +496,7 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
     setFormVin("");
     setFormNickname("");
     setFormOdometer("");
+    setFormOdometerUnit(buyerRegion.odometerUnit || "");
     setFormColor("");
     setFormManualMake("");
     setFormManualModel("");
@@ -639,7 +658,7 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
                         <div className="flex items-center gap-1.5">
                           <Gauge className="w-3.5 h-3.5 text-slate-400" />
                           <span className="font-semibold text-slate-800">
-                            {veh.current_odometer ? `${veh.current_odometer.toLocaleString()} ${veh.odometer_unit}` : "Odo Unset"}
+                            {veh.current_odometer ? formatBuyerOdometer(veh.current_odometer, veh.odometer_unit, veh.country) : "Odo Unset"}
                           </span>
                         </div>
                         <div className="flex items-center gap-1.5">
@@ -770,7 +789,7 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
                   <div className="flex justify-between py-1.5 border-b border-slate-50">
                     <span className="text-slate-500">Odometer</span>
                     <span className="font-bold text-slate-800">
-                      {selectedVehicle.current_odometer ? `${selectedVehicle.current_odometer.toLocaleString()} ${selectedVehicle.odometer_unit}` : "Unset"}
+                      {selectedVehicle.current_odometer ? formatBuyerOdometer(selectedVehicle.current_odometer, selectedVehicle.odometer_unit, selectedVehicle.country) : "Unset"}
                     </span>
                   </div>
 
@@ -990,11 +1009,7 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
                       <div className="text-right">
                         {record.total_cost && (
                           <div className="text-base font-black text-slate-950">
-                            {record.currency === "GBP" ? "£" : `${record.currency} `}
-                            {Number(record.total_cost).toLocaleString(undefined, {
-                              minimumFractionDigits: 2,
-                              maximumFractionDigits: 2,
-                            })}
+                            {formatBuyerMonetaryAmount(record.total_cost, record.currency)}
                           </div>
                         )}
                         {record.odometer_reading ? (
@@ -1002,7 +1017,11 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
                             <div className="flex items-center gap-1">
                               <Gauge className="w-3 h-3 text-slate-400" />
                               <span>
-                                {record.odometer_reading.toLocaleString()} {record.odometer_unit || "mi"}
+                                {formatBuyerOdometer(
+                                  record.odometer_reading,
+                                  record.odometer_unit || selectedVehicle?.odometer_unit,
+                                  selectedVehicle?.country
+                                )}
                               </span>
                             </div>
                             {selectedVehicle?.odometer_unit && record.odometer_unit && selectedVehicle.odometer_unit.toLowerCase() !== record.odometer_unit.toLowerCase() && (
@@ -1284,14 +1303,28 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
 
                 <div className="grid grid-cols-3 gap-3">
                   <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">Odometer (mi)</label>
-                    <input
-                      type="number"
-                      placeholder="34000"
-                      value={formOdometer}
-                      onChange={(e) => setFormOdometer(e.target.value === "" ? "" : Number(e.target.value))}
-                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-amber-400"
-                    />
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Odometer ({formOdometerUnit || buyerRegion.odometerUnit || "km/mi"})
+                    </label>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="number"
+                        placeholder="34000"
+                        value={formOdometer}
+                        onChange={(e) => setFormOdometer(e.target.value === "" ? "" : Number(e.target.value))}
+                        className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-amber-400"
+                      />
+                      <select
+                        aria-label="Odometer unit"
+                        value={formOdometerUnit || buyerRegion.odometerUnit || ""}
+                        onChange={(e) => setFormOdometerUnit(e.target.value)}
+                        className="px-2 py-2 text-xs font-bold rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-amber-400"
+                      >
+                        <option value="">Unit</option>
+                        <option value="mi">mi</option>
+                        <option value="km">km</option>
+                      </select>
+                    </div>
                   </div>
                   <div>
                     <label className="block text-xs font-bold text-slate-700 mb-1">Color</label>
@@ -1393,13 +1426,26 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Odometer (mi)</label>
-                  <input
-                    type="number"
-                    value={editOdometer}
-                    onChange={(e) => setEditOdometer(e.target.value === "" ? "" : Number(e.target.value))}
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-amber-400"
-                  />
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Odometer ({editOdometerUnit || selectedVehicle.odometer_unit || "unit"})
+                  </label>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="number"
+                      value={editOdometer}
+                      onChange={(e) => setEditOdometer(e.target.value === "" ? "" : Number(e.target.value))}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-amber-400"
+                    />
+                    <select
+                      aria-label="Edit odometer unit"
+                      value={editOdometerUnit || selectedVehicle.odometer_unit || ""}
+                      onChange={(e) => setEditOdometerUnit(e.target.value)}
+                      className="px-2 py-2 text-xs font-bold rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-amber-400"
+                    >
+                      <option value="mi">mi</option>
+                      <option value="km">km</option>
+                    </select>
+                  </div>
                 </div>
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">Color</label>
@@ -1567,7 +1613,7 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Odometer Reading ({selectedVehicle.odometer_unit || "mi"})
+                    Odometer Reading{selectedVehicle.odometer_unit ? ` (${selectedVehicle.odometer_unit})` : ""}
                   </label>
                   <input
                     type="number"
@@ -1581,17 +1627,29 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Total Cost ({serviceFormCurrency})
+                    Total Cost{serviceFormCurrency ? ` (${serviceFormCurrency})` : ""}
                   </label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    placeholder="e.g. 150.00"
-                    value={serviceFormCost}
-                    onChange={(e) => setServiceFormCost(e.target.value)}
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-amber-400"
-                  />
+                  <div className="flex gap-1.5">
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      placeholder="e.g. 150.00"
+                      value={serviceFormCost}
+                      onChange={(e) => setServiceFormCost(e.target.value)}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-amber-400"
+                    />
+                    <select
+                      aria-label="Service currency"
+                      value={serviceFormCurrency}
+                      onChange={(e) => setServiceFormCurrency(e.target.value)}
+                      className="px-2 py-2 text-xs font-bold rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-amber-400"
+                    >
+                      <option value="">Auto</option>
+                      <option value="GBP">GBP (£)</option>
+                      <option value="INR">INR (₹)</option>
+                    </select>
+                  </div>
                 </div>
               </div>
 
@@ -1753,7 +1811,11 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
                 <span className="text-slate-500 font-medium">Odometer Reading</span>
                 <span className="font-bold text-slate-900">
                   {serviceDetailToView.odometer_reading
-                    ? `${serviceDetailToView.odometer_reading.toLocaleString()} ${serviceDetailToView.odometer_unit || "mi"}`
+                    ? formatBuyerOdometer(
+                        serviceDetailToView.odometer_reading,
+                        serviceDetailToView.odometer_unit || selectedVehicle?.odometer_unit,
+                        selectedVehicle?.country
+                      )
                     : "Not recorded"}
                 </span>
               </div>
@@ -1761,7 +1823,7 @@ export default function Phase2GarageView({ initialVehicleId }: Phase2GarageViewP
                 <span className="text-slate-500 font-medium">Total Cost</span>
                 <span className="font-black text-slate-950">
                   {serviceDetailToView.total_cost
-                    ? `${serviceDetailToView.currency === "GBP" ? "£" : `${serviceDetailToView.currency} `}${Number(serviceDetailToView.total_cost).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                    ? formatBuyerMonetaryAmount(serviceDetailToView.total_cost, serviceDetailToView.currency)
                     : "Not recorded"}
                 </span>
               </div>

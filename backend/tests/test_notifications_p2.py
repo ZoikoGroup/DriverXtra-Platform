@@ -44,6 +44,8 @@ from apps.marketplace.models import (
     SellerReview,
     VehicleListing,
     VehicleOfferStatusChoices,
+    VehicleOrder,
+    VehicleOrderStatusChoices,
     VehiclePurchaseOffer,
 )
 from apps.notifications.consumers import user_notification_group_name
@@ -749,3 +751,187 @@ def test_websocket_jwt_auth_middleware_enforces_active_user_session_version_and_
     buyer.save(update_fields=["status"])
     rejected_user, _ = _authenticate_token(str(token))
     assert not rejected_user.is_authenticated
+
+
+@pytest.mark.django_db
+def test_p1_webhook_timeout_conflict_and_120h_order_view_notifications(p2_env):
+    """Covers workshop deposit webhook, order payment_failed webhook, refund timeout/conflict resolvers, and order.view 120h escalation."""
+    import json
+    from apps.marketplace.payments.service import PaymentService
+
+    buyer = p2_env["buyer"]
+    seller = p2_env["seller"]
+    owner = p2_env["owner"]
+    ws_admin = p2_env["ws_admin"]
+    ws = p2_env["workshop"]
+    gv = p2_env["vehicle"]
+    platform_admin = p2_env["platform_admin"]
+
+    # Staff user with ONLY order.view permission (no order.refund) must receive 120h escalation alerts
+    view_perm, _ = Permission.objects.get_or_create(code="order.view", defaults={"name": "View Orders"})
+    mon_role = StaffRole.objects.create(name="Order Monitor Role")
+    StaffRolePermission.objects.create(staff_role=mon_role, permission=view_perm)
+    monitor_staff = User.objects.create_user(
+        email="ordermonitor@p2notif.test",
+        password="Password123!",
+        first_name="Order",
+        last_name="Monitor",
+        is_staff=True,
+        is_email_verified=True,
+    )
+    monitor_staff.add_role(RoleChoices.STAFF)
+    StaffProfile.objects.create(user=monitor_staff, staff_role=mon_role)
+
+    make, _ = VehicleMake.objects.get_or_create(name="Audi")
+    model, _ = VehicleModel.objects.get_or_create(
+        make=make,
+        name="RS6",
+        defaults={"year_start": 2020},
+    )
+    veh = VehicleListing.objects.create(
+        seller=seller,
+        title="2023 Audi RS6",
+        make=make,
+        model=model,
+        year=2023,
+        vin="WUAP1NOTIF0000001",
+        price=Decimal("85000.00"),
+        currency="GBP",
+        status=ListingStatusChoices.APPROVED,
+    )
+    offer = VehiclePurchaseOffer.objects.create(
+        listing=veh,
+        buyer=buyer,
+        seller=seller,
+        status=VehicleOfferStatusChoices.ACCEPTED,
+        agreed_price=Decimal("83000.00"),
+        currency="GBP",
+        expires_at=timezone.now() + timedelta(days=2),
+    )
+    v_order = VehicleOrder.objects.create(
+        order_number="VORD-P1-MON120",
+        listing=veh,
+        accepted_offer=offer,
+        buyer=buyer,
+        seller=seller,
+        status=VehicleOrderStatusChoices.PAYMENT_SUBMITTED,
+        agreed_price=Decimal("83000.00"),
+        currency="GBP",
+        payment_deadline=timezone.now() + timedelta(days=2),
+    )
+
+    Notification.objects.all().delete()
+    record_audit_entry(
+        event_type="marketplace.vehicle_order.verification_escalated_120h",
+        action="vehicle_order:escalate",
+        resource_type="VehicleOrder",
+        resource_id=str(v_order.id),
+    )
+    assert Notification.objects.filter(
+        recipient=monitor_staff,
+        event_type="marketplace.vehicle_order.verification_escalated_120h",
+    ).exists()
+
+    # Order payment_failed webhook -> emits marketplace.order.payment_failed audit + buyer notification
+    order = Order.objects.create(
+        buyer=buyer,
+        order_number="ORD-P1-WHFAIL",
+        currency="GBP",
+        payment_reference="pi_whfail_001",
+        subtotal_taxable_amount=Decimal("100.00"),
+        total_tax_amount=Decimal("20.00"),
+        total_amount=Decimal("120.00"),
+    )
+    Notification.objects.all().delete()
+    wh_body = json.dumps({
+        "id": f"evt_p1_fail_{uuid.uuid4().hex[:6]}",
+        "type": "payment_intent.payment_failed",
+        "data": {"object": {"id": "pi_whfail_001", "metadata": {"order_number": order.order_number}}},
+    }).encode("utf-8")
+    with mock.patch("apps.marketplace.payments.stripe_provider.StripePaymentProvider.verify_webhook") as mock_vw:
+        mock_vw.return_value = (True, f"evt_p1_fail_{uuid.uuid4().hex[:6]}", "payment_intent.payment_failed", json.loads(wh_body))
+        ok_wh, code_wh, _ = PaymentService.process_webhook("STRIPE", wh_body, {})
+    assert ok_wh is True and code_wh == 200
+    assert Notification.objects.filter(
+        recipient=buyer,
+        event_type="marketplace.order.payment_failed",
+    ).exists()
+
+    # Marketplace refund gateway_timeout + webhook_conflict + workshop refund gateway_timeout + deposit_paid
+    m_refund = Refund.objects.create(
+        order=order,
+        refund_number="RFND-P1-TMO",
+        amount=Decimal("50.00"),
+        currency="GBP",
+        status=RefundStatusChoices.PROCESSING_UNKNOWN,
+        refund_method=RefundMethodChoices.ORIGINAL_PAYMENT,
+        gateway_provider="STRIPE",
+        idempotency_key="rfnd-p1-tmo",
+        created_by=buyer,
+    )
+    booking = WorkshopBooking.objects.create(
+        workshop=ws,
+        buyer=buyer,
+        vehicle=gv,
+        preferred_date=date.today(),
+        status=BookingStatusChoices.CONFIRMED,
+    )
+    quote = make_quotation(
+        booking=booking,
+        quotation_number="Q-P1-DEPPAID",
+        currency="GBP",
+        requires_deposit=True,
+        deposit_amount=Decimal("30.00"),
+        total_amount=Decimal("100.00"),
+    )
+    ws_refund = WorkshopRefund.objects.create(
+        booking=booking,
+        refund_number="WRFND-P1-TMO",
+        amount=Decimal("30.00"),
+        currency="GBP",
+        gateway_provider="STRIPE",
+        status=WorkshopRefundStatusChoices.PROCESSING_UNKNOWN,
+        idempotency_key="wrfnd-p1-tmo",
+    )
+
+    Notification.objects.all().delete()
+    record_audit_entry(
+        event_type="marketplace.refund.gateway_timeout",
+        action="refund:timeout",
+        resource_type="Refund",
+        resource_id=str(m_refund.id),
+    )
+    record_audit_entry(
+        event_type="marketplace.refund.webhook_conflict",
+        action="refund:conflict",
+        resource_type="Refund",
+        resource_id=str(m_refund.id),
+    )
+    record_audit_entry(
+        event_type="workshop.refund.gateway_timeout",
+        action="workshop:refund.timeout",
+        resource_type="WorkshopRefund",
+        resource_id=str(ws_refund.id),
+    )
+    record_audit_entry(
+        event_type="workshop.quotation.deposit_paid",
+        action="workshop:quotation.deposit_paid",
+        resource_type="WorkshopQuotation",
+        resource_id=str(quote.id),
+    )
+
+    assert Notification.objects.filter(
+        recipient=platform_admin, event_type="marketplace.refund.gateway_timeout"
+    ).exists()
+    assert Notification.objects.filter(
+        recipient=platform_admin, event_type="marketplace.refund.webhook_conflict"
+    ).exists()
+    assert Notification.objects.filter(
+        recipient=ws_admin, event_type="workshop.refund.gateway_timeout"
+    ).exists()
+    assert Notification.objects.filter(
+        recipient=buyer, event_type="workshop.quotation.deposit_paid"
+    ).exists()
+    assert Notification.objects.filter(
+        recipient=owner, event_type="workshop.quotation.deposit_paid"
+    ).exists()

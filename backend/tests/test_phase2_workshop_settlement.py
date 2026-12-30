@@ -738,6 +738,16 @@ def test_14_final_invoice_generation(gb_work_order, buyer_user, buyer_client):
     assert "invoice_data" in inv
     assert inv["invoice_data"]["workshop"]["name"] == gb_work_order.workshop.display_name
 
+    # Verify DB minor-unit and regional snapshot columns on WorkOrderInvoice
+    from apps.workshops.models import WorkOrderInvoice
+    inv_row = WorkOrderInvoice.objects.get(work_order=gb_work_order)
+    assert inv_row.currency_minor_exponent == 2
+    assert inv_row.country_code == "GB"
+    assert inv_row.tax_scheme == "VAT"
+    assert inv_row.total_authorized_minor == 50000
+    assert inv_row.total_paid_minor == 50000
+    assert inv_row.outstanding_balance_minor == 0
+
 
 @pytest.mark.django_db
 def test_15_fully_settled_work_order_cannot_be_charged_again(gb_work_order, buyer_client, buyer_user):
@@ -1122,4 +1132,69 @@ def test_22_duplicate_webhook_delivery_does_not_duplicate_ledger_or_refund(in_wo
     )
     assert success3 is True
     assert in_work_order.payments.filter(status=WorkOrderPaymentStatusChoices.SUCCESS).count() == 1
+
+
+@pytest.mark.django_db
+def test_23_settlement_webhook_validates_amount_currency_and_admin_workshop_filter(
+    in_work_order, gb_work_order, buyer_user
+):
+    """23. Settlement webhooks enforce minor-unit amount & currency match even in test mode, and admin views honor workshop_id."""
+    # A. Razorpay webhook minor amount & currency mismatch rejection
+    session_in = WorkOrderSettlementService.create_settlement_session(
+        work_order=in_work_order,
+        buyer=buyer_user,
+        preferred_provider="RAZORPAY",
+    )
+    ord_in = session_in["payment_session"]["provider_order_id"]
+    secret_rzp = getattr(settings, "RAZORPAY_WEBHOOK_SECRET", "test_razorpay_webhook_secret")
+
+    bad_amt_body = json.dumps({
+        "event": "payment.captured",
+        "payload": {"payment": {"entity": {"id": "pay_bad_amt", "order_id": ord_in, "amount": 100, "currency": "INR", "status": "captured"}}},
+    }).encode("utf-8")
+    ok_amt, msg_amt = WorkOrderSettlementService.process_settlement_webhook(
+        "RAZORPAY", bad_amt_body, {"X-Razorpay-Signature": build_razorpay_webhook_signature(bad_amt_body, secret_rzp)}
+    )
+    assert ok_amt is False
+    assert "amount mismatch" in msg_amt.lower()
+
+    bad_curr_body = json.dumps({
+        "event": "payment.captured",
+        "payload": {"payment": {"entity": {"id": "pay_bad_curr", "order_id": ord_in, "amount": 800000, "currency": "GBP", "status": "captured"}}},
+    }).encode("utf-8")
+    ok_curr, msg_curr = WorkOrderSettlementService.process_settlement_webhook(
+        "RAZORPAY", bad_curr_body, {"X-Razorpay-Signature": build_razorpay_webhook_signature(bad_curr_body, secret_rzp)}
+    )
+    assert ok_curr is False
+    assert "currency mismatch" in msg_curr.lower()
+
+    # B. Admin settlement & invoice list endpoints honor ?workshop_id= instead of always defaulting to workshop #1
+    platform_admin = User.objects.create_user(
+        email=f"p1_admin_{uuid.uuid4().hex[:6]}@driverxtra.com",
+        password="Password123!",
+        first_name="Platform",
+        last_name="Admin",
+        is_staff=True,
+        is_superuser=True,
+    )
+    platform_admin.add_role(RoleChoices.ADMIN)
+    client = APIClient()
+    client.force_authenticate(user=platform_admin)
+    res_gb = client.get(
+        "/api/v1/workshops/manage/settlements/",
+        {"workshop_id": str(gb_work_order.workshop_id)},
+    )
+    assert res_gb.status_code == 200
+    wo_ids_gb = {row["id"] for row in res_gb.json().get("results", [])}
+    assert str(gb_work_order.id) in wo_ids_gb
+    assert str(in_work_order.id) not in wo_ids_gb
+
+    res_in = client.get(
+        "/api/v1/workshops/manage/settlements/",
+        {"workshop_id": str(in_work_order.workshop_id)},
+    )
+    assert res_in.status_code == 200
+    wo_ids_in = {row["id"] for row in res_in.json().get("results", [])}
+    assert str(in_work_order.id) in wo_ids_in
+    assert str(gb_work_order.id) not in wo_ids_in
 

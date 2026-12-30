@@ -1,5 +1,6 @@
 import smtplib
 from datetime import timedelta
+from decimal import Decimal
 from io import StringIO
 from unittest import mock
 
@@ -58,7 +59,7 @@ def _vehicle(seller, make, model, status_value, title='2022 BMW M3 Competition')
         make=make,
         model=model,
         year=2022,
-        price=64950.00,
+        price=Decimal('64950.00'),
         mileage=12500,
         fuel_type=FuelTypeChoices.PETROL,
         transmission=TransmissionChoices.AUTOMATIC,

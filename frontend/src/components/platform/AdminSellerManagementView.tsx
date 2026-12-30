@@ -7,6 +7,10 @@ import {
   AdminSellerDetailResponse,
 } from "@/lib/api/client";
 import {
+  formatAdminCountryName,
+  formatAdminMonetaryAmount,
+} from "@/lib/admin-currency";
+import {
   Search,
   Filter,
   RefreshCw,
@@ -533,7 +537,9 @@ export default function AdminSellerManagementView() {
                       </div>
                       <div>
                         <span className="text-slate-500 font-semibold block text-[11px]">Country:</span>
-                        <span className="text-slate-900 font-bold">{sellerDetail.organisation.country || "—"}</span>
+                        <span className="text-slate-900 font-bold">
+                          {formatAdminCountryName(sellerDetail.organisation.country)}
+                        </span>
                       </div>
                     </div>
                   ) : (
@@ -563,6 +569,63 @@ export default function AdminSellerManagementView() {
                   </div>
                 </div>
 
+                {/* Recent Vehicles List */}
+                {sellerDetail.recent_vehicles && sellerDetail.recent_vehicles.length > 0 && (
+                  <div className="space-y-2">
+                    <span className="font-bold text-slate-900 block text-sm">
+                      Recent Vehicles ({sellerDetail.recent_vehicles.length})
+                    </span>
+                    <div className="space-y-2">
+                      {sellerDetail.recent_vehicles.map((veh) => (
+                        <div
+                          key={veh.id}
+                          className="p-3 bg-white border border-slate-200 rounded-lg flex items-center justify-between shadow-sm"
+                        >
+                          <div>
+                            <span className="font-bold text-slate-900 block">{veh.title}</span>
+                            <span className="text-[11px] text-slate-500 font-medium">
+                              {veh.year} · {veh.status}
+                            </span>
+                          </div>
+                          <span className="font-bold text-slate-900">
+                            {formatAdminMonetaryAmount(veh.price, veh.currency, {
+                              minimumFractionDigits: 0,
+                              maximumFractionDigits: 2,
+                            })}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Recent Spare Parts List */}
+                {sellerDetail.recent_parts && sellerDetail.recent_parts.length > 0 && (
+                  <div className="space-y-2">
+                    <span className="font-bold text-slate-900 block text-sm">
+                      Recent Spare Parts ({sellerDetail.recent_parts.length})
+                    </span>
+                    <div className="space-y-2">
+                      {sellerDetail.recent_parts.map((part) => (
+                        <div
+                          key={part.id}
+                          className="p-3 bg-white border border-slate-200 rounded-lg flex items-center justify-between shadow-sm"
+                        >
+                          <div>
+                            <span className="font-bold text-slate-900 block">{part.title}</span>
+                            <span className="text-[11px] text-slate-500 font-medium">
+                              MPN: {part.part_number || "—"} · Stock: {part.stock_quantity} · {part.status}
+                            </span>
+                          </div>
+                          <span className="font-bold text-slate-900">
+                            {formatAdminMonetaryAmount(part.price, part.currency)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {/* Recent Orders List */}
                 <div className="space-y-3">
                   <span className="font-bold text-slate-900 block text-sm">Recent Fulfillments ({sellerDetail.recent_orders.length})</span>
@@ -583,7 +646,7 @@ export default function AdminSellerManagementView() {
                           </div>
                           <div className="text-right">
                             <span className="font-bold text-slate-900 block">
-                              {ord.currency} {ord.total_amount}
+                              {formatAdminMonetaryAmount(ord.total_amount, ord.currency)}
                             </span>
                             <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-700">
                               {ord.status}

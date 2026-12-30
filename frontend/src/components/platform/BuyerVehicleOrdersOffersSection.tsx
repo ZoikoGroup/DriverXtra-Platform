@@ -8,6 +8,7 @@ import {
   VehicleOrder,
   resolveMediaUrl,
 } from "@/lib/api/client";
+import { formatBuyerMonetaryAmount } from "@/lib/buyer-currency";
 import {
   Car,
   Tag,
@@ -83,7 +84,12 @@ export default function BuyerVehicleOrdersOffersSection({
 
   // Buyer accepts dealer counteroffer
   const handleAcceptCounteroffer = async (offer: VehiclePurchaseOffer) => {
-    if (!confirm(`Are you sure you want to accept the dealer's terms of £${Number(offer.proposals[offer.proposals.length - 1]?.offered_price || offer.agreed_price).toLocaleString()}? This will reserve the vehicle and create your Vehicle Purchase Order.`)) {
+    const termsPrice = formatBuyerMonetaryAmount(
+      offer.proposals[offer.proposals.length - 1]?.offered_price || offer.agreed_price,
+      offer.currency,
+      { minimumFractionDigits: 0, maximumFractionDigits: 2 }
+    );
+    if (!confirm(`Are you sure you want to accept the dealer's terms of ${termsPrice}? This will reserve the vehicle and create your Vehicle Purchase Order.`)) {
       return;
     }
     setActionLoading(true);
@@ -151,7 +157,12 @@ export default function BuyerVehicleOrdersOffersSection({
         counter_price: num,
         notes: counterNotes.trim(),
       });
-      setActionSuccess(`Counteroffer of £${num.toLocaleString()} submitted to dealer.`);
+      setActionSuccess(
+        `Counteroffer of ${formatBuyerMonetaryAmount(num, counterModalOffer.currency, {
+          minimumFractionDigits: 0,
+          maximumFractionDigits: 2,
+        })} submitted to dealer.`
+      );
       setCounterModalOffer(null);
       await loadData();
     } catch (err: unknown) {
@@ -428,7 +439,10 @@ export default function BuyerVehicleOrdersOffersSection({
                           Current Offer Terms (Round {offer.current_round})
                         </span>
                         <div className="text-base font-black text-slate-900 mt-0.5">
-                          {offer.currency} {Number(latestProp?.offered_price || 0).toLocaleString()}
+                          {formatBuyerMonetaryAmount(latestProp?.offered_price || 0, offer.currency, {
+                            minimumFractionDigits: 0,
+                            maximumFractionDigits: 2,
+                          })}
                         </div>
                         <span className="text-[11px] text-slate-500">
                           Proposed by: <strong>{latestProp?.proposed_by_role === "DEALER" ? "Dealership" : "You (Buyer)"}</strong>
@@ -577,7 +591,10 @@ export default function BuyerVehicleOrdersOffersSection({
                           )}
                         </div>
                         <span className="text-base font-black text-slate-900">
-                          {order.currency} {Number(order.agreed_price).toLocaleString()}
+                          {formatBuyerMonetaryAmount(order.agreed_price, order.currency, {
+                            minimumFractionDigits: 0,
+                            maximumFractionDigits: 2,
+                          })}
                         </span>
                       </div>
                     </div>
@@ -642,7 +659,12 @@ export default function BuyerVehicleOrdersOffersSection({
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-blue-200/60 text-[11px]">
                           <div>
                             <span className="text-blue-700 font-medium block">Reported Amount:</span>
-                            <span className="font-bold">{order.currency} {Number(order.agreed_price).toLocaleString()}</span>
+                            <span className="font-bold">
+                              {formatBuyerMonetaryAmount(order.agreed_price, order.currency, {
+                                minimumFractionDigits: 0,
+                                maximumFractionDigits: 2,
+                              })}
+                            </span>
                           </div>
                           <div>
                             <span className="text-blue-700 font-medium block">Bank Reference:</span>
@@ -748,7 +770,7 @@ export default function BuyerVehicleOrdersOffersSection({
             <form onSubmit={handleSubmitCounter} className="space-y-4">
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Your New Counter Price ({counterModalOffer.currency})
+                  Your New Counter Price{counterModalOffer.currency ? ` (${counterModalOffer.currency})` : ""}
                 </label>
                 <input
                   type="number"
@@ -817,7 +839,11 @@ export default function BuyerVehicleOrdersOffersSection({
                 <div key={p.id} className="p-3 bg-slate-50 rounded-xl border border-slate-200 text-xs space-y-1">
                   <div className="flex items-center justify-between">
                     <span className="font-bold text-slate-900">
-                      Round {p.revision_number} · {p.currency} {Number(p.offered_price).toLocaleString()}
+                      Round {p.revision_number} ·{" "}
+                      {formatBuyerMonetaryAmount(p.offered_price, p.currency || selectedOffer.currency, {
+                        minimumFractionDigits: 0,
+                        maximumFractionDigits: 2,
+                      })}
                     </span>
                     <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                       p.proposed_by_role === "DEALER"
@@ -884,7 +910,12 @@ export default function BuyerVehicleOrdersOffersSection({
               </div>
               <div className="flex justify-between py-1 border-b border-slate-200">
                 <span className="text-slate-500">Agreed Price</span>
-                <span className="font-black text-slate-900">{selectedOrder.currency} {Number(selectedOrder.agreed_price).toLocaleString()}</span>
+                <span className="font-black text-slate-900">
+                  {formatBuyerMonetaryAmount(selectedOrder.agreed_price, selectedOrder.currency, {
+                    minimumFractionDigits: 0,
+                    maximumFractionDigits: 2,
+                  })}
+                </span>
               </div>
               <div className="flex justify-between py-1 border-b border-slate-200">
                 <span className="text-slate-500">Handover Preference</span>
@@ -958,7 +989,10 @@ export default function BuyerVehicleOrdersOffersSection({
               <div className="flex justify-between pt-1 border-t border-slate-200">
                 <span className="text-slate-600 font-bold">Agreed Total Price:</span>
                 <span className="font-black text-emerald-700 text-sm">
-                  {reportPaymentOrder.currency} {Number(reportPaymentOrder.agreed_price).toLocaleString()}
+                  {formatBuyerMonetaryAmount(reportPaymentOrder.agreed_price, reportPaymentOrder.currency, {
+                    minimumFractionDigits: 0,
+                    maximumFractionDigits: 2,
+                  })}
                 </span>
               </div>
             </div>

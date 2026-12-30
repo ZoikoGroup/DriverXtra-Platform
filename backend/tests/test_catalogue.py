@@ -1,3 +1,4 @@
+from decimal import Decimal
 import pytest
 from rest_framework import status
 from apps.catalogue.models import (
@@ -352,7 +353,7 @@ class TestCatalogue:
             name='Brembo Front Rotors for 330i',
             brand='Brembo',
             mpn='09.C398.13',
-            price=149.99,
+            price=Decimal('149.99'),
             stock_quantity=5,
             status=ListingStatusChoices.APPROVED,
             is_active=True,

@@ -962,6 +962,14 @@ def test_stripe_checkout_session_creation_international_currencies(buyer_user, b
     ]
 
     for curr, total, expected_minor in currencies_and_amounts:
+        country_map = {
+            "USD": "United States",
+            "EUR": "Germany",
+            "AUD": "Australia",
+            "CAD": "Canada",
+            "AED": "United Arab Emirates",
+            "SGD": "Singapore",
+        }
         order = Order.objects.create(
             order_number=f"ORD-INTL-{curr}-{uuid.uuid4().hex[:6].upper()}",
             buyer=buyer_user,
@@ -973,7 +981,7 @@ def test_stripe_checkout_session_creation_international_currencies(buyer_user, b
             payment_status=PaymentStatusChoices.PENDING,
             payment_method=PaymentMethodChoices.ONLINE,
             shipping_name="International Buyer",
-            shipping_country="United States" if curr == "USD" else "Germany",
+            shipping_country=country_map[curr],
         )
         session = provider.create_payment_session(order)
         assert session is not None

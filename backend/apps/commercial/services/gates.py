@@ -101,6 +101,180 @@ def update_gate_config(gate: CountryGate, data: dict, actor) -> CountryGate:
     return gate
 
 
+def evaluate_country_gate_readiness(
+    country_code: str,
+    *,
+    vertical: str = '',
+    capability: str = '',
+    allowed_currencies=None,
+    tax_schedule_reference: str = '',
+    require_gate_fields: bool = False,
+) -> dict:
+    """
+    Evaluates whether a country satisfies all technical, merchant, tax, and provider prerequisites
+    for CountryGate activation (`ENABLED`). Never exposes credentials or sensitive payment secrets.
+    """
+    from apps.marketplace.advertising_pricing import (
+        get_advertising_pricing_schedule,
+        STATUTORY_ADVERTISING_TAX_RATES,
+    )
+    from apps.marketplace.payments.razorpay_provider import RazorpayPaymentProvider
+    from apps.marketplace.payments.stripe_provider import StripePaymentProvider
+    from platform_core.regional.choices import TaxScheme
+    from platform_core.regional.specs import get_global_country_config, normalize_global_country_code
+
+    clean_country = normalize_global_country_code(country_code) or str(country_code or '').strip().upper()
+    spec = get_global_country_config(clean_country) if clean_country else None
+
+    failures = []
+
+    def add_failure(rule: str, message: str):
+        failures.append((rule, message))
+
+    if not spec:
+        add_failure(
+            'COUNTRY_NOT_REGISTERED',
+            f"Country '{country_code}' is not configured in the global country registry.",
+        )
+        return {
+            'country_code': clean_country,
+            'currency': None,
+            'primary_provider': None,
+            'provider_ready': False,
+            'merchant_eligible': False,
+            'tax_ready': False,
+            'tax_configured': False,
+            'payment_methods_configured': False,
+            'advertising_pricing_ready': False,
+            'advertising_tax_ready': False,
+            'advertising_ready': False,
+            'can_enable': False,
+            'failures': failures,
+            'blocking_reasons': [msg for _, msg in failures],
+        }
+
+    default_currency = spec.default_currency.value
+    supported_country_currencies = {default_currency} | {c.value for c in spec.supported_currencies}
+    payment_summary = spec.payment_config.get_payment_summary()
+    tax_summary = spec.tax_config.get_tax_summary()
+    primary_provider = payment_summary.get('primary_provider')
+    domestic_methods = list(payment_summary.get('domestic_methods') or [])
+    provider_supported_currencies = {str(c).upper() for c in (payment_summary.get('supported_currencies') or [])}
+
+    provider_ready = bool(spec.provider_ready)
+    merchant_eligible = bool(payment_summary.get('merchant_eligible', spec.provider_ready))
+    tax_ready = bool(spec.tax_ready)
+    tax_configured = bool(
+        spec.tax_config.tax_scheme != TaxScheme.NONE
+        and bool(tax_summary.get('tax_components') or tax_summary.get('standard_candidate_service_rate') is not None)
+    )
+    payment_methods_configured = bool(domestic_methods)
+
+    if not provider_ready:
+        add_failure(
+            'PROVIDER_NOT_READY',
+            f"Payment provider '{primary_provider}' is not verified ready for {spec.name} ({clean_country}).",
+        )
+    if not merchant_eligible:
+        add_failure(
+            'MERCHANT_NOT_ELIGIBLE',
+            f"Merchant settlement eligibility is not verified for {spec.name} ({clean_country}/{default_currency}).",
+        )
+    if not payment_methods_configured:
+        add_failure(
+            'PAYMENT_METHODS_NOT_CONFIGURED',
+            f"Required domestic payment methods are not configured for {spec.name} ({clean_country}).",
+        )
+    if not tax_ready or not tax_configured:
+        add_failure(
+            'TAX_NOT_READY',
+            f"Tax engine configuration and verified tax schedule are required for {spec.name} ({clean_country}).",
+        )
+
+    sched_ref = (tax_schedule_reference or '').strip()
+    if require_gate_fields and not sched_ref:
+        add_failure(
+            'TAX_SCHEDULE_MISSING',
+            'A signed tax/role schedule reference is required before enabling a market.',
+        )
+
+    raw_currencies = list(allowed_currencies) if allowed_currencies is not None else [default_currency]
+    if require_gate_fields and not raw_currencies:
+        add_failure(
+            'CURRENCY_NOT_CONFIGURED',
+            'At least one ISO 4217 currency must be configured before enabling.',
+        )
+
+    # Check currency vs market and resolved payment provider capabilities
+    provider_obj = RazorpayPaymentProvider() if primary_provider == 'RAZORPAY' else StripePaymentProvider()
+    for curr in raw_currencies:
+        c_up = str(curr or '').strip().upper()
+        if not c_up:
+            add_failure('CURRENCY_NOT_CONFIGURED', 'Blank currency codes are not allowed in allowed_currencies.')
+            continue
+        if c_up not in supported_country_currencies or (provider_supported_currencies and c_up not in provider_supported_currencies):
+            add_failure(
+                'CURRENCY_COUNTRY_MISMATCH',
+                f"Currency '{c_up}' is not valid for {spec.name} ({clean_country}; expected {', '.join(sorted(supported_country_currencies))}).",
+            )
+            continue
+        # Validate provider currency support against active provider integration (checking baseline or catalog currency)
+        if primary_provider == 'RAZORPAY' and c_up != 'INR':
+            add_failure(
+                'UNSUPPORTED_PROVIDER_CURRENCY',
+                f"Provider 'RAZORPAY' does not support currency '{c_up}'.",
+            )
+        elif primary_provider != 'RAZORPAY' and (c_up == 'INR' or (c_up not in provider_obj.supported_currencies and c_up != default_currency)):
+            add_failure(
+                'UNSUPPORTED_PROVIDER_CURRENCY',
+                f"Provider '{provider_obj.provider_name}' does not support currency '{c_up}'.",
+            )
+
+    pricing_schedule = get_advertising_pricing_schedule(clean_country)
+    adv_pricing_ready = bool(pricing_schedule['approved'])
+    adv_pricing_status = pricing_schedule['approval_status']
+    adv_tax_ready = bool(
+        clean_country in STATUTORY_ADVERTISING_TAX_RATES
+        or (tax_ready and tax_configured and tax_summary.get('standard_candidate_service_rate') is not None and bool(sched_ref))
+    )
+    adv_ready = bool(provider_ready and merchant_eligible and tax_ready and adv_pricing_ready and adv_tax_ready)
+    if str(vertical or '').upper() == 'ADVERTISING':
+        if not adv_pricing_ready:
+            if adv_pricing_status == 'PLACEHOLDER':
+                add_failure(
+                    'ADVERTISING_PRICING_NOT_APPROVED',
+                    f"Advertising rates for {spec.name} ({default_currency}) are unapproved placeholders awaiting commercial signoff.",
+                )
+            else:
+                add_failure(
+                    'ADVERTISING_PRICING_MISSING',
+                    f"Advertising package and daily rates are not configured for {spec.name} ({default_currency}).",
+                )
+        if not adv_tax_ready:
+            add_failure(
+                'ADVERTISING_TAX_MISSING',
+                f"Advertising tax schedule is not configured for {spec.name} ({clean_country}).",
+            )
+
+    return {
+        'country_code': clean_country,
+        'currency': default_currency,
+        'primary_provider': primary_provider,
+        'provider_ready': provider_ready,
+        'merchant_eligible': merchant_eligible,
+        'tax_ready': tax_ready,
+        'tax_configured': tax_configured,
+        'payment_methods_configured': payment_methods_configured,
+        'advertising_pricing_ready': adv_pricing_ready,
+        'advertising_pricing_status': adv_pricing_status,
+        'advertising_tax_ready': adv_tax_ready,
+        'advertising_ready': adv_ready,
+        'can_enable': len(failures) == 0,
+        'failures': failures,
+        'blocking_reasons': [msg for _, msg in failures],
+    }
+
+
 def _approved_role_profile_exists(gate: CountryGate) -> bool:
     now = timezone.now()
     return PartyRoleProfile.objects.filter(
@@ -137,6 +311,17 @@ def _check_can_enable(gate: CountryGate, actor):
         raise CommercialRuleViolation(
             'SEPARATION_OF_DUTIES', 'The person who recorded finance sign-off cannot also enable the gate.',
         )
+    readiness = evaluate_country_gate_readiness(
+        gate.country_code,
+        vertical=gate.vertical,
+        capability=gate.capability,
+        allowed_currencies=gate.allowed_currencies,
+        tax_schedule_reference=gate.tax_schedule_reference,
+        require_gate_fields=True,
+    )
+    if not readiness['can_enable']:
+        rule, message = readiness['failures'][0]
+        raise CommercialRuleViolation(rule, message)
 
 
 def transition_gate(gate: CountryGate, to_status: str, actor, reason: str, evidence_reference: str = '') -> CountryGate:

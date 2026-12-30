@@ -1,4 +1,5 @@
 import pytest
+from decimal import Decimal
 from rest_framework import status
 from django.utils import timezone
 from apps.identity.models import User, RoleChoices
@@ -37,7 +38,7 @@ def approved_vehicle(db, seller_user, make_bmw, model_m3):
         make=make_bmw,
         model=model_m3,
         year=2022,
-        price=64950.00,
+        price=Decimal('64950.00'),
         mileage=12500,
         fuel_type=FuelTypeChoices.PETROL,
         transmission=TransmissionChoices.AUTOMATIC,
@@ -56,7 +57,7 @@ def pending_vehicle(db, seller_user, make_bmw, model_m3):
         make=make_bmw,
         model=model_m3,
         year=2021,
-        price=58000.00,
+        price=Decimal('58000.00'),
         mileage=20000,
         fuel_type=FuelTypeChoices.PETROL,
         transmission=TransmissionChoices.AUTOMATIC,
@@ -101,7 +102,7 @@ def other_vehicle(db, other_seller, make_bmw, model_m3):
         make=make_bmw,
         model=model_m3,
         year=2023,
-        price=85000.00,
+        price=Decimal('85000.00'),
         mileage=5000,
         fuel_type=FuelTypeChoices.PETROL,
         transmission=TransmissionChoices.AUTOMATIC,
@@ -260,7 +261,7 @@ def test_anti_spam_global_hourly_rate_limiting(api_client, buyer_user, other_sel
             make=make_bmw,
             model=model_m3,
             year=2020 + (i % 4),
-            price=30000.00 + i * 1000,
+            price=Decimal('30000.00') + Decimal(i * 1000),
             mileage=20000 + i * 500,
             fuel_type=FuelTypeChoices.PETROL,
             transmission=TransmissionChoices.AUTOMATIC,
@@ -283,7 +284,7 @@ def test_anti_spam_global_hourly_rate_limiting(api_client, buyer_user, other_sel
         make=make_bmw,
         model=model_m3,
         year=2023,
-        price=50000.00,
+        price=Decimal('50000.00'),
         mileage=10000,
         fuel_type=FuelTypeChoices.PETROL,
         transmission=TransmissionChoices.AUTOMATIC,

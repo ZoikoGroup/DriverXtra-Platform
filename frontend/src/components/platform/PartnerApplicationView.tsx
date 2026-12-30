@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { api, ApiError, FinanceInsurancePartnerType, PartnerApplication } from "@/lib/api/client";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
+import { getFIRegionalPlaceholders } from "@/lib/fi-currency";
 import { Landmark, CheckCircle2, AlertCircle, Clock, XCircle, FileCheck2 } from "lucide-react";
 
 export default function PartnerApplicationView() {
@@ -24,6 +25,13 @@ export default function PartnerApplicationView() {
   const [countriesStr, setCountriesStr] = useState("GB, IN");
   const [productsStr, setProductsStr] = useState("HP, PCP, COMPREHENSIVE, GAP_INSURANCE");
   const [docUrl, setDocUrl] = useState("");
+  const primarySelectedMarket = countriesStr
+    .split(",")
+    .map((c) => c.trim().toUpperCase())
+    .filter(Boolean);
+  const regionalHints = getFIRegionalPlaceholders(
+    primarySelectedMarket.length === 1 ? primarySelectedMarket[0] : ""
+  );
 
   const loadApplications = useCallback(async () => {
     try {
@@ -204,7 +212,7 @@ export default function PartnerApplicationView() {
               disabled={hasPending}
               value={regNumber}
               onChange={(e) => setRegNumber(e.target.value)}
-              placeholder="e.g. UK-09123456"
+              placeholder={regionalHints.regPlaceholder}
               className="w-full h-10 px-3 rounded-xl border border-slate-300 text-xs"
             />
           </div>
@@ -222,13 +230,13 @@ export default function PartnerApplicationView() {
             </select>
           </div>
           <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1">Regulatory Licence Number (FCA / IRDAI / RBI)</label>
+            <label className="block text-xs font-bold text-slate-700 mb-1">{regionalHints.licenseLabel}</label>
             <input
               type="text"
               disabled={hasPending}
               value={licenseNumber}
               onChange={(e) => setLicenseNumber(e.target.value)}
-              placeholder="e.g. FCA-778899"
+              placeholder={regionalHints.licensePlaceholder}
               className="w-full h-10 px-3 rounded-xl border border-slate-300 text-xs"
             />
           </div>

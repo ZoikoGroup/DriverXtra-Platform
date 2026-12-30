@@ -3,6 +3,11 @@
 import React, { useState, useEffect, useRef } from "react";
 import { api, WorkshopBooking } from "@/lib/api/client";
 import {
+  formatAdminMonetaryAmount,
+  formatAdminOdometer,
+  getTaxRegimeDisplay,
+} from "@/lib/admin-currency";
+import {
   Calendar,
   Clock,
   Filter,
@@ -397,9 +402,21 @@ export default function AdminWorkshopOversightView({
                             </span>
                           </div>
                           <span className="text-purple-950 font-black text-sm block mt-0.5">
-                            £{parseFloat(String(activeQuote.total_amount || 0)).toFixed(2)}
+                            {formatAdminMonetaryAmount(
+                              activeQuote.total_amount,
+                              activeQuote.currency || b.currency
+                            )}
                             <span className="text-[10px] text-slate-500 font-normal ml-1">
-                              (Tax: {activeQuote.tax_rate_percent}% £{activeQuote.tax_amount})
+                              ({
+                                getTaxRegimeDisplay(null, {
+                                  currency: activeQuote.currency || b.currency,
+                                  country: b.workshop_country,
+                                }).label
+                              }: {activeQuote.tax_rate_percent}%{" "}
+                              {formatAdminMonetaryAmount(
+                                activeQuote.tax_amount,
+                                activeQuote.currency || b.currency
+                              )})
                             </span>
                           </span>
                           {activeQuote.accepted_at && (
@@ -558,7 +575,17 @@ export default function AdminWorkshopOversightView({
                     )}
                     {selectedBooking.current_odometer && (
                       <span className="block text-[11px] text-slate-500">
-                        Odometer: {selectedBooking.current_odometer} {selectedBooking.odometer_unit || "mi"}
+                        Odometer:{" "}
+                        {formatAdminOdometer(
+                          selectedBooking.current_odometer,
+                          selectedBooking.odometer_unit,
+                          selectedBooking.workshop_country ||
+                            (selectedBooking.currency === "INR"
+                              ? "IN"
+                              : selectedBooking.currency === "GBP"
+                              ? "GB"
+                              : null)
+                        )}
                       </span>
                     )}
                   </div>
@@ -607,7 +634,10 @@ export default function AdminWorkshopOversightView({
                       <div key={svc.id} className="py-2 flex items-center justify-between">
                         <span className="font-bold text-slate-900">{svc.service_name}</span>
                         <span className="font-mono font-bold text-slate-700">
-                          {svc.currency} {svc.service_price}
+                          {formatAdminMonetaryAmount(
+                            svc.service_price,
+                            svc.currency || selectedBooking.currency
+                          )}
                         </span>
                       </div>
                     ))}
@@ -675,7 +705,11 @@ export default function AdminWorkshopOversightView({
                           <div className="text-right">
                             <span className="text-[10px] text-slate-400 block uppercase font-bold">Authorized Total</span>
                             <span className="text-base font-black text-amber-400">
-                              £{parseFloat(String(q.total_amount || 0)).toFixed(2)} {q.currency}
+                              {formatAdminMonetaryAmount(
+                                q.total_amount,
+                                q.currency || selectedBooking.currency
+                              )}
+                              {(q.currency || selectedBooking.currency) ? ` ${q.currency || selectedBooking.currency}` : ""}
                             </span>
                           </div>
                         </div>
@@ -694,27 +728,63 @@ export default function AdminWorkshopOversightView({
                                 </tr>
                               </thead>
                               <tbody className="divide-y divide-slate-700/50">
-                                {q.line_items.map((it) => (
-                                  <tr key={it.id}>
-                                    <td className="py-1 text-slate-400 font-mono text-[10px]">{it.item_type}</td>
-                                    <td className="py-1">{it.description}</td>
-                                    <td className="py-1 text-center">{it.quantity}</td>
-                                    <td className="py-1 text-right font-mono">£{it.unit_price}</td>
-                                    <td className="py-1 text-right font-mono font-bold text-white">£{it.line_total}</td>
-                                  </tr>
-                                ))}
+                                {q.line_items.map((it) => {
+                                  const qCurrency = q.currency || selectedBooking.currency;
+                                  return (
+                                    <tr key={it.id}>
+                                      <td className="py-1 text-slate-400 font-mono text-[10px]">{it.item_type}</td>
+                                      <td className="py-1">{it.description}</td>
+                                      <td className="py-1 text-center">{it.quantity}</td>
+                                      <td className="py-1 text-right font-mono">
+                                        {formatAdminMonetaryAmount(it.unit_price, qCurrency)}
+                                      </td>
+                                      <td className="py-1 text-right font-mono font-bold text-white">
+                                        {formatAdminMonetaryAmount(it.line_total, qCurrency)}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
                               </tbody>
                             </table>
                           </div>
                         )}
 
                         {/* Financial Subtotals */}
-                        <div className="flex flex-wrap items-center justify-end gap-4 text-[11px] pt-2 border-t border-slate-700 text-slate-400">
-                          <span>Labour: <strong className="text-slate-200">£{q.subtotal_labour}</strong></span>
-                          <span>Parts: <strong className="text-slate-200">£{q.subtotal_parts}</strong></span>
-                          <span>Tax ({q.tax_rate_percent}%): <strong className="text-slate-200">£{q.tax_amount}</strong></span>
-                          <span>Total: <strong className="text-amber-400 font-bold">£{q.total_amount}</strong></span>
-                        </div>
+                        {(() => {
+                          const qCurrency = q.currency || selectedBooking.currency;
+                          const qTax = getTaxRegimeDisplay(null, {
+                            currency: qCurrency,
+                            country: selectedBooking.workshop_country,
+                          });
+                          return (
+                            <div className="flex flex-wrap items-center justify-end gap-4 text-[11px] pt-2 border-t border-slate-700 text-slate-400">
+                              <span>
+                                Labour:{" "}
+                                <strong className="text-slate-200">
+                                  {formatAdminMonetaryAmount(q.subtotal_labour, qCurrency)}
+                                </strong>
+                              </span>
+                              <span>
+                                Parts:{" "}
+                                <strong className="text-slate-200">
+                                  {formatAdminMonetaryAmount(q.subtotal_parts, qCurrency)}
+                                </strong>
+                              </span>
+                              <span>
+                                {qTax.label} ({q.tax_rate_percent}%):{" "}
+                                <strong className="text-slate-200">
+                                  {formatAdminMonetaryAmount(q.tax_amount, qCurrency)}
+                                </strong>
+                              </span>
+                              <span>
+                                Total:{" "}
+                                <strong className="text-amber-400 font-bold">
+                                  {formatAdminMonetaryAmount(q.total_amount, qCurrency)}
+                                </strong>
+                              </span>
+                            </div>
+                          );
+                        })()}
                       </div>
                     ))}
                   </div>
@@ -756,7 +826,12 @@ export default function AdminWorkshopOversightView({
                       </div>
                       <div>
                         <span className="text-[10px] text-slate-400 block uppercase font-bold">Authorized Cap</span>
-                        <span className="font-bold text-purple-900">£{parseFloat(String(selectedBooking.work_order.authorized_total_amount || 0)).toFixed(2)}</span>
+                        <span className="font-bold text-purple-900">
+                          {formatAdminMonetaryAmount(
+                            selectedBooking.work_order.authorized_total_amount,
+                            selectedBooking.work_order.quotation_currency || selectedBooking.currency
+                          )}
+                        </span>
                       </div>
                       <div>
                         <span className="text-[10px] text-slate-400 block uppercase font-bold">Generated At</span>

@@ -5,6 +5,7 @@ import {
   api,
   AdminOrderItem,
 } from "@/lib/api/client";
+import { formatAdminMonetaryAmount } from "@/lib/admin-currency";
 import {
   Search,
   RefreshCw,
@@ -492,7 +493,7 @@ export default function AdminOrdersMonitoringView({
                     {/* Amount */}
                     <td className="px-5 py-4">
                       <div className="font-extrabold text-slate-900 text-sm">
-                        {ord.currency} {ord.total_amount}
+                        {formatAdminMonetaryAmount(ord.total_amount, ord.currency)}
                       </div>
                     </td>
 
@@ -621,7 +622,7 @@ export default function AdminOrdersMonitoringView({
                   <div>
                     <span className="text-xs font-bold uppercase tracking-wider text-slate-500 block">Total Order Amount</span>
                     <span className="text-2xl font-extrabold text-slate-900">
-                      {selectedOrder.currency} {selectedOrder.total_amount}
+                      {formatAdminMonetaryAmount(selectedOrder.total_amount, selectedOrder.currency)}
                     </span>
                   </div>
                   <div>{getOrderStatusBadge(selectedOrder.status)}</div>
@@ -708,10 +709,10 @@ export default function AdminOrdersMonitoringView({
                           </div>
                           <div className="text-right shrink-0">
                             <div className="font-extrabold text-slate-900 text-base">
-                              {selectedOrder.currency} {item.total_price}
+                              {formatAdminMonetaryAmount(item.total_price, selectedOrder.currency)}
                             </div>
                             <div className="text-xs font-medium text-slate-500 mt-0.5">
-                              {item.quantity} × {selectedOrder.currency} {item.unit_price}
+                              {item.quantity} × {formatAdminMonetaryAmount(item.unit_price, selectedOrder.currency)}
                             </div>
                           </div>
                         </div>

@@ -388,10 +388,18 @@ def test_migration_0011_is_reversible():
         assert 'session_version' in _user_columns()
         assert _trigger_present()
 
-        # Behaviour restored after re-applying.
-        user = User.objects.create_user(email='rev_check@driverxtra.com', password=PASSWORD)
-        User.objects.filter(pk=user.pk).update(status=AccountStatusChoices.SUSPENDED)
-        assert _version(user) == 1
+        # Behaviour restored after re-applying (use historical 0011 User state matching 0011 DB columns).
+        hist_user_model = executor.loader.project_state(
+            [('identity', '0011_user_session_version')]
+        ).apps.get_model('identity', 'User')
+        user = hist_user_model.objects.create(
+            email='rev_check@driverxtra.com',
+            password='!',
+            first_name='Rev',
+            last_name='Check',
+        )
+        hist_user_model.objects.filter(pk=user.pk).update(status=AccountStatusChoices.SUSPENDED)
+        assert hist_user_model.objects.get(pk=user.pk).session_version == 1
     finally:
         # Always restore shared test DB to all latest leaf migrations so subsequent tests
         # (including StaffProfile pending_totp_secret & UserRole) see the full schema.
