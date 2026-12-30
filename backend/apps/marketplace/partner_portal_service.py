@@ -163,13 +163,16 @@ class PartnerPortalService:
         if FinanceInsurancePartner.objects.filter(name__iexact=application.company_name).exists():
             raise ValidationError(f"A partner named '{application.company_name}' already exists.")
 
+        from platform_core.regional import get_default_jurisdiction_for_country
+
         countries = [str(c).strip().upper() for c in (application.supported_countries or []) if str(c).strip()]
-        primary_country = countries[0] if countries and countries[0] in ('GB', 'IN') else 'GB'
+        primary_country = countries[0] if countries and countries[0] in ('GB', 'IN') else ('IN' if 'IN' in countries and 'GB' not in countries else 'GB')
 
         org = Organisation.objects.create(
             name=application.company_name,
             type=OrganisationTypeChoices.FI_PARTNER,
             country=primary_country,
+            jurisdiction=get_default_jurisdiction_for_country(primary_country),
             created_by=staff_user,
             is_active=True,
         )
@@ -283,12 +286,15 @@ class PartnerPortalService:
                 raise ValidationError("Partner is linked to a non-partner organisation type.")
             return partner.organisation
 
+        from platform_core.regional import get_default_jurisdiction_for_country
+
         countries = [str(c).strip().upper() for c in (partner.supported_countries or []) if str(c).strip()]
-        primary_country = countries[0] if countries and countries[0] in ('GB', 'IN') else 'GB'
+        primary_country = countries[0] if countries and countries[0] in ('GB', 'IN') else ('IN' if 'IN' in countries and 'GB' not in countries else 'GB')
         org = Organisation.objects.create(
             name=partner.name,
             type=OrganisationTypeChoices.FI_PARTNER,
             country=primary_country,
+            jurisdiction=get_default_jurisdiction_for_country(primary_country),
             created_by=actor_user,
             is_active=True,
         )
@@ -449,7 +455,7 @@ class PartnerPortalService:
 
         token_digest = _hash_invite_token(cleaned_token)
         invite = (
-            PartnerInviteToken.objects.select_for_update()
+            PartnerInviteToken.objects.select_for_update(of=('self',))
             .select_related('partner', 'partner__organisation')
             .filter(token_hash=token_digest)
             .first()
@@ -722,9 +728,34 @@ class PartnerPortalService:
             + ins_qs.filter(status=EnquiryStatusChoices.REJECTED).count()
         )
 
+        from django.db.models import Count, Sum
+
+        quote_buckets = (
+            quotes_qs.values('currency')
+            .annotate(
+                quote_count=Count('id'),
+                approved_quote_count=Count('id', filter=Q(review_status=PartnerQuoteReviewStatusChoices.APPROVED_FOR_BUYER)),
+                indicative_offered_loan_total=Sum('offered_loan_amount'),
+                indicative_annual_premium_total=Sum('annual_premium'),
+            )
+            .order_by('currency')
+        )
+        indicative_quotes_by_currency = [
+            {
+                'currency': (row['currency'] or '').strip().upper() or 'UNKNOWN',
+                'quote_count': row['quote_count'],
+                'approved_quote_count': row['approved_quote_count'],
+                'indicative_offered_loan_total': str(row['indicative_offered_loan_total'] or Decimal('0.00')),
+                'indicative_annual_premium_total': str(row['indicative_annual_premium_total'] or Decimal('0.00')),
+            }
+            for row in quote_buckets
+        ]
+
         return {
             'partner_id': str(partner.id),
             'partner_name': partner.name,
+            'organisation_country': getattr(getattr(partner, 'organisation', None), 'country', None),
+            'supported_countries': list(partner.supported_countries or []),
             'sla_response_hours': partner.sla_response_hours,
             'total_assigned_enquiries': fin_qs.count() + ins_qs.count(),
             'pending_responses': pending_response,
@@ -739,6 +770,7 @@ class PartnerPortalService:
             'rejected_declined_referrals': declined_referrals + quotes_qs.filter(
                 review_status=PartnerQuoteReviewStatusChoices.REJECTED_BY_STAFF
             ).count(),
+            'indicative_quotes_by_currency': indicative_quotes_by_currency,
         }
 
     @classmethod
@@ -925,6 +957,33 @@ class PartnerPortalService:
             review_status=PartnerQuoteReviewStatusChoices.PENDING_STAFF_REVIEW,
         ).update(review_status=PartnerQuoteReviewStatusChoices.SUPERSEDED, updated_at=timezone.now())
 
+        enquiry_currency = (
+            (getattr(locked_enquiry, 'currency', '') or '').strip().upper()
+            or FinanceInsuranceService.resolve_listing_authoritative_currency(
+                getattr(locked_enquiry, 'listing', None)
+            )
+        )
+        if enquiry_currency not in ('GBP', 'INR'):
+            raise ValidationError({
+                'currency': (
+                    f"Enquiry currency '{enquiry_currency or 'UNSET'}' is unsupported for F&I quote submission. "
+                    "Supported currencies are GBP and INR."
+                )
+            })
+
+        supplied_currency = (quote_data.get('currency') or '').strip().upper()
+        if supplied_currency:
+            if supplied_currency not in ('GBP', 'INR'):
+                raise ValidationError({
+                    'currency': f"Unsupported quote currency '{supplied_currency}'. Supported currencies are GBP and INR."
+                })
+            if supplied_currency != enquiry_currency:
+                raise ValidationError({
+                    'currency': (
+                        f"Quote currency ({supplied_currency}) must match the enquiry currency ({enquiry_currency})."
+                    )
+                })
+
         quote = PartnerQuoteSubmission(
             finance_enquiry=locked_enquiry if is_finance else None,
             insurance_enquiry=locked_enquiry if not is_finance else None,
@@ -932,7 +991,7 @@ class PartnerPortalService:
             submitted_by=actor_user,
             version=next_version,
             external_reference=(quote_data.get('external_reference') or '').strip(),
-            currency=(quote_data.get('currency') or getattr(locked_enquiry, 'currency', '') or getattr(locked_enquiry.listing, 'currency', 'GBP')).strip().upper(),
+            currency=enquiry_currency,
             offered_loan_amount=quote_data.get('offered_loan_amount'),
             deposit_required=quote_data.get('deposit_required'),
             interest_rate_percent=quote_data.get('interest_rate_percent'),
@@ -999,7 +1058,7 @@ class PartnerPortalService:
         review_notes: str = '',
         buyer_visible_remarks: str = '',
     ) -> PartnerQuoteSubmission:
-        locked_quote = PartnerQuoteSubmission.objects.select_for_update().select_related(
+        locked_quote = PartnerQuoteSubmission.objects.select_for_update(of=('self',)).select_related(
             'partner', 'finance_enquiry', 'insurance_enquiry'
         ).get(id=quote.id)
 
@@ -1104,7 +1163,7 @@ class PartnerPortalService:
         staff_user,
         review_notes: str,
     ) -> PartnerQuoteSubmission:
-        locked_quote = PartnerQuoteSubmission.objects.select_for_update().select_related(
+        locked_quote = PartnerQuoteSubmission.objects.select_for_update(of=('self',)).select_related(
             'partner', 'finance_enquiry', 'insurance_enquiry'
         ).get(id=quote.id)
 

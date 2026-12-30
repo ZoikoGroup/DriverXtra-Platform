@@ -7,6 +7,9 @@ class TaxScheme(str, Enum):
     """Canonical indirect tax regime."""
     GST = 'GST'
     VAT = 'VAT'
+    SALES_TAX = 'SALES_TAX'
+    NONE = 'NONE'
+    OTHER = 'OTHER'
 
 
 class TaxType(str, Enum):
@@ -14,6 +17,7 @@ class TaxType(str, Enum):
     INTRA_STATE = 'INTRA_STATE'      # India GST: CGST + SGST
     INTER_STATE = 'INTER_STATE'      # India GST: IGST
     UK_VAT = 'UK_VAT'                # United Kingdom: Single line VAT
+    COUNTRY_TAX = 'COUNTRY_TAX'      # Configured international tax jurisdiction
     OUTSIDE_SCOPE = 'OUTSIDE_SCOPE'  # Outside statutory scope (e.g. DVSA MOT inspection fee)
     EXEMPT = 'EXEMPT'                # Exempt supplies under statutory schedule
     ZERO_RATED = 'ZERO_RATED'        # Taxable supply zero-rated under statutory schedule

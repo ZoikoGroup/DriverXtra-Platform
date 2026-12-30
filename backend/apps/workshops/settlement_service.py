@@ -68,7 +68,10 @@ class WorkOrderPaymentAdapter:
             or 'Valued Customer'
         )
         self.shipping_phone = getattr(buyer, 'phone_number', '') or ''
-        self.shipping_country = getattr(work_order.workshop, 'country', 'GB') or 'GB'
+        workshop = getattr(work_order, 'workshop', None)
+        raw_ws_country = getattr(workshop, 'country', '') if workshop else ''
+        self.country_code = raw_ws_country.strip() if isinstance(raw_ws_country, str) and raw_ws_country.strip() else ''
+        self.shipping_country = self.country_code
 
 
 class WorkOrderSettlementService:
@@ -82,23 +85,32 @@ class WorkOrderSettlementService:
     @classmethod
     def get_provider(cls, work_order: WorkOrder, preferred_provider: Optional[str] = None) -> BasePaymentProvider:
         """
-        Resolves payment gateway provider based on preference or currency/country.
+        Resolves payment gateway provider from authoritative currency/country, rejecting
+        explicit preferred_provider overrides that conflict with transaction currency/country.
         """
-        if preferred_provider:
-            p_clean = preferred_provider.strip().upper()
-            if p_clean == 'RAZORPAY':
-                return RazorpayPaymentProvider()
-            elif p_clean == 'STRIPE':
-                return StripePaymentProvider()
-
+        workshop = getattr(work_order, 'workshop', None)
         currency = (
             work_order.quotation.currency
             if work_order.quotation and work_order.quotation.currency
-            else (getattr(work_order.workshop, 'currency', 'GBP') or 'GBP')
-        ).upper()
-        workshop = getattr(work_order, 'workshop', None)
+            else (getattr(workshop, 'currency', '') if workshop else '')
+        ).strip().upper()
+        if not currency:
+            raise DjangoValidationError("WorkOrder currency is required to determine settlement payment provider.")
         country = getattr(workshop, 'country', None) if workshop else None
-        return PaymentService.get_provider_for_currency_and_country(currency, country)
+        authoritative_provider = PaymentService.get_provider_for_currency_and_country(currency, country)
+
+        if preferred_provider and str(preferred_provider).strip():
+            p_clean = str(preferred_provider).strip().upper()
+            if p_clean not in ('RAZORPAY', 'STRIPE'):
+                raise DjangoValidationError(f"Unsupported payment provider '{preferred_provider}'.")
+            if p_clean != authoritative_provider.provider_name:
+                country_code = PaymentService.normalize_country_code(country) or country or 'UNKNOWN'
+                raise DjangoValidationError(
+                    f"Payment provider '{p_clean}' is not permitted for currency '{currency}' "
+                    f"in country '{country_code}'. Expected '{authoritative_provider.provider_name}'."
+                )
+
+        return authoritative_provider
 
     @classmethod
     def calculate_outstanding_balance(cls, work_order: WorkOrder) -> Dict[str, Any]:
@@ -108,36 +120,47 @@ class WorkOrderSettlementService:
         Never negative. Excludes rejected/pending change orders and unverified payments.
         """
         quotation = work_order.quotation
-        original_quote = (
-            quotation.total_amount if quotation else Decimal('0.00')
-        ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        currency = (
+            quotation.currency
+            if quotation and quotation.currency
+            else (getattr(work_order.workshop, 'currency', '') or '')
+        ).strip().upper()
+
+        from platform_core.regional.money import is_valid_iso_currency_code, quantize_for_currency
+        _q = (
+            (lambda d: quantize_for_currency(d, currency))
+            if (currency and is_valid_iso_currency_code(currency))
+            else (lambda d: d.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+        )
+
+        original_quote = _q(quotation.total_amount if quotation else Decimal('0.00'))
 
         # Exclude rejected, cancelled, or pending change orders
-        approved_change_orders = (
+        approved_change_orders = _q(
             work_order.change_orders.filter(status=ChangeOrderStatusChoices.APPROVED).aggregate(
                 total=models.Sum('additional_amount')
             )['total'] or Decimal('0.00')
-        ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        )
 
-        authorized_total = (original_quote + approved_change_orders).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        authorized_total = _q(original_quote + approved_change_orders)
 
         # 1. Verified deposits: check WorkOrderPayment first; use quotation fallback only if not in WorkOrderPayment
-        wop_deposit = (
+        wop_deposit = _q(
             work_order.payments.filter(
                 payment_type=WorkOrderPaymentTypeChoices.DEPOSIT,
                 status=WorkOrderPaymentStatusChoices.SUCCESS,
             ).aggregate(total=models.Sum('amount'))['total'] or Decimal('0.00')
-        ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        )
 
         if wop_deposit > Decimal('0.00'):
             deposit_paid = wop_deposit
         elif quotation and getattr(quotation, 'requires_deposit', False) and quotation.deposit_status == DepositStatusChoices.PAID:
-            deposit_paid = (quotation.deposit_amount or Decimal('0.00')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            deposit_paid = _q(quotation.deposit_amount or Decimal('0.00'))
         else:
-            deposit_paid = Decimal('0.00')
+            deposit_paid = _q(Decimal('0.00'))
 
         # 2. Verified balance payments: strictly exclude DEPOSIT payments to prevent double-counting
-        balance_paid = (
+        balance_paid = _q(
             work_order.payments.filter(
                 status=WorkOrderPaymentStatusChoices.SUCCESS,
             ).exclude(
@@ -145,17 +168,18 @@ class WorkOrderSettlementService:
             ).aggregate(
                 total=models.Sum('amount')
             )['total'] or Decimal('0.00')
-        ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        )
 
-        total_paid = (deposit_paid + balance_paid).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        total_paid = _q(deposit_paid + balance_paid)
         diff = authorized_total - total_paid
-        outstanding_balance = max(Decimal('0.00'), diff).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        outstanding_balance = _q(max(Decimal('0.00'), diff))
 
-        currency = (
-            quotation.currency
-            if quotation and quotation.currency
-            else (getattr(work_order.workshop, 'currency', 'GBP') or 'GBP')
-        ).upper()
+        if not currency:
+            currency = (
+                quotation.currency
+                if quotation and quotation.currency
+                else (getattr(work_order.workshop, 'currency', 'GBP') or 'GBP')
+            ).upper()
 
         is_settled = (outstanding_balance == Decimal('0.00'))
 
@@ -192,6 +216,25 @@ class WorkOrderSettlementService:
         if work_order.buyer_id != buyer.id:
             raise DjangoValidationError("Only the authorized buyer who owns this work order can initiate payment.")
 
+        from platform_core.regional.specs import is_country_gate_enabled
+
+        workshop = getattr(work_order, 'workshop', None)
+        ws_country = getattr(workshop, 'country', None) if workshop else None
+        ws_currency = (
+            work_order.quotation.currency
+            if work_order.quotation and work_order.quotation.currency
+            else (getattr(workshop, 'currency', '') if workshop else '')
+        ).strip().upper()
+        if ws_country:
+            gate_ok, gate_reason = is_country_gate_enabled(
+                ws_country,
+                vertical='SERVICES',
+                capability='BINDING_QUOTE',
+                currency=ws_currency,
+            )
+            if not gate_ok:
+                raise DjangoValidationError(gate_reason or f"Workshop settlement payments are not enabled in '{ws_country}'.")
+
         if work_order.status == WorkOrderStatusChoices.CANCELLED or getattr(work_order.booking, 'status', None) == 'CANCELLED':
             raise DjangoValidationError(f"Work order #{work_order.work_order_number} is cancelled.")
 
@@ -203,7 +246,13 @@ class WorkOrderSettlementService:
 
         # Determine charge amount: full outstanding balance or valid partial amount
         if partial_amount is not None:
-            partial_dec = Decimal(str(partial_amount)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            curr_for_partial = balance_info["currency"]
+            from platform_core.regional.money import is_valid_iso_currency_code, quantize_for_currency
+            partial_dec = (
+                quantize_for_currency(Decimal(str(partial_amount)), curr_for_partial)
+                if is_valid_iso_currency_code(curr_for_partial)
+                else Decimal(str(partial_amount)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            )
             if partial_dec <= Decimal('0.00'):
                 raise DjangoValidationError("Payment amount must be greater than zero.")
             if partial_dec > outstanding:
@@ -218,6 +267,13 @@ class WorkOrderSettlementService:
 
         currency = balance_info["currency"]
         provider = cls.get_provider(work_order, preferred_provider=preferred_provider)
+        eligibility = PaymentService.check_country_payment_eligibility(ws_country, currency, provider)
+        if eligibility:
+            raise DjangoValidationError(eligibility[1])
+        if not provider.is_ready:
+            raise DjangoValidationError(
+                f"Payment provider '{provider.provider_name}' is not configured securely for workshop settlement payments."
+            )
         payment_number = generate_work_order_payment_number()
         adapter = WorkOrderPaymentAdapter(work_order, buyer, charge_amount, payment_number)
 
@@ -233,6 +289,7 @@ class WorkOrderSettlementService:
             session['cancel_url'] = cancel_url
 
         provider_order_id = session.get('provider_order_id', '')
+        provider_payment_id = session.get('payment_intent_id') or ''
 
         # Record payment intent atomically in ledger
         with transaction.atomic():
@@ -245,11 +302,14 @@ class WorkOrderSettlementService:
                 provider=provider.provider_name,
                 status=WorkOrderPaymentStatusChoices.PENDING,
                 provider_order_id=provider_order_id,
+                provider_payment_id=provider_payment_id,
                 created_by=buyer,
                 metadata={
                     "session_created_at": timezone.now().isoformat(),
                     "expires_at": session.get("expires_at"),
                     "outstanding_before": str(outstanding),
+                    "session_id": session.get("session_id") or provider_order_id,
+                    "payment_intent_id": provider_payment_id,
                 },
             )
 
@@ -360,6 +420,11 @@ class WorkOrderSettlementService:
                 provider_order_id=client_order_id,
                 status=WorkOrderPaymentStatusChoices.PENDING,
             ).first()
+        elif client_payment_id:
+            pending_payment = work_order.payments.filter(
+                provider_payment_id=client_payment_id,
+                status=WorkOrderPaymentStatusChoices.PENDING,
+            ).first()
 
         amount_to_verify = pending_payment.amount if pending_payment else Decimal(str(payload.get('amount') or '0.00'))
         if amount_to_verify <= Decimal('0.00'):
@@ -394,8 +459,8 @@ class WorkOrderSettlementService:
                 )
                 failed_payment.status = WorkOrderPaymentStatusChoices.FAILED
                 failed_payment.error_message = str(txn_or_err)
-                failed_payment.provider_order_id = client_order_id
-                failed_payment.provider_payment_id = client_payment_id
+                failed_payment.provider_order_id = client_order_id or failed_payment.provider_order_id
+                failed_payment.provider_payment_id = client_payment_id or failed_payment.provider_payment_id
                 failed_payment.save()
 
                 record_audit_entry(
@@ -489,8 +554,8 @@ class WorkOrderSettlementService:
                 )
                 late_payment.status = WorkOrderPaymentStatusChoices.REFUNDED
                 late_payment.is_late_payment = True
-                late_payment.provider_payment_id = transaction_id
-                late_payment.provider_order_id = client_order_id
+                late_payment.provider_payment_id = transaction_id or late_payment.provider_payment_id
+                late_payment.provider_order_id = client_order_id or late_payment.provider_order_id
                 late_payment.provider_signature = signature_snapshot
                 late_payment.error_message = f"Late payment auto-refunded. Ref: {rfnd_ref}"
                 late_payment.paid_at = timezone.now()
@@ -522,8 +587,8 @@ class WorkOrderSettlementService:
                 created_by=actor,
             )
             payment_record.status = WorkOrderPaymentStatusChoices.SUCCESS
-            payment_record.provider_payment_id = transaction_id
-            payment_record.provider_order_id = client_order_id
+            payment_record.provider_payment_id = transaction_id or payment_record.provider_payment_id
+            payment_record.provider_order_id = client_order_id or payment_record.provider_order_id
             payment_record.provider_signature = signature_snapshot
             payment_record.paid_at = timezone.now()
             payment_record.save()
@@ -715,6 +780,25 @@ class WorkOrderSettlementService:
             "payment_history": payment_history,
         }
 
+        from platform_core.regional.money import (
+            get_currency_exponent,
+            is_valid_iso_currency_code,
+            quantize_for_currency,
+            to_minor_units,
+        )
+        inv_curr = balance_info["currency"]
+        has_valid_curr = is_valid_iso_currency_code(inv_curr)
+        quantized_tax_amt = (
+            quantize_for_currency(tax_amt, inv_curr)
+            if has_valid_curr
+            else tax_amt.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        )
+        resolved_country = (getattr(workshop, 'country', '') or '').strip().upper()
+        resolved_tax_scheme = (
+            quotation.tax_scheme
+            if quotation and getattr(quotation, 'tax_scheme', '')
+            else ('GST' if resolved_country == 'IN' else ('VAT' if resolved_country == 'GB' else ''))
+        )
         invoice, _ = WorkOrderInvoice.objects.update_or_create(
             work_order=work_order,
             defaults={
@@ -725,11 +809,30 @@ class WorkOrderSettlementService:
                 "deposit_paid_amount": Decimal(balance_info["deposit_paid_amount"]),
                 "balance_paid_amount": Decimal(balance_info["balance_paid_amount"]),
                 "total_paid_amount": Decimal(balance_info["total_paid_amount"]),
-                "tax_amount": tax_amt.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP),
+                "tax_amount": quantized_tax_amt,
                 "tax_rate_percent": tax_rate,
                 "total_authorized_amount": Decimal(balance_info["authorized_total_amount"]),
                 "outstanding_balance": Decimal(balance_info["outstanding_balance"]),
-                "currency": balance_info["currency"],
+                "currency": inv_curr,
+                "currency_minor_exponent": get_currency_exponent(inv_curr) if has_valid_curr else 2,
+                "country_code": resolved_country[:2],
+                "tax_scheme": resolved_tax_scheme,
+                "total_authorized_minor": (
+                    to_minor_units(Decimal(balance_info["authorized_total_amount"]), inv_curr)
+                    if has_valid_curr else None
+                ),
+                "tax_amount_minor": (
+                    to_minor_units(quantized_tax_amt, inv_curr)
+                    if has_valid_curr else None
+                ),
+                "total_paid_minor": (
+                    to_minor_units(Decimal(balance_info["total_paid_amount"]), inv_curr)
+                    if has_valid_curr else None
+                ),
+                "outstanding_balance_minor": (
+                    to_minor_units(Decimal(balance_info["outstanding_balance"]), inv_curr)
+                    if has_valid_curr else None
+                ),
                 "is_fully_settled": balance_info["is_fully_settled"],
                 "invoice_data": invoice_data,
             },
@@ -780,34 +883,60 @@ class WorkOrderSettlementService:
         # Resolve work order reference
         payment_order_id = ''
         payment_id = ''
+        client_ref = ''
         if p_name == 'RAZORPAY':
-            payment_entity = payload.get('payload', {}).get('payment', {}).get('entity', {})
-            payment_order_id = payment_entity.get('order_id', '')
-            payment_id = payment_entity.get('id', '')
+            rzp_payload = payload.get('payload', {}) or {}
+            payment_entity = rzp_payload.get('payment', {}).get('entity', {}) or {}
+            order_entity = rzp_payload.get('order', {}).get('entity', {}) or {}
+            payment_order_id = payment_entity.get('order_id') or order_entity.get('id') or ''
+            payment_id = payment_entity.get('id') or ''
+            rzp_notes = payment_entity.get('notes') or order_entity.get('notes') or {}
+            client_ref = rzp_notes.get('order_number') or rzp_notes.get('work_order_number') or ''
         elif p_name == 'STRIPE':
-            data_obj = payload.get('data', {}).get('object', {})
-            payment_order_id = data_obj.get('id', '')
-            payment_id = data_obj.get('payment_intent') or data_obj.get('id', '')
+            data_obj = payload.get('data', {}).get('object', {}) or {}
+            obj_id = str(data_obj.get('id') or '')
+            obj_type = str(data_obj.get('object') or '').lower()
+            is_checkout_session = (
+                obj_type == 'checkout.session'
+                or obj_id.startswith('cs_')
+                or event_type.startswith('checkout.session.')
+            )
+            if is_checkout_session:
+                payment_order_id = obj_id
+                payment_id = data_obj.get('payment_intent') or ''
+            elif obj_id.startswith('pi_') or obj_type == 'payment_intent':
+                payment_order_id = ''
+                payment_id = obj_id
+            else:
+                payment_order_id = ''
+                payment_id = data_obj.get('payment_intent') or obj_id
             metadata = data_obj.get('metadata', {}) or {}
-            client_ref = data_obj.get('client_reference_id') or metadata.get('order_number') or metadata.get('work_order_number')
+            client_ref = data_obj.get('client_reference_id') or metadata.get('order_number') or metadata.get('work_order_number') or ''
 
-        # Locate payment in ledger
-        payment = WorkOrderPayment.objects.filter(
-            models.Q(provider_order_id=payment_order_id) |
-            models.Q(provider_payment_id=payment_id) |
-            models.Q(provider_order_id=payment_id)
-        ).first()
+        # Locate payment in ledger using non-empty identifiers only (never match blank strings)
+        lookup_q = models.Q()
+        if payment_order_id:
+            lookup_q |= models.Q(provider_order_id=payment_order_id)
+        if payment_id:
+            lookup_q |= models.Q(provider_payment_id=payment_id) | models.Q(provider_order_id=payment_id)
 
-        if not payment and p_name == 'STRIPE' and client_ref:
+        payment = WorkOrderPayment.objects.filter(lookup_q).first() if lookup_q.children else None
+
+        if not payment and client_ref:
+            ref_q = models.Q(work_order__work_order_number=client_ref) | models.Q(payment_number=client_ref)
+            try:
+                uuid.UUID(str(client_ref))
+                ref_q |= models.Q(work_order_id=client_ref)
+            except (ValueError, TypeError):
+                pass
             payment = WorkOrderPayment.objects.filter(
-                models.Q(work_order__work_order_number=client_ref) |
-                models.Q(payment_number=client_ref),
+                ref_q,
                 status=WorkOrderPaymentStatusChoices.PENDING,
             ).order_by('-created_at').first()
 
         if not payment:
             webhook_record.processed = True
-            webhook_record.error_message = f"No work order payment found for provider order {payment_order_id}."
+            webhook_record.error_message = f"No work order payment found for provider order '{payment_order_id}' / payment '{payment_id}'."
             webhook_record.save(update_fields=['processed', 'error_message'])
             return True, "Payment record not found; event acknowledged"
 
@@ -865,14 +994,53 @@ class WorkOrderSettlementService:
             webhook_record.save(update_fields=['processed', 'work_order', 'updated_at'])
             return True, f"Failure event {event_type} recorded"
 
-        if event_type not in ('payment.captured', 'order.paid', 'checkout.session.completed', 'payment_intent.succeeded'):
+        if event_type == 'payment_intent.processing':
+            webhook_record.processed = True
+            webhook_record.save(update_fields=['processed', 'work_order', 'updated_at'])
+            return True, "Async settlement payment is processing; awaiting confirmation"
+
+        if event_type not in (
+            'payment.captured',
+            'order.paid',
+            'checkout.session.completed',
+            'checkout.session.async_payment_succeeded',
+            'payment_intent.succeeded',
+        ):
             webhook_record.processed = True
             webhook_record.save(update_fields=['processed', 'work_order', 'updated_at'])
             return True, f"Event {event_type} acknowledged without state change"
 
         # Dispatch verification for capture/success events only
         try:
+            expected_currency = (
+                str(payment.currency or '').strip().upper()
+                or (work_order.quotation.currency if work_order.quotation and work_order.quotation.currency else '')
+                or str(getattr(work_order.workshop, 'currency', '') or '').strip().upper()
+            )
+            confirmed_currency = ''
+            confirmed_minor_raw = None
+
             if p_name == 'RAZORPAY':
+                if not payment_order_id or not payment_id:
+                    webhook_record.error_message = "Missing Razorpay order_id or payment_id in settlement webhook payload."
+                    webhook_record.save(update_fields=['error_message', 'work_order', 'updated_at'])
+                    return False, webhook_record.error_message
+
+                rzp_payload = payload.get('payload', {}) or {}
+                payment_entity = rzp_payload.get('payment', {}).get('entity', {}) or {}
+                order_entity = rzp_payload.get('order', {}).get('entity', {}) or {}
+                if payment_entity:
+                    confirmed_minor_raw = payment_entity.get('amount')
+                    confirmed_currency = str(payment_entity.get('currency') or order_entity.get('currency') or '').strip().upper()
+                elif order_entity:
+                    confirmed_minor_raw = (
+                        order_entity.get('amount_paid')
+                        if order_entity.get('amount_paid') is not None
+                        else order_entity.get('amount')
+                    )
+                    confirmed_currency = str(order_entity.get('currency') or '').strip().upper()
+
+                requires_webhook_amounts = True
                 valid_payment_sig = hmac.new(
                     provider.key_secret.encode('utf-8'),
                     f"{payment_order_id}|{payment_id}".encode('utf-8'),
@@ -885,10 +1053,38 @@ class WorkOrderSettlementService:
                 }
             else:
                 data_obj = payload.get('data', {}).get('object', {}) or {}
-                if event_type == 'checkout.session.completed' and str(data_obj.get('payment_status', '')).lower() != 'paid':
-                    webhook_record.error_message = f"Stripe checkout.session.completed has unpaid status '{data_obj.get('payment_status')}'."
+                if event_type in ('checkout.session.completed', 'checkout.session.async_payment_succeeded') and str(data_obj.get('payment_status', '')).lower() != 'paid':
+                    webhook_record.error_message = f"Stripe {event_type} has unpaid status '{data_obj.get('payment_status')}'."
                     webhook_record.save(update_fields=['error_message', 'work_order', 'updated_at'])
                     return False, webhook_record.error_message
+                if event_type == 'payment_intent.succeeded' and data_obj.get('status') is not None and str(data_obj.get('status')).lower() != 'succeeded':
+                    webhook_record.error_message = f"Stripe payment_intent.succeeded has non-succeeded status '{data_obj.get('status')}'."
+                    webhook_record.save(update_fields=['error_message', 'work_order', 'updated_at'])
+                    return False, webhook_record.error_message
+                if not payment_order_id and not payment_id:
+                    webhook_record.error_message = "Missing Stripe session_id or payment_intent_id in settlement webhook payload."
+                    webhook_record.save(update_fields=['error_message', 'work_order', 'updated_at'])
+                    return False, webhook_record.error_message
+
+                confirmed_currency = str(data_obj.get('currency') or '').strip().upper()
+                if event_type in ('checkout.session.completed', 'checkout.session.async_payment_succeeded'):
+                    confirmed_minor_raw = data_obj.get('amount_total')
+                else:
+                    confirmed_minor_raw = (
+                        data_obj.get('amount_received')
+                        if data_obj.get('amount_received') is not None
+                        else data_obj.get('amount')
+                    )
+
+                has_real_stripe_key = (
+                    bool(provider.secret_key)
+                    and not provider.secret_key.startswith('sk_test_placeholder')
+                    and provider.secret_key.startswith(('sk_live_', 'sk_test_'))
+                )
+                will_call_stripe_api = (not provider.test_mode or has_real_stripe_key) and (
+                    not getattr(settings, 'IS_TESTING', False) or provider._is_urlopen_mocked()
+                )
+                requires_webhook_amounts = not will_call_stripe_api
 
                 verification_payload = {}
                 if payment_order_id.startswith('cs_') or str(data_obj.get('object', '')).lower() == 'checkout.session' or event_type.startswith('checkout.session'):
@@ -899,6 +1095,55 @@ class WorkOrderSettlementService:
                     verification_payload['payment_intent_id'] = payment_id
                 if data_obj.get('payment_status'):
                     verification_payload['payment_status'] = data_obj.get('payment_status')
+                elif data_obj.get('status'):
+                    verification_payload['status'] = data_obj.get('status')
+
+            from platform_core.regional.money import (
+                to_minor_units as regional_to_minor,
+                to_stripe_presentment_amount,
+            )
+
+            expected_minor = (
+                to_stripe_presentment_amount(payment.amount or Decimal('0.00'), expected_currency)
+                if p_name == 'STRIPE'
+                else regional_to_minor(payment.amount or Decimal('0.00'), expected_currency)
+            )
+
+            if confirmed_currency or requires_webhook_amounts:
+                if not confirmed_currency or confirmed_currency != expected_currency:
+                    err_msg = (
+                        f"Settlement webhook currency mismatch: expected '{expected_currency}', "
+                        f"received '{confirmed_currency or 'MISSING'}'."
+                    )
+                    webhook_record.error_message = err_msg
+                    webhook_record.processed = True
+                    webhook_record.save(update_fields=['error_message', 'processed', 'work_order', 'updated_at'])
+                    return False, err_msg
+
+            if confirmed_minor_raw is not None or requires_webhook_amounts:
+                try:
+                    if confirmed_minor_raw is None or isinstance(confirmed_minor_raw, bool):
+                        raise ValueError("missing minor amount")
+                    confirmed_minor = int(confirmed_minor_raw)
+                except (TypeError, ValueError):
+                    err_msg = f"Settlement webhook missing or invalid payment amount: '{confirmed_minor_raw}'."
+                    webhook_record.error_message = err_msg
+                    webhook_record.processed = True
+                    webhook_record.save(update_fields=['error_message', 'processed', 'work_order', 'updated_at'])
+                    return False, err_msg
+
+                if expected_minor <= 0 or confirmed_minor != expected_minor:
+                    err_msg = (
+                        f"Settlement webhook amount mismatch: expected {expected_minor} minor units "
+                        f"({expected_currency}), received {confirmed_minor}."
+                    )
+                    webhook_record.error_message = err_msg
+                    webhook_record.processed = True
+                    webhook_record.save(update_fields=['error_message', 'processed', 'work_order', 'updated_at'])
+                    return False, err_msg
+
+            if confirmed_currency:
+                verification_payload['currency'] = confirmed_currency
 
             cls.verify_settlement_payment(
                 work_order_id=work_order.id,

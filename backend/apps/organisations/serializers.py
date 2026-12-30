@@ -196,6 +196,12 @@ class OrganisationSerializer(serializers.ModelSerializer):
         except DjangoValidationError as exc:
             raise serializers.ValidationError({'country_or_jurisdiction': str(exc.message if hasattr(exc, 'message') else exc)})
 
+        if instance and valid_country != (instance.country or '').strip().upper():
+            try:
+                instance.validate_country_change_compatibility(valid_country, old_country=instance.country)
+            except DjangoValidationError as exc:
+                raise serializers.ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else {'country': exc.messages})
+
         attrs['country'] = valid_country
         attrs['jurisdiction'] = valid_jurisdiction
         return attrs

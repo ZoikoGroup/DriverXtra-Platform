@@ -198,7 +198,9 @@ class TestDefaultAddressManagement:
 @pytest.mark.django_db
 class TestCountryValidationDuplicatesAndLimits:
     def test_11_country_normalization_for_all_13_countries(self, buyer_auth_client):
-        assert len(COUNTRY_CURRENCY_REGISTRY) == 13
+        assert len(COUNTRY_CURRENCY_REGISTRY) >= 13
+        for code in ("IN", "GB", "US", "DE", "FR", "ES", "IT", "NL", "IE", "CA", "AU", "AE", "SG"):
+            assert code in COUNTRY_CURRENCY_REGISTRY
         alias_samples = [
             ("IN", "India", "IN", True),
             ("uk", "United Kingdom", "GB", True),

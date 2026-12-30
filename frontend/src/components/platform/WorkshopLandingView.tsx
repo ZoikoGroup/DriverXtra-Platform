@@ -30,6 +30,17 @@ import {
   isLeadTechnicianReassignmentRecommended,
 } from "@/lib/workshop-team-helpers";
 import { WorkshopChatModal } from "./WorkshopChatModal";
+import { isCountryCheckoutSupported } from "@/lib/currencies";
+import {
+  buildWorkshopProfileFormDefaults,
+  formatWorkshopCountryName,
+  formatWorkshopMonetaryAmount,
+  formatWorkshopSettlementSummary,
+  getCurrencySymbol,
+  getWorkshopLocationDisplayLabel,
+  getWorkshopTaxLabels,
+  resolveWorkshopRegionContext,
+} from "@/lib/workshop-currency";
 import {
   Wrench,
   AlertCircle,
@@ -278,7 +289,7 @@ export default function WorkshopLandingView({
   const [quoteBooking, setQuoteBooking] = useState<WorkshopBooking | null>(null);
   const [quoteLineItems, setQuoteLineItems] = useState<Array<{
     id: string;
-    item_type: "LABOUR" | "PART" | "DIAGNOSTIC" | "FEE" | "DISCOUNT";
+    item_type: "LABOUR" | "PART" | "DIAGNOSTIC" | "DISPOSAL" | "OTHER";
     description: string;
     part_number: string;
     quantity: number;
@@ -315,9 +326,9 @@ export default function WorkshopLandingView({
     city: "",
     state_province: "",
     postal_code: "",
-    country: "GB",
+    country: "",
     bay_capacity: 2,
-    default_tax_rate_percent: 20.0,
+    default_tax_rate_percent: 0,
     is_accepting_bookings: true,
   });
   const [profileSaving, setProfileSaving] = useState(false);
@@ -341,6 +352,12 @@ export default function WorkshopLandingView({
     ? workshopOrgs.find((o) => o.organisation_id === profile.organisation_id)
     : undefined;
   const effectiveWorkshopOrg = matchedProfileOrg || workshopOrgs[0];
+  const workshopRegion = resolveWorkshopRegionContext({
+    profile,
+    explicitCountry: profileForm.country || null,
+    organisations: orgs,
+    userJurisdiction: user?.jurisdiction,
+  });
   const workshopOrgRole = effectiveWorkshopOrg?.role || null;
   const isWorkshopContext =
     activeRole === "WORKSHOP" ||
@@ -454,22 +471,13 @@ export default function WorkshopLandingView({
       setProfileError(profErr);
 
       if (profData) {
-        setProfile(profData);
-        setProfileForm({
-          business_name: profData.business_name || profData.display_name || "",
-          description: profData.description || "",
-          contact_email: profData.contact_email || user?.email || "",
-          contact_phone: profData.contact_phone || "",
-          address_line1: profData.address_line1 || "",
-          address_line2: profData.address_line2 || "",
-          city: profData.city || "",
-          state_province: profData.state_province || "",
-          postal_code: profData.postal_code || "",
-          country: profData.country || "GB",
-          bay_capacity: profData.bay_capacity || 2,
-          default_tax_rate_percent: profData.default_tax_rate_percent ? parseFloat(profData.default_tax_rate_percent) : 20.0,
-          is_accepting_bookings: profData.is_accepting_bookings ?? true,
+        const hydratedRegion = resolveWorkshopRegionContext({
+          profile: profData,
+          organisations: orgs,
+          userJurisdiction: user?.jurisdiction,
         });
+        setProfile(profData);
+        setProfileForm(buildWorkshopProfileFormDefaults(profData, hydratedRegion, user?.email || ""));
 
         if (profData.operating_hours && profData.operating_hours.length > 0) {
           setOperatingHours(profData.operating_hours);
@@ -523,22 +531,13 @@ export default function WorkshopLandingView({
       .then(([profData, catsData, svcsData, bksData, woData, techsData, hoursData]) => {
         if (!ignore) {
           if (profData) {
-            setProfile(profData);
-            setProfileForm({
-              business_name: profData.business_name || profData.display_name || "",
-              description: profData.description || "",
-              contact_email: profData.contact_email || user?.email || "",
-              contact_phone: profData.contact_phone || "",
-              address_line1: profData.address_line1 || "",
-              address_line2: profData.address_line2 || "",
-              city: profData.city || "",
-              state_province: profData.state_province || "",
-              postal_code: profData.postal_code || "",
-              country: profData.country || "GB",
-              bay_capacity: profData.bay_capacity || 2,
-              default_tax_rate_percent: profData.default_tax_rate_percent ? parseFloat(profData.default_tax_rate_percent) : 20.0,
-              is_accepting_bookings: profData.is_accepting_bookings ?? true,
+            const hydratedRegion = resolveWorkshopRegionContext({
+              profile: profData,
+              organisations: user?.organisations,
+              userJurisdiction: user?.jurisdiction,
             });
+            setProfile(profData);
+            setProfileForm(buildWorkshopProfileFormDefaults(profData, hydratedRegion, user?.email || ""));
             if (profData.operating_hours && profData.operating_hours.length > 0) {
               setOperatingHours(profData.operating_hours);
             } else if (hoursData && hoursData.length > 0) {
@@ -571,7 +570,14 @@ export default function WorkshopLandingView({
     return () => {
       ignore = true;
     };
-  }, [canViewBookingsAndWorkOrders, canAssignTechnicians, isWorkshopAnalyst, user?.email]);
+  }, [
+    canViewBookingsAndWorkOrders,
+    canAssignTechnicians,
+    isWorkshopAnalyst,
+    user?.email,
+    user?.jurisdiction,
+    user?.organisations,
+  ]);
 
   // Settlements & Invoices Data Fetchers
   const loadSettlements = useCallback(async () => {
@@ -1374,7 +1380,9 @@ export default function WorkshopLandingView({
         setQuoteLineItems(
           existingQuote.line_items.map((item, idx) => ({
             id: item.id || `item-${idx}`,
-            item_type: (item.item_type as "LABOUR" | "PART" | "DIAGNOSTIC" | "FEE" | "DISCOUNT") || "LABOUR",
+            item_type: (["LABOUR", "PART", "DIAGNOSTIC", "DISPOSAL", "OTHER"].includes(item.item_type)
+              ? item.item_type
+              : "OTHER") as "LABOUR" | "PART" | "DIAGNOSTIC" | "DISPOSAL" | "OTHER",
             description: item.description,
             part_number: item.part_number || "",
             quantity: parseFloat(String(item.quantity)),
@@ -1390,7 +1398,9 @@ export default function WorkshopLandingView({
       // For new quotations: fixed 0% if unauthorised; default rate only if platform authorised
       setQuoteTaxRate(
         canCollectTax
-          ? (profile?.default_tax_rate_percent ? parseFloat(profile.default_tax_rate_percent) : 20.0)
+          ? (profile?.default_tax_rate_percent
+            ? parseFloat(profile.default_tax_rate_percent)
+            : workshopRegion.defaultAuthorizedTaxRate)
           : 0.0
       );
       setQuoteDiscount(0);
@@ -1404,7 +1414,7 @@ export default function WorkshopLandingView({
             description: svc.service_name,
             part_number: "",
             quantity: 1,
-            unit_price: parseFloat(String(svc.quoted_price || 65))
+            unit_price: parseFloat(String(svc.service_price || svc.quoted_price || 65))
           }))
         );
       } else {
@@ -1421,8 +1431,7 @@ export default function WorkshopLandingView({
     return quoteLineItems.reduce((acc, item) => {
       const qty = Number(item.quantity) || 0;
       const price = Number(item.unit_price) || 0;
-      const total = qty * price;
-      return item.item_type === "DISCOUNT" ? acc - total : acc + total;
+      return acc + qty * price;
     }, 0);
   }, [quoteLineItems]);
 
@@ -1501,6 +1510,11 @@ export default function WorkshopLandingView({
   // Add / Edit Service Submit
   const handleServiceFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const serviceCurrency = profile?.currency || workshopRegion.currency;
+    if (!serviceCurrency) {
+      alert("Workshop currency is not configured. Please ensure your workshop organisation has a supported country before saving services.");
+      return;
+    }
     setServiceSaving(true);
     try {
       const payload = {
@@ -1509,7 +1523,7 @@ export default function WorkshopLandingView({
         description: serviceFormDescription,
         base_price: serviceFormPrice,
         estimated_duration_minutes: parseInt(serviceFormDuration) || 60,
-        currency: profile?.currency || "GBP",
+        currency: serviceCurrency,
         is_active: true
       };
 
@@ -1659,7 +1673,7 @@ export default function WorkshopLandingView({
           <h1 className="text-2xl font-black tracking-tight text-white flex items-center gap-2">
             {profile?.business_name || profile?.display_name || user?.organizationName || "My Workshop Console"}
             <span className="text-xs font-normal text-slate-400 px-2.5 py-0.5 rounded-full bg-slate-800 border border-slate-700">
-              {profile?.city || "UK"}
+              {getWorkshopLocationDisplayLabel(profile?.city, workshopRegion)}
             </span>
           </h1>
           <p className="text-xs text-slate-400 max-w-2xl">
@@ -1891,8 +1905,8 @@ export default function WorkshopLandingView({
                     key={bk.id}
                     data-booking-id={bk.id}
                     className={`bg-white rounded-2xl p-5 border shadow-sm transition space-y-4 ${focusedBookingId === bk.id
-                        ? "border-purple-600 ring-2 ring-purple-500/30"
-                        : "border-slate-200 hover:border-slate-300"
+                      ? "border-purple-600 ring-2 ring-purple-500/30"
+                      : "border-slate-200 hover:border-slate-300"
                       }`}
                   >
                     {/* Top Row: Ref, Customer, Status */}
@@ -2020,51 +2034,60 @@ export default function WorkshopLandingView({
                     )}
 
                     {/* Quotation Status Strip (if quote exists) */}
-                    {latestQuote && (
-                      <div className="bg-purple-50/70 border border-purple-200 rounded-xl p-3 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs">
-                        <div className="space-y-0.5">
-                          <div className="flex items-center gap-2">
-                            <FileText className="w-4 h-4 text-purple-700" />
-                            <span className="font-bold text-purple-950">
-                              Quotation Rev #{(latestQuote.revision_number || latestQuote.version)} &ndash; Grand Total: £{parseFloat((latestQuote.grand_total || latestQuote.total_amount)).toFixed(2)}
-                            </span>
-                            <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${latestQuote.status === "ACCEPTED"
-                              ? "bg-emerald-100 text-emerald-800"
-                              : latestQuote.status === "REJECTED"
-                                ? "bg-rose-100 text-rose-800"
-                                : latestQuote.status === "ISSUED"
-                                  ? "bg-indigo-100 text-indigo-800"
-                                  : "bg-slate-200 text-slate-700"
-                              }`}>
-                              Status: {latestQuote.status}
+                    {latestQuote && (() => {
+                      const qCurr = latestQuote.currency || bk.currency || workshopRegion.currency;
+                      const qTax = getWorkshopTaxLabels({
+                        currency: qCurr,
+                        country: bk.workshop_country || profile?.country,
+                        rate: latestQuote.tax_rate_percent,
+                      });
+                      return (
+                        <div className="bg-purple-50/70 border border-purple-200 rounded-xl p-3 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs">
+                          <div className="space-y-0.5">
+                            <div className="flex items-center gap-2">
+                              <FileText className="w-4 h-4 text-purple-700" />
+                              <span className="font-bold text-purple-950">
+                                Quotation Rev #{(latestQuote.revision_number || latestQuote.version)} &ndash; Grand Total:{" "}
+                                {formatWorkshopMonetaryAmount(latestQuote.grand_total || latestQuote.total_amount, qCurr)}
+                              </span>
+                              <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${latestQuote.status === "ACCEPTED"
+                                ? "bg-emerald-100 text-emerald-800"
+                                : latestQuote.status === "REJECTED"
+                                  ? "bg-rose-100 text-rose-800"
+                                  : latestQuote.status === "ISSUED"
+                                    ? "bg-indigo-100 text-indigo-800"
+                                    : "bg-slate-200 text-slate-700"
+                                }`}>
+                                Status: {latestQuote.status}
+                              </span>
+                            </div>
+                            <span className="text-slate-500 text-[11px] block">
+                              Subtotal: {formatWorkshopMonetaryAmount(latestQuote.subtotal || latestQuote.total_amount, qCurr)} | {qTax.label} ({latestQuote.tax_rate_percent}%): {formatWorkshopMonetaryAmount(latestQuote.tax_amount, qCurr)}
                             </span>
                           </div>
-                          <span className="text-slate-500 text-[11px] block">
-                            Subtotal: £{parseFloat((latestQuote.subtotal || latestQuote.total_amount)).toFixed(2)} | Tax ({latestQuote.tax_rate_percent}%): £{parseFloat(latestQuote.tax_amount).toFixed(2)}
-                          </span>
-                        </div>
 
-                        {canManageQuotations && (
-                          <div className="flex items-center gap-2">
-                            {latestQuote.status === "DRAFT" && (
+                          {canManageQuotations && (
+                            <div className="flex items-center gap-2">
+                              {latestQuote.status === "DRAFT" && (
+                                <button
+                                  onClick={() => handleIssueExistingQuote(latestQuote.id)}
+                                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center gap-1.5 transition"
+                                >
+                                  <Send className="w-3.5 h-3.5" />
+                                  Issue to Buyer
+                                </button>
+                              )}
                               <button
-                                onClick={() => handleIssueExistingQuote(latestQuote.id)}
-                                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center gap-1.5 transition"
+                                onClick={() => handleOpenQuotation(bk, latestQuote)}
+                                className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-purple-900 border border-purple-300 font-bold text-xs transition"
                               >
-                                <Send className="w-3.5 h-3.5" />
-                                Issue to Buyer
+                                Edit Quote / Revise
                               </button>
-                            )}
-                            <button
-                              onClick={() => handleOpenQuotation(bk, latestQuote)}
-                              className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-purple-900 border border-purple-300 font-bold text-xs transition"
-                            >
-                              Edit Quote / Revise
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {/* Action Bar */}
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
@@ -2310,7 +2333,10 @@ export default function WorkshopLandingView({
                         <div>
                           <span className="text-slate-400 block text-[10px] uppercase font-bold">Parts Cost</span>
                           <span className="font-extrabold text-emerald-900">
-                            £{parseFloat(wo.total_parts_cost || "0").toFixed(2)}
+                            {formatWorkshopMonetaryAmount(
+                              wo.total_parts_cost || "0",
+                              wo.quotation_currency || wo.currency || workshopRegion.currency
+                            )}
                           </span>
                         </div>
                         <PackageCheck className="w-4 h-4 text-emerald-400" />
@@ -2411,7 +2437,7 @@ export default function WorkshopLandingView({
                   <div>
                     <span className="text-[10px] uppercase font-bold text-slate-400 block">Price</span>
                     <span className="text-base font-black text-slate-900">
-                      £{parseFloat(svc.base_price).toFixed(2)}
+                      {formatWorkshopMonetaryAmount(svc.base_price, svc.currency || workshopRegion.currency)}
                     </span>
                   </div>
                   <div className="text-right">
@@ -2563,9 +2589,29 @@ export default function WorkshopLandingView({
                 Trading information shown to buyers when booking services.
               </p>
             </div>
-            <span className="text-xs text-slate-500 font-bold bg-slate-100 px-3 py-1 rounded-full">
-              Org: {profile?.organisation_name || (profileError ? "Organisation Not Configured" : "Not Linked")}
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {(workshopRegion.countryName || workshopRegion.currency) && (
+                <span className="text-xs text-purple-800 font-bold bg-purple-50 border border-purple-200 px-3 py-1 rounded-full">
+                  Region: {workshopRegion.countryName || formatWorkshopCountryName(profileForm.country)}
+                  {workshopRegion.currency ? ` (${workshopRegion.currency})` : ""}
+                </span>
+              )}
+              {workshopRegion.countryCode && (
+                <span
+                  className={`text-xs font-bold px-3 py-1 rounded-full border ${isCountryCheckoutSupported(workshopRegion.countryCode)
+                    ? "text-emerald-800 bg-emerald-50 border-emerald-200"
+                    : "text-amber-800 bg-amber-50 border-amber-200"
+                    }`}
+                >
+                  {isCountryCheckoutSupported(workshopRegion.countryCode)
+                    ? "Online Payments: Active"
+                    : "Online Payments: Blocked Pending Market Activation"}
+                </span>
+              )}
+              <span className="text-xs text-slate-500 font-bold bg-slate-100 px-3 py-1 rounded-full">
+                Org: {profile?.organisation_name || (profileError ? "Organisation Not Configured" : "Not Linked")}
+              </span>
+            </div>
           </div>
 
           {deepLinkNotice && (
@@ -2623,7 +2669,7 @@ export default function WorkshopLandingView({
             </div>
 
             <div className="space-y-1">
-              <label className="block font-bold text-slate-700">Default Tax / VAT Rate (%)</label>
+              <label className="block font-bold text-slate-700">{workshopRegion.taxRateLabel}</label>
               <input
                 type="number"
                 step="0.1"
@@ -2674,9 +2720,10 @@ export default function WorkshopLandingView({
             </div>
 
             <div className="space-y-1">
-              <label className="block font-bold text-slate-700">Postal Code</label>
+              <label className="block font-bold text-slate-700">{workshopRegion.postcodeLabel}</label>
               <input
                 type="text"
+                placeholder={workshopRegion.postcodePlaceholder}
                 value={profileForm.postal_code}
                 onChange={(e) => setProfileForm({ ...profileForm, postal_code: e.target.value })}
                 className="w-full px-3 py-2 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-purple-500"
@@ -3119,77 +3166,95 @@ export default function WorkshopLandingView({
             </div>
 
             {/* 5 Financial Overview Summary Cards */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-              {/* Card 1: Total Work Order Value */}
-              <div className="bg-slate-50/70 border border-slate-200 rounded-2xl p-4 space-y-1">
-                <div className="flex items-center justify-between text-slate-500 text-xs font-bold uppercase tracking-wider">
-                  <span>Authorized Value</span>
-                  <Layers className="w-4 h-4 text-slate-400" />
-                </div>
-                <div className="text-xl font-black text-slate-900 font-mono">
-                  {settlementsSummary?.currency || "GBP"} {settlementsSummary?.total_work_order_value || "0.00"}
-                </div>
-                <p className="text-[11px] text-slate-500">
-                  Gross approved repairs ({settlementsSummary?.total_work_orders_count || 0} jobs)
-                </p>
-              </div>
+            {(() => {
+              const formattedSummary = formatWorkshopSettlementSummary(
+                settlementsSummary,
+                workshopRegion.currency
+              );
+              return (
+                <>
+                  {formattedSummary.hasMixedCurrencies && (
+                    <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 font-medium flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                      <span>
+                        Multiple transaction currencies detected across historical work orders. Totals are separated by currency without merging INR and GBP figures.
+                      </span>
+                    </div>
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+                    {/* Card 1: Total Work Order Value */}
+                    <div className="bg-slate-50/70 border border-slate-200 rounded-2xl p-4 space-y-1">
+                      <div className="flex items-center justify-between text-slate-500 text-xs font-bold uppercase tracking-wider">
+                        <span>Authorized Value</span>
+                        <Layers className="w-4 h-4 text-slate-400" />
+                      </div>
+                      <div className="text-xl font-black text-slate-900 font-mono">
+                        {formattedSummary.authorizedValueText}
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        Gross approved repairs ({formattedSummary.totalJobsCount} jobs)
+                      </p>
+                    </div>
 
-              {/* Card 2: Advance Deposits Received */}
-              <div className="bg-purple-50/60 border border-purple-200/80 rounded-2xl p-4 space-y-1">
-                <div className="flex items-center justify-between text-purple-900 text-xs font-bold uppercase tracking-wider">
-                  <span>Deposits Received</span>
-                  <ArrowDownRight className="w-4 h-4 text-purple-600" />
-                </div>
-                <div className="text-xl font-black text-purple-950 font-mono">
-                  {settlementsSummary?.currency || "GBP"} {settlementsSummary?.advance_deposits_received || "0.00"}
-                </div>
-                <p className="text-[11px] text-purple-800/80">
-                  Customer booking advances held
-                </p>
-              </div>
+                    {/* Card 2: Advance Deposits Received */}
+                    <div className="bg-purple-50/60 border border-purple-200/80 rounded-2xl p-4 space-y-1">
+                      <div className="flex items-center justify-between text-purple-900 text-xs font-bold uppercase tracking-wider">
+                        <span>Deposits Received</span>
+                        <ArrowDownRight className="w-4 h-4 text-purple-600" />
+                      </div>
+                      <div className="text-xl font-black text-purple-950 font-mono">
+                        {formattedSummary.depositsReceivedText}
+                      </div>
+                      <p className="text-[11px] text-purple-800/80">
+                        Customer booking advances held
+                      </p>
+                    </div>
 
-              {/* Card 3: Final Payments Received */}
-              <div className="bg-blue-50/60 border border-blue-200/80 rounded-2xl p-4 space-y-1">
-                <div className="flex items-center justify-between text-blue-900 text-xs font-bold uppercase tracking-wider">
-                  <span>Final Payments</span>
-                  <CreditCard className="w-4 h-4 text-blue-600" />
-                </div>
-                <div className="text-xl font-black text-blue-950 font-mono">
-                  {settlementsSummary?.currency || "GBP"} {settlementsSummary?.final_payments_received || "0.00"}
-                </div>
-                <p className="text-[11px] text-blue-800/80">
-                  Post-service balances paid
-                </p>
-              </div>
+                    {/* Card 3: Final Payments Received */}
+                    <div className="bg-blue-50/60 border border-blue-200/80 rounded-2xl p-4 space-y-1">
+                      <div className="flex items-center justify-between text-blue-900 text-xs font-bold uppercase tracking-wider">
+                        <span>Final Payments</span>
+                        <CreditCard className="w-4 h-4 text-blue-600" />
+                      </div>
+                      <div className="text-xl font-black text-blue-950 font-mono">
+                        {formattedSummary.finalPaymentsText}
+                      </div>
+                      <p className="text-[11px] text-blue-800/80">
+                        Post-service balances paid
+                      </p>
+                    </div>
 
-              {/* Card 4: Outstanding Customer Balance */}
-              <div className="bg-amber-50/70 border border-amber-200/80 rounded-2xl p-4 space-y-1">
-                <div className="flex items-center justify-between text-amber-900 text-xs font-bold uppercase tracking-wider">
-                  <span>Outstanding Balance</span>
-                  <AlertCircle className="w-4 h-4 text-amber-600" />
-                </div>
-                <div className="text-xl font-black text-amber-950 font-mono">
-                  {settlementsSummary?.currency || "GBP"} {settlementsSummary?.outstanding_customer_balance || "0.00"}
-                </div>
-                <p className="text-[11px] text-amber-800/80">
-                  Awaiting buyer settlement
-                </p>
-              </div>
+                    {/* Card 4: Outstanding Customer Balance */}
+                    <div className="bg-amber-50/70 border border-amber-200/80 rounded-2xl p-4 space-y-1">
+                      <div className="flex items-center justify-between text-amber-900 text-xs font-bold uppercase tracking-wider">
+                        <span>Outstanding Balance</span>
+                        <AlertCircle className="w-4 h-4 text-amber-600" />
+                      </div>
+                      <div className="text-xl font-black text-amber-950 font-mono">
+                        {formattedSummary.outstandingBalanceText}
+                      </div>
+                      <p className="text-[11px] text-amber-800/80">
+                        Awaiting buyer settlement
+                      </p>
+                    </div>
 
-              {/* Card 5: Total Amount Collected */}
-              <div className="bg-emerald-50/60 border border-emerald-200/80 rounded-2xl p-4 space-y-1">
-                <div className="flex items-center justify-between text-emerald-900 text-xs font-bold uppercase tracking-wider">
-                  <span>Total Collected</span>
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                </div>
-                <div className="text-xl font-black text-emerald-950 font-mono">
-                  {settlementsSummary?.currency || "GBP"} {settlementsSummary?.total_amount_collected || "0.00"}
-                </div>
-                <p className="text-[11px] text-emerald-800/80">
-                  Total customer cash collected
-                </p>
-              </div>
-            </div>
+                    {/* Card 5: Total Amount Collected */}
+                    <div className="bg-emerald-50/60 border border-emerald-200/80 rounded-2xl p-4 space-y-1">
+                      <div className="flex items-center justify-between text-emerald-900 text-xs font-bold uppercase tracking-wider">
+                        <span>Total Collected</span>
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                      </div>
+                      <div className="text-xl font-black text-emerald-950 font-mono">
+                        {formattedSummary.totalCollectedText}
+                      </div>
+                      <p className="text-[11px] text-emerald-800/80">
+                        Total customer cash collected
+                      </p>
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
 
             {/* Platform Collection Disclosure */}
             <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-[11px] text-slate-600 flex items-start gap-2.5">
@@ -3325,17 +3390,17 @@ export default function WorkshopLandingView({
                                 {item.booking_date || "—"}
                               </td>
                               <td className="py-3 px-4 text-right font-mono font-bold text-slate-900">
-                                {item.currency} {item.total_amount}
+                                {formatWorkshopMonetaryAmount(item.total_amount, item.currency)}
                               </td>
                               <td className="py-3 px-4 text-right font-mono text-purple-700 font-bold">
-                                {item.currency} {item.deposit_paid}
+                                {formatWorkshopMonetaryAmount(item.deposit_paid, item.currency)}
                               </td>
                               <td className="py-3 px-4 text-right font-mono text-blue-700 font-bold">
-                                {item.currency} {item.final_balance_paid}
+                                {formatWorkshopMonetaryAmount(item.final_balance_paid, item.currency)}
                               </td>
                               <td className="py-3 px-4 text-right font-mono font-bold">
                                 <span className={parseFloat(item.outstanding) > 0 ? "text-amber-700" : "text-emerald-700"}>
-                                  {item.currency} {item.outstanding}
+                                  {formatWorkshopMonetaryAmount(item.outstanding, item.currency)}
                                 </span>
                               </td>
                               <td className="py-3 px-4 text-center">
@@ -3538,20 +3603,20 @@ export default function WorkshopLandingView({
                               {inv.invoice_date || "—"}
                             </td>
                             <td className="py-3 px-4 text-right font-mono text-slate-700">
-                              {inv.currency} {inv.subtotal}
+                              {formatWorkshopMonetaryAmount(inv.subtotal, inv.currency)}
                             </td>
                             <td className="py-3 px-4 text-right font-mono text-slate-700">
-                              {inv.currency} {inv.tax_amount}
+                              {formatWorkshopMonetaryAmount(inv.tax_amount, inv.currency)}
                             </td>
                             <td className="py-3 px-4 text-right font-mono font-bold text-slate-900">
-                              {inv.currency} {inv.total_amount}
+                              {formatWorkshopMonetaryAmount(inv.total_amount, inv.currency)}
                             </td>
                             <td className="py-3 px-4 text-right font-mono font-bold text-emerald-700">
-                              {inv.currency} {inv.amount_paid}
+                              {formatWorkshopMonetaryAmount(inv.amount_paid, inv.currency)}
                             </td>
                             <td className="py-3 px-4 text-right font-mono font-bold">
                               <span className={parseFloat(inv.outstanding_balance) > 0 ? "text-amber-700" : "text-emerald-700"}>
-                                {inv.currency} {inv.outstanding_balance}
+                                {formatWorkshopMonetaryAmount(inv.outstanding_balance, inv.currency)}
                               </span>
                             </td>
                             <td className="py-3 px-4 text-center">
@@ -3840,7 +3905,7 @@ export default function WorkshopLandingView({
                         value={item.item_type}
                         onChange={(e) => {
                           const updated = [...quoteLineItems];
-                          updated[idx].item_type = e.target.value as "LABOUR" | "PART" | "DIAGNOSTIC" | "FEE" | "DISCOUNT";
+                          updated[idx].item_type = e.target.value as "LABOUR" | "PART" | "DIAGNOSTIC" | "DISPOSAL" | "OTHER";
                           setQuoteLineItems(updated);
                         }}
                         className="w-full px-2 py-1.5 rounded-lg border border-slate-200 text-[11px] font-bold bg-white"
@@ -3848,8 +3913,8 @@ export default function WorkshopLandingView({
                         <option value="LABOUR">Labour</option>
                         <option value="PART">Part</option>
                         <option value="DIAGNOSTIC">Diagnostic</option>
-                        <option value="FEE">Fee / Surcharge</option>
-                        <option value="DISCOUNT">Discount</option>
+                        <option value="DISPOSAL">Disposal</option>
+                        <option value="OTHER">Other / Surcharge</option>
                       </select>
                     </div>
 
@@ -3884,7 +3949,9 @@ export default function WorkshopLandingView({
 
                     <div className="col-span-2">
                       <div className="relative">
-                        <span className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-400">£</span>
+                        <span className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-400">
+                          {getCurrencySymbol(quoteBooking.currency || workshopRegion.currency || "")}
+                        </span>
                         <input
                           type="number"
                           step="0.01"
@@ -3918,64 +3985,74 @@ export default function WorkshopLandingView({
             </div>
 
             {/* Calculations & Discounts */}
-            <div className="bg-slate-900 text-white p-4 rounded-2xl space-y-2 text-xs">
-              {!canCollectTax && (
-                <div className="flex items-center gap-2 p-2.5 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-300 text-xs font-medium">
-                  <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span>Your workshop is not authorised to collect tax. Tax rate is fixed at 0%.</span>
-                </div>
-              )}
-
-              <div className="flex justify-between text-slate-300">
-                <span>Subtotal (Net)</span>
-                <span className="font-mono font-bold">£{quoteSubtotal.toFixed(2)}</span>
-              </div>
-
-              <div className="flex justify-between items-center text-slate-300">
-                <div className="flex items-center gap-2">
-                  <span>Tax Rate:</span>
-                  <input
-                    type="number"
-                    step="0.5"
-                    disabled={!canCollectTax}
-                    value={canCollectTax ? quoteTaxRate : 0}
-                    onChange={(e) => {
-                      if (!canCollectTax) return;
-                      setQuoteTaxRate(parseFloat(e.target.value) || 0);
-                    }}
-                    className={`w-16 px-1.5 py-0.5 rounded bg-slate-800 text-white border border-slate-700 text-xs font-mono ${!canCollectTax ? "opacity-60 cursor-not-allowed bg-slate-800/50" : ""
-                      }`}
-                    title={!canCollectTax ? "Your workshop is not authorised to collect tax. Tax rate is fixed at 0%." : undefined}
-                  />
-                  <span>%</span>
+            {(() => {
+              const qCurrency = quoteBooking.currency || workshopRegion.currency;
+              const qSym = qCurrency ? getCurrencySymbol(qCurrency) : "";
+              const qTax = getWorkshopTaxLabels({
+                currency: qCurrency,
+                country: quoteBooking.workshop_country || profile?.country,
+              });
+              return (
+                <div className="bg-slate-900 text-white p-4 rounded-2xl space-y-2 text-xs">
                   {!canCollectTax && (
-                    <span className="text-[10px] text-amber-400 font-semibold bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/20">
-                      0% (Fixed)
-                    </span>
+                    <div className="flex items-center gap-2 p-2.5 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-300 text-xs font-medium">
+                      <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>Your workshop is not authorised to collect tax. Tax rate is fixed at 0%.</span>
+                    </div>
                   )}
-                </div>
-                <span className="font-mono font-bold">£{quoteCalculatedTax.toFixed(2)}</span>
-              </div>
 
-              <div className="flex justify-between items-center text-slate-300">
-                <div className="flex items-center gap-2">
-                  <span>Special Discount (£):</span>
-                  <input
-                    type="number"
-                    step="1"
-                    value={quoteDiscount}
-                    onChange={(e) => setQuoteDiscount(parseFloat(e.target.value) || 0)}
-                    className="w-20 px-1.5 py-0.5 rounded bg-slate-800 text-white border border-slate-700 text-xs font-mono"
-                  />
-                </div>
-                <span className="font-mono text-emerald-400 font-bold">-£{Number(quoteDiscount || 0).toFixed(2)}</span>
-              </div>
+                  <div className="flex justify-between text-slate-300">
+                    <span>Subtotal (Net)</span>
+                    <span className="font-mono font-bold">{formatWorkshopMonetaryAmount(quoteSubtotal, qCurrency)}</span>
+                  </div>
 
-              <div className="pt-2 border-t border-slate-800 flex justify-between items-center text-base font-black text-white">
-                <span>Total Quotation Amount</span>
-                <span className="font-mono text-emerald-400 text-lg">£{quoteGrandTotal.toFixed(2)}</span>
-              </div>
-            </div>
+                  <div className="flex justify-between items-center text-slate-300">
+                    <div className="flex items-center gap-2">
+                      <span>{qTax.label} Rate:</span>
+                      <input
+                        type="number"
+                        step="0.5"
+                        disabled={!canCollectTax}
+                        value={canCollectTax ? quoteTaxRate : 0}
+                        onChange={(e) => {
+                          if (!canCollectTax) return;
+                          setQuoteTaxRate(parseFloat(e.target.value) || 0);
+                        }}
+                        className={`w-16 px-1.5 py-0.5 rounded bg-slate-800 text-white border border-slate-700 text-xs font-mono ${!canCollectTax ? "opacity-60 cursor-not-allowed bg-slate-800/50" : ""
+                          }`}
+                        title={!canCollectTax ? "Your workshop is not authorised to collect tax. Tax rate is fixed at 0%." : undefined}
+                      />
+                      <span>%</span>
+                      {!canCollectTax && (
+                        <span className="text-[10px] text-amber-400 font-semibold bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/20">
+                          0% (Fixed)
+                        </span>
+                      )}
+                    </div>
+                    <span className="font-mono font-bold">{formatWorkshopMonetaryAmount(quoteCalculatedTax, qCurrency)}</span>
+                  </div>
+
+                  <div className="flex justify-between items-center text-slate-300">
+                    <div className="flex items-center gap-2">
+                      <span>Special Discount{qSym ? ` (${qSym})` : ""}:</span>
+                      <input
+                        type="number"
+                        step="1"
+                        value={quoteDiscount}
+                        onChange={(e) => setQuoteDiscount(parseFloat(e.target.value) || 0)}
+                        className="w-20 px-1.5 py-0.5 rounded bg-slate-800 text-white border border-slate-700 text-xs font-mono"
+                      />
+                    </div>
+                    <span className="font-mono text-emerald-400 font-bold">-{formatWorkshopMonetaryAmount(Number(quoteDiscount || 0), qCurrency)}</span>
+                  </div>
+
+                  <div className="pt-2 border-t border-slate-800 flex justify-between items-center text-base font-black text-white">
+                    <span>Total Quotation Amount</span>
+                    <span className="font-mono text-emerald-400 text-lg">{formatWorkshopMonetaryAmount(quoteGrandTotal, qCurrency)}</span>
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* Terms and Notes */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
@@ -4094,7 +4171,9 @@ export default function WorkshopLandingView({
 
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label className="block font-bold text-slate-700">Base Price (£)</label>
+                  <label className="block font-bold text-slate-700">
+                    Base Price{workshopRegion.currencySymbol ? ` (${workshopRegion.currencySymbol})` : ""}
+                  </label>
                   <input
                     type="number"
                     step="0.01"
@@ -4158,11 +4237,32 @@ export default function WorkshopLandingView({
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
                   <span>Booking: <strong className="text-slate-700 font-mono">{selectedWorkOrder.booking_number}</strong></span>
                   <span>Quote Ref: <strong className="text-slate-700 font-mono">{selectedWorkOrder.quotation_number}</strong></span>
-                  <span>Base Quote: <strong className="text-slate-700 font-bold">£{parseFloat(selectedWorkOrder.quotation_total || "0").toFixed(2)}</strong></span>
+                  <span>
+                    Base Quote:{" "}
+                    <strong className="text-slate-700 font-bold">
+                      {formatWorkshopMonetaryAmount(
+                        selectedWorkOrder.quotation_total || "0",
+                        selectedWorkOrder.quotation_currency || selectedWorkOrder.currency || workshopRegion.currency
+                      )}
+                    </strong>
+                  </span>
                   {parseFloat(selectedWorkOrder.approved_change_orders_amount || "0") > 0 && (
-                    <span className="text-emerald-700 font-bold">Approved Additions: +£{parseFloat(selectedWorkOrder.approved_change_orders_amount || "0").toFixed(2)}</span>
+                    <span className="text-emerald-700 font-bold">
+                      Approved Additions: +{formatWorkshopMonetaryAmount(
+                        selectedWorkOrder.approved_change_orders_amount || "0",
+                        selectedWorkOrder.quotation_currency || selectedWorkOrder.currency || workshopRegion.currency
+                      )}
+                    </span>
                   )}
-                  <span>Authorized Scope Total: <strong className="text-purple-700 font-black">£{parseFloat(selectedWorkOrder.authorized_total_amount || selectedWorkOrder.quotation_total || "0").toFixed(2)}</strong></span>
+                  <span>
+                    Authorized Scope Total:{" "}
+                    <strong className="text-purple-700 font-black">
+                      {formatWorkshopMonetaryAmount(
+                        selectedWorkOrder.authorized_total_amount || selectedWorkOrder.quotation_total || "0",
+                        selectedWorkOrder.quotation_currency || selectedWorkOrder.currency || workshopRegion.currency
+                      )}
+                    </strong>
+                  </span>
                 </div>
               </div>
 
@@ -4235,7 +4335,7 @@ export default function WorkshopLandingView({
                   <div className="space-y-0.5">
                     <span className="font-bold block text-xs">Odometer Unit Mismatch Notice</span>
                     <p className="text-[11px] text-amber-800 leading-relaxed">
-                      Vehicle primary cluster is configured in <strong>{selectedWorkOrder.vehicle_odometer_unit || "mi"}</strong>, while this work order recorded telemetry in <strong>{selectedWorkOrder.odometer_unit || "km"}</strong>. Vehicle cluster mileage was preserved to prevent unit corruption.
+                      Vehicle primary cluster is configured in <strong>{selectedWorkOrder.vehicle_odometer_unit || "unrecorded unit"}</strong>, while this work order recorded telemetry in <strong>{selectedWorkOrder.odometer_unit || "unrecorded unit"}</strong>. Vehicle cluster mileage was preserved to prevent unit corruption.
                     </p>
                   </div>
                 </div>
@@ -4571,7 +4671,10 @@ export default function WorkshopLandingView({
                       <h4 className="font-extrabold text-slate-900 text-xs">Spare Parts Consumed on Floor</h4>
                     </div>
                     <span className="text-[11px] font-extrabold text-emerald-700">
-                      Total Cost: £{parseFloat(selectedWorkOrder.total_parts_cost || "0").toFixed(2)}
+                      Total Cost: {formatWorkshopMonetaryAmount(
+                        selectedWorkOrder.total_parts_cost || "0",
+                        selectedWorkOrder.quotation_currency || selectedWorkOrder.currency || workshopRegion.currency
+                      )}
                     </span>
                   </div>
 
@@ -4641,10 +4744,16 @@ export default function WorkshopLandingView({
 
                           <div className="flex items-center justify-between pt-1 border-t border-slate-100 text-[11px]">
                             <span className="text-slate-500">
-                              {part.quantity} &times; £{parseFloat(part.unit_cost).toFixed(2)}
+                              {part.quantity} &times; {formatWorkshopMonetaryAmount(
+                                part.unit_cost,
+                                selectedWorkOrder.quotation_currency || selectedWorkOrder.currency || workshopRegion.currency
+                              )}
                             </span>
                             <span className="font-black text-emerald-700">
-                              £{parseFloat(part.total_cost).toFixed(2)}
+                              {formatWorkshopMonetaryAmount(
+                                part.total_cost,
+                                selectedWorkOrder.quotation_currency || selectedWorkOrder.currency || workshopRegion.currency
+                              )}
                             </span>
                           </div>
                         </div>
@@ -4687,11 +4796,21 @@ export default function WorkshopLandingView({
                             type="number"
                             step="0.01"
                             min="0"
-                            placeholder="£ Unit"
+                            placeholder={(() => {
+                              const sym = getCurrencySymbol(
+                                selectedWorkOrder.quotation_currency || selectedWorkOrder.currency || workshopRegion.currency || ""
+                              );
+                              return sym ? `${sym} Unit` : "Unit";
+                            })()}
                             value={newPartUnitCost}
                             onChange={(e) => setNewPartUnitCost(e.target.value)}
                             className="px-2 py-1.5 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500 text-right"
-                            title="Unit Cost (£)"
+                            title={(() => {
+                              const sym = getCurrencySymbol(
+                                selectedWorkOrder.quotation_currency || selectedWorkOrder.currency || workshopRegion.currency || ""
+                              );
+                              return sym ? `Unit Cost (${sym})` : "Unit Cost";
+                            })()}
                           />
                         </div>
                       </div>
@@ -4781,10 +4900,16 @@ export default function WorkshopLandingView({
                           <div className="text-right shrink-0">
                             <span className="text-[10px] text-slate-500 block">Additional Cost</span>
                             <span className="font-black text-sm text-purple-700">
-                              +£{parseFloat(co.additional_amount).toFixed(2)}
+                              +{formatWorkshopMonetaryAmount(
+                                co.additional_amount,
+                                co.currency || selectedWorkOrder.quotation_currency || selectedWorkOrder.currency || workshopRegion.currency
+                              )}
                             </span>
                             <span className="text-[10px] text-slate-400 block font-mono">
-                              Revised: £{parseFloat(co.revised_authorized_total).toFixed(2)}
+                              Revised: {formatWorkshopMonetaryAmount(
+                                co.revised_authorized_total,
+                                co.currency || selectedWorkOrder.quotation_currency || selectedWorkOrder.currency || workshopRegion.currency
+                              )}
                             </span>
                           </div>
                         </div>
@@ -4816,9 +4941,17 @@ export default function WorkshopLandingView({
                                     )}
                                   </td>
                                   <td className="px-2.5 py-1 text-center font-mono">{item.quantity}</td>
-                                  <td className="px-2.5 py-1 text-right font-mono">£{parseFloat(item.unit_price).toFixed(2)}</td>
+                                  <td className="px-2.5 py-1 text-right font-mono">
+                                    {formatWorkshopMonetaryAmount(
+                                      item.unit_price,
+                                      co.currency || selectedWorkOrder.quotation_currency || selectedWorkOrder.currency || workshopRegion.currency
+                                    )}
+                                  </td>
                                   <td className="px-2.5 py-1 text-right font-bold text-slate-900 font-mono">
-                                    £{parseFloat(item.line_total).toFixed(2)}
+                                    {formatWorkshopMonetaryAmount(
+                                      item.line_total,
+                                      co.currency || selectedWorkOrder.quotation_currency || selectedWorkOrder.currency || workshopRegion.currency
+                                    )}
                                   </td>
                                 </tr>
                               ))}
@@ -5316,9 +5449,9 @@ export default function WorkshopLandingView({
                   </div>
                   <div className="md:text-right">
                     <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">Settlement Status</span>
-                    <span className={`inline-block px-2.5 py-0.5 rounded-full text-xs font-black mt-0.5 ${settlementDetail.settlement_status === "SETTLED"
+                    <span className={`inline-block px-2.5 py-0.5 rounded-full text-xs font-black mt-0.5 ${settlementDetail.settlement_status === "FULLY_PAID" || settlementDetail.settlement_status === "SETTLED"
                       ? "bg-emerald-100 text-emerald-800"
-                      : settlementDetail.settlement_status === "PARTIALLY_SETTLED"
+                      : settlementDetail.settlement_status === "PARTIALLY_PAID" || settlementDetail.settlement_status === "PARTIALLY_SETTLED"
                         ? "bg-amber-100 text-amber-800"
                         : "bg-rose-100 text-rose-800"
                       }`}>
@@ -5333,15 +5466,15 @@ export default function WorkshopLandingView({
                   <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden divide-y divide-slate-100">
                     <div className="flex justify-between p-3">
                       <span className="text-slate-600">Base Quotation Amount:</span>
-                      <span className="font-mono font-bold text-slate-900">{settlementDetail.currency} {settlementDetail.original_quotation_amount}</span>
+                      <span className="font-mono font-bold text-slate-900">{formatWorkshopMonetaryAmount(settlementDetail.original_quotation_amount, settlementDetail.currency)}</span>
                     </div>
                     <div className="flex justify-between p-3">
                       <span className="text-slate-600">Approved Change Orders:</span>
-                      <span className="font-mono font-bold text-slate-900">+{settlementDetail.currency} {settlementDetail.approved_change_orders_amount}</span>
+                      <span className="font-mono font-bold text-slate-900">+{formatWorkshopMonetaryAmount(settlementDetail.approved_change_orders_amount, settlementDetail.currency)}</span>
                     </div>
                     <div className="flex justify-between p-3 bg-purple-50/50 font-bold">
                       <span className="text-purple-950 font-bold">Total Authorized Work Order Value:</span>
-                      <span className="font-mono font-black text-purple-950 text-sm">{settlementDetail.currency} {settlementDetail.authorized_total_amount}</span>
+                      <span className="font-mono font-black text-purple-950 text-sm">{formatWorkshopMonetaryAmount(settlementDetail.authorized_total_amount, settlementDetail.currency)}</span>
                     </div>
                   </div>
                 </div>
@@ -5352,20 +5485,20 @@ export default function WorkshopLandingView({
                   <div className="bg-white border border-slate-200 rounded-2xl p-4 space-y-2.5">
                     <div className="flex justify-between items-center text-xs">
                       <span className="text-slate-600">Advance Deposit Paid:</span>
-                      <span className="font-mono font-bold text-purple-700">-{settlementDetail.currency} {settlementDetail.verified_deposit_amount}</span>
+                      <span className="font-mono font-bold text-purple-700">-{formatWorkshopMonetaryAmount(settlementDetail.verified_deposit_amount, settlementDetail.currency)}</span>
                     </div>
                     <div className="flex justify-between items-center text-xs">
                       <span className="text-slate-600">Final Balance Payments Paid:</span>
-                      <span className="font-mono font-bold text-blue-700">-{settlementDetail.currency} {settlementDetail.verified_balance_paid_amount}</span>
+                      <span className="font-mono font-bold text-blue-700">-{formatWorkshopMonetaryAmount(settlementDetail.verified_balance_paid_amount, settlementDetail.currency)}</span>
                     </div>
                     <div className="pt-2 border-t border-slate-200 flex justify-between items-center text-xs font-bold">
                       <span className="text-slate-800">Total Customer Paid to Date:</span>
-                      <span className="font-mono font-black text-emerald-700 text-sm">{settlementDetail.currency} {settlementDetail.total_amount_paid}</span>
+                      <span className="font-mono font-black text-emerald-700 text-sm">{formatWorkshopMonetaryAmount(settlementDetail.total_amount_paid, settlementDetail.currency)}</span>
                     </div>
                     <div className="pt-2 border-t border-slate-200 flex justify-between items-center text-sm font-black">
                       <span className="text-slate-950">Outstanding Balance Due:</span>
                       <span className={`font-mono ${parseFloat(settlementDetail.outstanding_balance) > 0 ? "text-amber-700" : "text-emerald-700"}`}>
-                        {settlementDetail.currency} {settlementDetail.outstanding_balance}
+                        {formatWorkshopMonetaryAmount(settlementDetail.outstanding_balance, settlementDetail.currency)}
                       </span>
                     </div>
                   </div>
@@ -5385,10 +5518,12 @@ export default function WorkshopLandingView({
                             </span>
                           </div>
                           <div className="text-right">
-                            <span className="font-mono font-bold text-slate-900 block">{p.currency} {p.amount}</span>
-                            <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold ${p.status === "VERIFIED"
+                            <span className="font-mono font-bold text-slate-900 block">{formatWorkshopMonetaryAmount(p.amount, p.currency || settlementDetail.currency)}</span>
+                            <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold ${p.status === "SUCCESS" || p.status === "VERIFIED"
                               ? "bg-emerald-100 text-emerald-800"
-                              : "bg-slate-100 text-slate-700"
+                              : p.status === "FAILED" || p.status === "CANCELLED"
+                                ? "bg-rose-100 text-rose-800"
+                                : "bg-slate-100 text-slate-700"
                               }`}>
                               {p.status}
                             </span>
@@ -5492,7 +5627,19 @@ export default function WorkshopLandingView({
                       Email: {invoiceDetail.workshop_email || profile?.contact_email || user?.email} | Phone: {invoiceDetail.workshop_phone || profile?.contact_phone || "—"}
                     </p>
                     {invoiceDetail.workshop_tax_number && (
-                      <p className="text-xs text-slate-500 font-mono">Tax / VAT ID: {invoiceDetail.workshop_tax_number}</p>
+                      <p className="text-xs text-slate-500 font-mono">
+                        {getWorkshopTaxLabels({
+                          currency: invoiceDetail.currency,
+                          country: invoiceDetail.workshop_country || invoiceDetail.invoice_data?.workshop?.country || profile?.country,
+                        }).scheme === "GST"
+                          ? "GSTIN"
+                          : getWorkshopTaxLabels({
+                            currency: invoiceDetail.currency,
+                            country: invoiceDetail.workshop_country || invoiceDetail.invoice_data?.workshop?.country || profile?.country,
+                          }).scheme === "VAT"
+                            ? "VAT ID"
+                            : "Tax ID"}: {invoiceDetail.workshop_tax_number}
+                      </p>
                     )}
                   </div>
 
@@ -5551,10 +5698,10 @@ export default function WorkshopLandingView({
                               {item.quantity}
                             </td>
                             <td className="py-2.5 px-3 text-right font-mono text-slate-700">
-                              {invoiceDetail.currency} {item.unit_price || "0.00"}
+                              {formatWorkshopMonetaryAmount(item.unit_price || "0.00", invoiceDetail.currency)}
                             </td>
                             <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900">
-                              {invoiceDetail.currency} {item.line_total || "0.00"}
+                              {formatWorkshopMonetaryAmount(item.line_total || "0.00", invoiceDetail.currency)}
                             </td>
                           </tr>
                         ))
@@ -5574,28 +5721,35 @@ export default function WorkshopLandingView({
                   <div className="w-full md:w-80 bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-2 text-xs">
                     <div className="flex justify-between text-slate-600">
                       <span>Subtotal:</span>
-                      <span className="font-mono font-bold text-slate-900">{invoiceDetail.currency} {invoiceDetail.subtotal_amount}</span>
+                      <span className="font-mono font-bold text-slate-900">{formatWorkshopMonetaryAmount(invoiceDetail.subtotal_amount, invoiceDetail.currency)}</span>
                     </div>
                     <div className="flex justify-between text-slate-600">
-                      <span>Tax / VAT:</span>
-                      <span className="font-mono font-bold text-slate-900">{invoiceDetail.currency} {invoiceDetail.tax_amount}</span>
+                      <span>
+                        {getWorkshopTaxLabels({
+                          currency: invoiceDetail.currency,
+                          country: invoiceDetail.workshop_country || invoiceDetail.invoice_data?.workshop?.country || profile?.country,
+                          rate: invoiceDetail.tax_rate_percent,
+                        }).label}{" "}
+                        ({invoiceDetail.tax_rate_percent}%):
+                      </span>
+                      <span className="font-mono font-bold text-slate-900">{formatWorkshopMonetaryAmount(invoiceDetail.tax_amount, invoiceDetail.currency)}</span>
                     </div>
                     <div className="flex justify-between text-sm font-black text-slate-950 pt-2 border-t border-slate-200">
                       <span>Total Invoice Amount:</span>
-                      <span className="font-mono">{invoiceDetail.currency} {invoiceDetail.total_amount}</span>
+                      <span className="font-mono">{formatWorkshopMonetaryAmount(invoiceDetail.total_amount, invoiceDetail.currency)}</span>
                     </div>
                     <div className="flex justify-between text-xs text-purple-700 pt-1">
                       <span>Less: Advance Deposit:</span>
-                      <span className="font-mono font-bold">-{invoiceDetail.currency} {invoiceDetail.deposit_paid_amount || "0.00"}</span>
+                      <span className="font-mono font-bold">-{formatWorkshopMonetaryAmount(invoiceDetail.deposit_paid_amount || "0.00", invoiceDetail.currency)}</span>
                     </div>
                     <div className="flex justify-between text-xs text-blue-700">
                       <span>Less: Final Payment:</span>
-                      <span className="font-mono font-bold">-{invoiceDetail.currency} {invoiceDetail.balance_paid_amount || "0.00"}</span>
+                      <span className="font-mono font-bold">-{formatWorkshopMonetaryAmount(invoiceDetail.balance_paid_amount || "0.00", invoiceDetail.currency)}</span>
                     </div>
                     <div className="flex justify-between text-sm font-black pt-2 border-t border-slate-300">
                       <span className="text-slate-900">Outstanding Balance:</span>
                       <span className={`font-mono ${parseFloat(invoiceDetail.amount_due) > 0 ? "text-amber-700" : "text-emerald-700"}`}>
-                        {invoiceDetail.currency} {invoiceDetail.amount_due}
+                        {formatWorkshopMonetaryAmount(invoiceDetail.amount_due, invoiceDetail.currency)}
                       </span>
                     </div>
                   </div>

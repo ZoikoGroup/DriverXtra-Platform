@@ -1013,8 +1013,8 @@ class TestRazorpaySignatureVerification:
         )
         assert success is False
         assert message == "Invalid Razorpay payment signature."
-        assert "generated_signature" in extra
-        assert extra["provided_signature"] == "invalid_tampered_signature_hex"
+        assert "generated_signature" not in extra
+        assert "provided_signature" not in extra
 
     def test_razorpay_verify_mismatched_order_id(self, inr_approved_campaign):
         from apps.marketplace.payments.razorpay_provider import RazorpayPaymentProvider

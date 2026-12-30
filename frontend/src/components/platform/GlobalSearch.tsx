@@ -1,14 +1,35 @@
 "use client";
 
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
+import { useMarket } from "@/context/MarketContext";
 import {
   api,
   MarketplaceVehicleListing,
   MarketplacePartListing,
+  PartPresentmentSummary,
   PartSummary,
   GarageVehicle,
+  SearchV1QueryResponse,
+  SearchV1SourcingStatus,
+  WorkshopProfilePublic,
 } from "@/lib/api/client";
+import {
+  extractGarageVehicleRegionMeta,
+  extractPartRegionMeta,
+  extractVehicleRegionMeta,
+  extractWorkshopRegionMeta,
+  formatSearchPrice,
+  formatSearchVehicleMileage,
+  getSearchTaxLabel,
+  getSourceLabelBadgeStyle,
+  GlobalSearchMarketScope,
+  matchesMarketFilter,
+  resolveGlobalSearchMarket,
+  resolveSearchRecordRegion,
+  SearchRegionSummary,
+  shouldFallbackToLegacySearch,
+} from "@/lib/global-search";
 import {
   Search,
   X,
@@ -20,6 +41,8 @@ import {
   HelpCircle,
   ChevronRight,
   Info,
+  Building2,
+  Globe,
 } from "lucide-react";
 
 export type SearchRecordType =
@@ -30,7 +53,8 @@ export type SearchRecordType =
   | "garage_vehicle"
   | "marketplace_vehicle"
   | "seller_vehicle"
-  | "admin_vehicle";
+  | "admin_vehicle"
+  | "workshop";
 
 export interface SearchResultItem {
   id: string;
@@ -39,16 +63,28 @@ export interface SearchResultItem {
   subtitle: string;
   sourceBadge: string;
   sourceBadgeColor: "amber" | "emerald" | "blue" | "purple" | "slate";
-  identifierType: "MPN" | "VIN" | "PLATE";
+  identifierType: "MPN" | "VIN" | "PLATE" | "WORKSHOP";
   identifierValue: string;
   status?: string;
+  transactionMode?: "T1" | "T2" | "T3" | "T4" | "T5";
+  externalCheckoutUrl?: string;
+  fitmentWarning?: string | null;
+  isSponsored?: boolean;
   price?: string | number;
+  currency?: string | null;
+  presentment?: PartPresentmentSummary | null;
+  country?: string | null;
+  odometerUnit?: string | null;
+  mileageDisplay?: string | null;
+  taxLabel?: string | null;
+  region?: SearchRegionSummary;
+  subtab?: string;
   targetTab: string;
   rawItem: unknown;
 }
 
 interface GlobalSearchProps {
-  onNavigate?: (tab: string, itemData?: { type: string; id: string; raw?: unknown }) => void;
+  onNavigate?: (tab: string, itemData?: { type: string; id: string; raw?: unknown; subtab?: string }) => void;
   className?: string;
   autoFocus?: boolean;
   onClose?: () => void;
@@ -61,12 +97,17 @@ export default function GlobalSearch({
   onClose,
 }: GlobalSearchProps) {
   const { user } = useAuth();
+  const { preferredCountry } = useMarket();
   const [query, setQuery] = useState("");
   const [isOpen, setIsOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [results, setResults] = useState<SearchResultItem[]>([]);
-  const [activeCategory, setActiveCategory] = useState<"all" | "parts" | "vehicles" | "orders">("all");
+  const [sponsoredItems, setSponsoredItems] = useState<SearchResultItem[]>([]);
+  const [searchV1Meta, setSearchV1Meta] = useState<SearchV1QueryResponse | null>(null);
+  const [sourcingStatus, setSourcingStatus] = useState<SearchV1SourcingStatus | null>(null);
+  const [activeCategory, setActiveCategory] = useState<"all" | "parts" | "vehicles" | "workshops" | "orders">("all");
+  const [marketScope, setMarketScope] = useState<GlobalSearchMarketScope>("user_market");
   const [selectedIndex, setSelectedIndex] = useState<number>(-1);
 
   const containerRef = useRef<HTMLDivElement>(null);
@@ -75,6 +116,14 @@ export default function GlobalSearch({
   const activeRole = user?.activeRole || (user?.rawRoles && user.rawRoles[0]) || "BUYER";
   const isAdmin = activeRole === "ADMIN" || activeRole === "STAFF" || user?.is_superuser || user?.is_staff;
   const isSeller = activeRole === "SELLER" || user?.rawRoles?.includes("SELLER");
+
+  const userMarket = useMemo(
+    () => resolveGlobalSearchMarket(user, preferredCountry),
+    [user, preferredCountry]
+  );
+  const effectiveMarketCountry =
+    userMarket.country && marketScope === "user_market" ? userMarket.country : null;
+  const presentmentCountry = userMarket.country || null;
 
   // Determine if query looks like an order number lookup
   const looksLikeOrderQuery = useCallback((q: string) => {
@@ -95,6 +144,69 @@ export default function GlobalSearch({
 
       setIsLoading(true);
       setError(null);
+      setSearchV1Meta(null);
+      setSponsoredItems([]);
+      setSourcingStatus(null);
+
+      // Try DX-SRCH-001 unified backend first; fall back cleanly when SEARCH_V1_ENABLED=False (HTTP 503)
+      try {
+        const v1Res = await api.searchV1.query({
+          query: q,
+          ...(effectiveMarketCountry ? { market_id: effectiveMarketCountry } : {}),
+          ...(presentmentCountry ? { presentment_country: presentmentCountry } : {}),
+          category: "ALL",
+          include_sponsored: true,
+        });
+        const mapV1Item = (r: SearchV1QueryResponse["results"][number]): SearchResultItem => {
+          const badge = getSourceLabelBadgeStyle(r.source_label);
+          const region = resolveSearchRecordRegion({
+            country: r.country,
+            currency: r.currency,
+            odometerUnit: r.odometer_unit,
+            userCountry: userMarket.country,
+          });
+          return {
+            id: r.id,
+            type:
+              r.result_type === "WORKSHOP"
+                ? "workshop"
+                : r.result_type === "VEHICLE" || r.result_type === "FLEET_B2B_VEHICLE"
+                ? "marketplace_vehicle"
+                : "marketplace_part",
+            title: r.title,
+            subtitle: r.seller?.display_name || r.city || r.location_city || r.availability_status,
+            sourceBadge: badge.badgeText,
+            sourceBadgeColor: badge.color,
+            identifierType: r.result_type === "WORKSHOP" ? "WORKSHOP" : r.mpn ? "MPN" : "VIN",
+            identifierValue: r.mpn || r.masked_vin || r.masked_registration || r.city || "LISTING",
+            status: r.availability_status,
+            transactionMode: r.transaction_mode,
+            externalCheckoutUrl: r.external_checkout_url,
+            fitmentWarning: r.fitment?.status === "UNKNOWN" ? (r.fitment.warning || "Fitment unverified (UNKNOWN)") : null,
+            isSponsored: r.is_sponsored,
+            price: r.price ?? undefined,
+            currency: r.currency ?? null,
+            presentment: r.presentment ?? null,
+            country: region.country,
+            odometerUnit: region.odometerUnit,
+            region,
+            targetTab: r.result_type === "WORKSHOP" ? "workshops_browse" : "marketplace_browse",
+            rawItem: r,
+          };
+        };
+        setSearchV1Meta(v1Res);
+        setResults((v1Res.results || []).map(mapV1Item));
+        setSponsoredItems((v1Res.sponsored || []).map(mapV1Item));
+        setIsLoading(false);
+        return;
+      } catch (err: unknown) {
+        if (!shouldFallbackToLegacySearch(err)) {
+          setError(err instanceof Error ? err.message : "Search request failed.");
+          setIsLoading(false);
+          return;
+        }
+        // Fallback seamlessly to existing multi-endpoint search ONLY when SEARCH_V1_ENABLED=False (HTTP 503)
+      }
 
       const items: SearchResultItem[] = [];
 
@@ -127,11 +239,31 @@ export default function GlobalSearch({
         );
 
         // 2. Marketplace Live Approved Spare Parts by MPN / Name
+        const partParams: { search: string; country?: string; presentment_country?: string } = { search: q };
+        if (effectiveMarketCountry) {
+          partParams.country = effectiveMarketCountry;
+        }
+        if (presentmentCountry) {
+          partParams.presentment_country = presentmentCountry;
+        }
         promises.push(
           api.marketplace
-            .browseParts({ search: q })
+            .browseParts(partParams)
             .then((marketParts: MarketplacePartListing[]) => {
               marketParts.slice(0, 8).forEach((p) => {
+                const meta = extractPartRegionMeta(p);
+                const region = resolveSearchRecordRegion({
+                  country: meta.country,
+                  currency: meta.currency,
+                  userCountry: userMarket.country,
+                });
+                const taxLabel = getSearchTaxLabel({
+                  taxBreakdown: meta.taxBreakdown,
+                  currency: meta.currency,
+                  country: meta.country,
+                  hsnCode: meta.hsnCode,
+                  rate: meta.rate,
+                });
                 items.push({
                   id: p.id,
                   type: "marketplace_part",
@@ -142,6 +274,11 @@ export default function GlobalSearch({
                   identifierType: "MPN",
                   identifierValue: p.mpn || "N/A",
                   price: p.price,
+                  currency: meta.currency,
+                  presentment: meta.presentment,
+                  country: region.country,
+                  taxLabel,
+                  region,
                   status: p.status,
                   targetTab: "marketplace_browse",
                   rawItem: p,
@@ -166,6 +303,12 @@ export default function GlobalSearch({
               });
 
               matched.slice(0, 6).forEach((v) => {
+                const meta = extractGarageVehicleRegionMeta(v);
+                const region = resolveSearchRecordRegion({
+                  country: meta.country,
+                  odometerUnit: meta.odometerUnit,
+                  userCountry: userMarket.country,
+                });
                 items.push({
                   id: v.id,
                   type: "garage_vehicle",
@@ -175,6 +318,14 @@ export default function GlobalSearch({
                   sourceBadgeColor: "amber",
                   identifierType: v.vin ? "VIN" : "PLATE",
                   identifierValue: v.vin || v.registration_plate || "UNSET",
+                  country: region.country,
+                  odometerUnit: region.odometerUnit,
+                  mileageDisplay: formatSearchVehicleMileage(v.current_odometer, {
+                    odometerUnit: meta.odometerUnit,
+                    country: meta.country,
+                    currency: v.currency ?? null,
+                  }),
+                  region,
                   status: v.is_primary ? "PRIMARY" : undefined,
                   targetTab: "garage",
                   rawItem: v,
@@ -185,11 +336,25 @@ export default function GlobalSearch({
         );
 
         // 4. Marketplace Browse Vehicles (Public / Buyer)
+        const vehicleParams: Record<string, string> = { search: q };
+        if (effectiveMarketCountry) {
+          vehicleParams.country = effectiveMarketCountry;
+        }
+        if (presentmentCountry) {
+          vehicleParams.presentment_country = presentmentCountry;
+        }
         promises.push(
           api.marketplace
-            .browseVehicles({ search: q })
+            .browseVehicles(vehicleParams)
             .then((browseVehicles: MarketplaceVehicleListing[]) => {
               browseVehicles.slice(0, 6).forEach((v) => {
+                const meta = extractVehicleRegionMeta(v);
+                const region = resolveSearchRecordRegion({
+                  country: meta.country,
+                  currency: meta.currency,
+                  odometerUnit: meta.odometerUnit,
+                  userCountry: userMarket.country,
+                });
                 items.push({
                   id: v.id,
                   type: "marketplace_vehicle",
@@ -200,9 +365,70 @@ export default function GlobalSearch({
                   identifierType: "VIN",
                   identifierValue: v.masked_vin || (v as unknown as { vin?: string }).vin || "VERIFIED",
                   price: v.price,
+                  currency: meta.currency,
+                  presentment: v.presentment ?? null,
+                  country: region.country,
+                  odometerUnit: region.odometerUnit,
+                  mileageDisplay: formatSearchVehicleMileage(v.mileage, {
+                    odometerUnit: meta.odometerUnit,
+                    country: meta.country,
+                    currency: meta.currency,
+                  }),
+                  region,
                   status: v.status,
                   targetTab: "marketplace_browse",
                   rawItem: v,
+                });
+              });
+            })
+            .catch(() => {})
+        );
+
+        // 4b. Approved Public Workshops
+        promises.push(
+          api.workshops
+            .list({
+              q,
+              ...(effectiveMarketCountry ? { country: effectiveMarketCountry } : {}),
+              ...(presentmentCountry ? { presentment_country: presentmentCountry } : {}),
+            })
+            .then((res) => {
+              (res.results || []).slice(0, 5).forEach((w: WorkshopProfilePublic) => {
+                const meta = extractWorkshopRegionMeta(w);
+                const region = resolveSearchRecordRegion({
+                  country: meta.country,
+                  currency: meta.currency,
+                  odometerUnit: meta.odometerUnit,
+                  userCountry: userMarket.country,
+                });
+                const taxLabel =
+                  w.can_collect_tax || w.is_tax_registered
+                    ? getSearchTaxLabel({
+                        currency: meta.currency,
+                        country: meta.country,
+                        rate: w.default_tax_rate_percent,
+                      })
+                    : null;
+                const startingPrice = w.presentment?.presentment_source_price ?? undefined;
+                items.push({
+                  id: w.id,
+                  type: "workshop",
+                  title: w.display_name || w.business_name,
+                  subtitle: [w.city, region.countryLabel].filter(Boolean).join(" • ") || "Verified Workshop",
+                  sourceBadge: "Workshop",
+                  sourceBadgeColor: "slate",
+                  identifierType: "WORKSHOP",
+                  identifierValue: w.city || w.organisation_name || "VERIFIED",
+                  price: startingPrice,
+                  currency: meta.currency,
+                  presentment: w.presentment ?? null,
+                  country: region.country,
+                  taxLabel,
+                  region,
+                  status: w.is_accepting_bookings ? "OPEN" : "PAUSED",
+                  subtab: "browse",
+                  targetTab: "workshops_browse",
+                  rawItem: w,
                 });
               });
             })
@@ -223,6 +449,13 @@ export default function GlobalSearch({
                   return vinMatch || titleMatch || makeMatch || modelMatch;
                 });
                 matched.slice(0, 4).forEach((v) => {
+                  const meta = extractVehicleRegionMeta(v);
+                  const region = resolveSearchRecordRegion({
+                    country: meta.country,
+                    currency: meta.currency,
+                    odometerUnit: meta.odometerUnit,
+                    userCountry: userMarket.country,
+                  });
                   items.push({
                     id: v.id,
                     type: "admin_vehicle",
@@ -233,6 +466,15 @@ export default function GlobalSearch({
                     identifierType: "VIN",
                     identifierValue: (v as unknown as { vin?: string }).vin || "N/A",
                     price: v.price,
+                    currency: meta.currency,
+                    country: region.country,
+                    odometerUnit: region.odometerUnit,
+                    mileageDisplay: formatSearchVehicleMileage(v.mileage, {
+                      odometerUnit: meta.odometerUnit,
+                      country: meta.country,
+                      currency: meta.currency,
+                    }),
+                    region,
                     status: v.status,
                     targetTab: "admin_marketplace_review",
                     rawItem: v,
@@ -253,6 +495,19 @@ export default function GlobalSearch({
                   return mpnMatch || nameMatch || brandMatch;
                 });
                 matched.slice(0, 4).forEach((p) => {
+                  const meta = extractPartRegionMeta(p);
+                  const region = resolveSearchRecordRegion({
+                    country: meta.country,
+                    currency: meta.currency,
+                    userCountry: userMarket.country,
+                  });
+                  const taxLabel = getSearchTaxLabel({
+                    taxBreakdown: meta.taxBreakdown,
+                    currency: meta.currency,
+                    country: meta.country,
+                    hsnCode: meta.hsnCode,
+                    rate: meta.rate,
+                  });
                   items.push({
                     id: p.id,
                     type: "admin_part",
@@ -263,6 +518,10 @@ export default function GlobalSearch({
                     identifierType: "MPN",
                     identifierValue: p.mpn || "N/A",
                     price: p.price,
+                    currency: meta.currency,
+                    country: region.country,
+                    taxLabel,
+                    region,
                     status: p.status,
                     targetTab: "admin_marketplace_review",
                     rawItem: p,
@@ -285,6 +544,13 @@ export default function GlobalSearch({
                   return vinMatch || titleMatch;
                 });
                 matched.slice(0, 4).forEach((v) => {
+                  const meta = extractVehicleRegionMeta(v);
+                  const region = resolveSearchRecordRegion({
+                    country: meta.country,
+                    currency: meta.currency,
+                    odometerUnit: meta.odometerUnit,
+                    userCountry: userMarket.country,
+                  });
                   items.push({
                     id: v.id,
                     type: "seller_vehicle",
@@ -295,7 +561,17 @@ export default function GlobalSearch({
                     identifierType: "VIN",
                     identifierValue: (v as unknown as { vin?: string }).vin || "N/A",
                     price: v.price,
+                    currency: meta.currency,
+                    country: region.country,
+                    odometerUnit: region.odometerUnit,
+                    mileageDisplay: formatSearchVehicleMileage(v.mileage, {
+                      odometerUnit: meta.odometerUnit,
+                      country: meta.country,
+                      currency: meta.currency,
+                    }),
+                    region,
                     status: v.status,
+                    subtab: "vehicles",
                     targetTab: "seller_inventory",
                     rawItem: v,
                   });
@@ -314,6 +590,19 @@ export default function GlobalSearch({
                   return mpnMatch || nameMatch;
                 });
                 matched.slice(0, 4).forEach((p) => {
+                  const meta = extractPartRegionMeta(p);
+                  const region = resolveSearchRecordRegion({
+                    country: meta.country,
+                    currency: meta.currency,
+                    userCountry: userMarket.country,
+                  });
+                  const taxLabel = getSearchTaxLabel({
+                    taxBreakdown: meta.taxBreakdown,
+                    currency: meta.currency,
+                    country: meta.country,
+                    hsnCode: meta.hsnCode,
+                    rate: meta.rate,
+                  });
                   items.push({
                     id: p.id,
                     type: "seller_part",
@@ -324,7 +613,12 @@ export default function GlobalSearch({
                     identifierType: "MPN",
                     identifierValue: p.mpn || "N/A",
                     price: p.price,
+                    currency: meta.currency,
+                    country: region.country,
+                    taxLabel,
+                    region,
                     status: p.status,
+                    subtab: "parts",
                     targetTab: "seller_inventory",
                     rawItem: p,
                   });
@@ -352,7 +646,7 @@ export default function GlobalSearch({
         setIsLoading(false);
       }
     },
-    [isAdmin, isSeller]
+    [effectiveMarketCountry, presentmentCountry, isAdmin, isSeller, userMarket.country]
   );
 
   // Debounced search trigger (250ms)
@@ -392,13 +686,36 @@ export default function GlobalSearch({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
 
+  const marketScopedResults = results.filter((item) => {
+    if (!effectiveMarketCountry) return true;
+    const region =
+      item.region ||
+      resolveSearchRecordRegion({
+        country: item.country,
+        currency: item.currency,
+        odometerUnit: item.odometerUnit,
+        userCountry: userMarket.country,
+      });
+    if (
+      item.type === "marketplace_part" &&
+      item.presentment?.cross_border_purchasable &&
+      item.presentment.presentment_price
+    ) {
+      return true;
+    }
+    return matchesMarketFilter({ type: item.type, region }, effectiveMarketCountry);
+  });
+
   // Filter items by category tab
-  const filteredResults = results.filter((item) => {
+  const filteredResults = marketScopedResults.filter((item) => {
     if (activeCategory === "parts") {
       return item.identifierType === "MPN" || item.type.includes("part");
     }
     if (activeCategory === "vehicles") {
       return item.identifierType === "VIN" || item.identifierType === "PLATE" || item.type.includes("vehicle");
+    }
+    if (activeCategory === "workshops") {
+      return item.type === "workshop";
     }
     if (activeCategory === "orders") {
       return false; // Order listings not supported by backend
@@ -406,10 +723,11 @@ export default function GlobalSearch({
     return true;
   });
 
-  const partsCount = results.filter((r) => r.identifierType === "MPN" || r.type.includes("part")).length;
-  const vehiclesCount = results.filter(
+  const partsCount = marketScopedResults.filter((r) => r.identifierType === "MPN" || r.type.includes("part")).length;
+  const vehiclesCount = marketScopedResults.filter(
     (r) => r.identifierType === "VIN" || r.identifierType === "PLATE" || r.type.includes("vehicle")
   ).length;
+  const workshopsCount = marketScopedResults.filter((r) => r.type === "workshop").length;
 
   const handleSelectItem = (item: SearchResultItem) => {
     setIsOpen(false);
@@ -419,6 +737,7 @@ export default function GlobalSearch({
         type: item.type,
         id: item.id,
         raw: item.rawItem,
+        ...(item.subtab ? { subtab: item.subtab } : {}),
       });
     }
   };
@@ -466,6 +785,11 @@ export default function GlobalSearch({
         <input
           ref={inputRef}
           type="text"
+          role="combobox"
+          aria-expanded={isOpen && query.trim().length > 0}
+          aria-controls="dx-global-search-listbox"
+          aria-activedescendant={selectedIndex >= 0 ? `dx-search-opt-${selectedIndex}` : undefined}
+          aria-label="Global automotive search"
           value={query}
           autoFocus={autoFocus}
           onChange={(e) => {
@@ -511,64 +835,168 @@ export default function GlobalSearch({
       {isOpen && query.trim().length > 0 && (
         <div className="absolute left-0 mt-2 w-[calc(100vw-2rem)] sm:w-[500px] md:w-[560px] lg:w-[620px] max-w-[92vw] bg-white rounded-2xl shadow-2xl border border-slate-200 z-50 overflow-hidden animate-in fade-in slide-in-from-top-2 duration-150">
           {/* Category Tabs Header */}
-          <div className="p-2.5 bg-slate-50 border-b border-slate-200 flex items-center gap-1.5 overflow-x-auto text-xs">
-            <button
-              onClick={() => setActiveCategory("all")}
-              className={`px-2.5 py-1 rounded-lg font-bold transition-colors shrink-0 ${
-                activeCategory === "all"
-                  ? "bg-slate-900 text-white shadow-xs"
-                  : "bg-white text-slate-600 hover:bg-slate-200/70 border border-slate-200"
-              }`}
-            >
-              All Records ({results.length})
-            </button>
-            <button
-              onClick={() => setActiveCategory("parts")}
-              className={`px-2.5 py-1 rounded-lg font-bold transition-colors flex items-center gap-1 shrink-0 ${
-                activeCategory === "parts"
-                  ? "bg-slate-900 text-white shadow-xs"
-                  : "bg-white text-slate-600 hover:bg-slate-200/70 border border-slate-200"
-              }`}
-            >
-              <Wrench className="w-3 h-3 text-amber-500" />
-              <span>Parts (MPN)</span>
-              {partsCount > 0 && (
-                <span className="ml-1 text-[10px] px-1.5 py-0.2 rounded-full bg-slate-200 text-slate-800 font-mono font-bold">
-                  {partsCount}
-                </span>
-              )}
-            </button>
-            <button
-              onClick={() => setActiveCategory("vehicles")}
-              className={`px-2.5 py-1 rounded-lg font-bold transition-colors flex items-center gap-1 shrink-0 ${
-                activeCategory === "vehicles"
-                  ? "bg-slate-900 text-white shadow-xs"
-                  : "bg-white text-slate-600 hover:bg-slate-200/70 border border-slate-200"
-              }`}
-            >
-              <Car className="w-3 h-3 text-blue-500" />
-              <span>Vehicles (VIN)</span>
-              {vehiclesCount > 0 && (
-                <span className="ml-1 text-[10px] px-1.5 py-0.2 rounded-full bg-slate-200 text-slate-800 font-mono font-bold">
-                  {vehiclesCount}
-                </span>
-              )}
-            </button>
-            <button
-              onClick={() => setActiveCategory("orders")}
-              className={`px-2.5 py-1 rounded-lg font-bold transition-colors flex items-center gap-1 shrink-0 ${
-                activeCategory === "orders"
-                  ? "bg-slate-900 text-white shadow-xs"
-                  : "bg-white text-slate-600 hover:bg-slate-200/70 border border-slate-200"
-              }`}
-            >
-              <Info className="w-3 h-3 text-amber-500" />
-              <span>Order # Status</span>
-            </button>
+          <div className="p-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 overflow-x-auto text-xs">
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                onClick={() => setActiveCategory("all")}
+                className={`px-2.5 py-1 rounded-lg font-bold transition-colors shrink-0 ${
+                  activeCategory === "all"
+                    ? "bg-slate-900 text-white shadow-xs"
+                    : "bg-white text-slate-600 hover:bg-slate-200/70 border border-slate-200"
+                }`}
+              >
+                All Records ({marketScopedResults.length})
+              </button>
+              <button
+                onClick={() => setActiveCategory("parts")}
+                className={`px-2.5 py-1 rounded-lg font-bold transition-colors flex items-center gap-1 shrink-0 ${
+                  activeCategory === "parts"
+                    ? "bg-slate-900 text-white shadow-xs"
+                    : "bg-white text-slate-600 hover:bg-slate-200/70 border border-slate-200"
+                }`}
+              >
+                <Wrench className="w-3 h-3 text-amber-500" />
+                <span>Parts (MPN)</span>
+                {partsCount > 0 && (
+                  <span className="ml-1 text-[10px] px-1.5 py-0.2 rounded-full bg-slate-200 text-slate-800 font-mono font-bold">
+                    {partsCount}
+                  </span>
+                )}
+              </button>
+              <button
+                onClick={() => setActiveCategory("vehicles")}
+                className={`px-2.5 py-1 rounded-lg font-bold transition-colors flex items-center gap-1 shrink-0 ${
+                  activeCategory === "vehicles"
+                    ? "bg-slate-900 text-white shadow-xs"
+                    : "bg-white text-slate-600 hover:bg-slate-200/70 border border-slate-200"
+                }`}
+              >
+                <Car className="w-3 h-3 text-blue-500" />
+                <span>Vehicles (VIN)</span>
+                {vehiclesCount > 0 && (
+                  <span className="ml-1 text-[10px] px-1.5 py-0.2 rounded-full bg-slate-200 text-slate-800 font-mono font-bold">
+                    {vehiclesCount}
+                  </span>
+                )}
+              </button>
+              <button
+                onClick={() => setActiveCategory("workshops")}
+                className={`px-2.5 py-1 rounded-lg font-bold transition-colors flex items-center gap-1 shrink-0 ${
+                  activeCategory === "workshops"
+                    ? "bg-slate-900 text-white shadow-xs"
+                    : "bg-white text-slate-600 hover:bg-slate-200/70 border border-slate-200"
+                }`}
+              >
+                <Building2 className="w-3 h-3 text-emerald-600" />
+                <span>Workshops</span>
+                {workshopsCount > 0 && (
+                  <span className="ml-1 text-[10px] px-1.5 py-0.2 rounded-full bg-slate-200 text-slate-800 font-mono font-bold">
+                    {workshopsCount}
+                  </span>
+                )}
+              </button>
+              <button
+                onClick={() => setActiveCategory("orders")}
+                className={`px-2.5 py-1 rounded-lg font-bold transition-colors flex items-center gap-1 shrink-0 ${
+                  activeCategory === "orders"
+                    ? "bg-slate-900 text-white shadow-xs"
+                    : "bg-white text-slate-600 hover:bg-slate-200/70 border border-slate-200"
+                }`}
+              >
+                <Info className="w-3 h-3 text-amber-500" />
+                <span>Order # Status</span>
+              </button>
+            </div>
+
+            {userMarket.country && (
+              <div className="flex items-center gap-1 shrink-0 pl-2 border-l border-slate-200">
+                <Globe className="w-3 h-3 text-slate-400" />
+                <button
+                  onClick={() => setMarketScope("user_market")}
+                  className={`px-2 py-0.5 rounded font-bold text-[10px] transition-colors ${
+                    marketScope === "user_market"
+                      ? "bg-amber-100 text-amber-900 border border-amber-300"
+                      : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                  }`}
+                >
+                  {userMarket.country} Only
+                </button>
+                <button
+                  onClick={() => setMarketScope("all")}
+                  className={`px-2 py-0.5 rounded font-bold text-[10px] transition-colors ${
+                    marketScope === "all"
+                      ? "bg-slate-800 text-white border border-slate-800"
+                      : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                  }`}
+                >
+                  All Markets
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Body Content */}
-          <div className="max-h-[380px] overflow-y-auto p-2 divide-y divide-slate-100">
+          <div
+            id="dx-global-search-listbox"
+            role="listbox"
+            aria-label="Search results"
+            aria-live="polite"
+            className="max-h-[380px] overflow-y-auto p-2 divide-y divide-slate-100"
+          >
+            {searchV1Meta?.degraded && (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs m-2">
+                <div className="font-bold">Internal Search Degraded</div>
+                <div className="text-[11px] mt-0.5">{searchV1Meta.customer_message || "Internal search index temporarily unavailable."}</div>
+              </div>
+            )}
+            {searchV1Meta?.coverage?.status === "INSUFFICIENT" && !searchV1Meta.degraded && (
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-slate-800 text-xs m-2 flex items-center justify-between gap-2">
+                <div>
+                  <div className="font-bold">
+                    {sourcingStatus?.status === "EXTERNAL_PENDING" ? "Sourcing request pending" : "Insufficient verified coverage"}
+                  </div>
+                  <div className="text-[11px] text-slate-600 mt-0.5">
+                    {sourcingStatus?.customer_message || searchV1Meta.coverage.customer_message}
+                  </div>
+                </div>
+                {searchV1Meta.external_discovery?.permitted && !sourcingStatus && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      api.searchV1
+                        .createSourcingRequest({
+                          query: query.trim(),
+                          market_id: effectiveMarketCountry || undefined,
+                          search_id: searchV1Meta.search_id,
+                          customer_consent_external_sourcing: true,
+                        })
+                        .then((st) => setSourcingStatus(st))
+                        .catch((err: unknown) => {
+                          setError(err instanceof Error ? err.message : "Failed to queue sourcing request.");
+                        });
+                    }}
+                    className="px-2.5 py-1 rounded bg-slate-900 text-white text-[10px] font-bold shrink-0 hover:bg-slate-800"
+                  >
+                    Request Sourcing
+                  </button>
+                )}
+              </div>
+            )}
+            {sponsoredItems.length > 0 && (
+              <div className="px-2.5 py-1.5 bg-purple-50/40 border border-purple-100 rounded-xl m-1">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-purple-700 mb-1">Sponsored Placement</div>
+                {sponsoredItems.map((sp) => (
+                  <div
+                    key={`sp-${sp.id}`}
+                    onClick={() => handleSelectItem(sp)}
+                    className="py-1 cursor-pointer hover:underline flex items-center justify-between text-xs"
+                  >
+                    <span className="font-semibold text-slate-900 truncate">{sp.title}</span>
+                    <span className="text-[10px] font-bold text-purple-800 ml-2 shrink-0">Sponsored</span>
+                  </div>
+                ))}
+              </div>
+            )}
             {/* Loading Indicator */}
             {isLoading && results.length === 0 && (
               <div className="p-8 text-center text-slate-500">
@@ -627,8 +1055,32 @@ export default function GlobalSearch({
             {/* Matching Results List */}
             {filteredResults.map((item, idx) => {
               const isSelected = selectedIndex === idx;
+              const pres = item.presentment;
+              const presVal = pres?.presentment_total_price || pres?.presentment_price;
+              const hasConvertedPresentment = Boolean(
+                pres &&
+                  presVal &&
+                  pres.presentment_currency &&
+                  pres.presentment_currency !== item.currency
+              );
+              const priceDisplay =
+                hasConvertedPresentment && pres
+                  ? formatSearchPrice(
+                      presVal,
+                      pres.presentment_currency
+                    )
+                  : item.price !== undefined
+                  ? formatSearchPrice(item.price, item.currency)
+                  : null;
+              const nativePriceDisplay =
+                hasConvertedPresentment && item.price !== undefined
+                  ? formatSearchPrice(item.price, item.currency)
+                  : null;
               return (
                 <div
+                  id={`dx-search-opt-${idx}`}
+                  role="option"
+                  aria-selected={isSelected}
                   key={`${item.type}-${item.id}`}
                   onClick={() => handleSelectItem(item)}
                   className={`p-2.5 rounded-xl cursor-pointer transition-all flex items-center justify-between gap-3 ${
@@ -639,6 +1091,8 @@ export default function GlobalSearch({
                     <div className="w-8 h-8 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0 mt-0.5">
                       {item.identifierType === "MPN" ? (
                         <Wrench className="w-4 h-4 text-amber-600" />
+                      ) : item.identifierType === "WORKSHOP" ? (
+                        <Building2 className="w-4 h-4 text-emerald-600" />
                       ) : item.type.includes("admin") ? (
                         <ShieldCheck className="w-4 h-4 text-purple-600" />
                       ) : (
@@ -656,6 +1110,31 @@ export default function GlobalSearch({
                         >
                           {item.sourceBadge}
                         </span>
+                        {item.region?.countryLabel && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                            {item.region.countryLabel}
+                          </span>
+                        )}
+                        {item.taxLabel && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-sky-50 text-sky-800 border border-sky-200">
+                            {item.taxLabel}
+                          </span>
+                        )}
+                        {item.region?.isCrossMarketForUser && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                            Cross-market
+                          </span>
+                        )}
+                        {(item.transactionMode === "T2" || item.transactionMode === "T3") && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
+                            External partner checkout
+                          </span>
+                        )}
+                        {item.fitmentWarning && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-rose-50 text-rose-800 border border-rose-200">
+                            Fitment UNKNOWN
+                          </span>
+                        )}
                         {item.status && (
                           <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-slate-100 text-slate-700 border border-slate-200">
                             {item.status}
@@ -663,16 +1142,32 @@ export default function GlobalSearch({
                         )}
                       </div>
 
-                      <div className="text-[11px] text-slate-500 truncate mt-0.5">{item.subtitle}</div>
+                      <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                        {item.subtitle}
+                        {item.mileageDisplay ? ` • ${item.mileageDisplay}` : ""}
+                      </div>
 
-                      <div className="flex items-center gap-2 mt-1.5">
+                      <div className="flex items-center gap-2 mt-1.5 flex-wrap">
                         <span className="inline-flex items-center gap-1 font-mono text-[10px] font-bold bg-slate-100 text-slate-800 px-1.5 py-0.5 rounded border border-slate-200">
                           <span className="text-slate-400 font-semibold">{item.identifierType}:</span>
                           <span>{item.identifierValue}</span>
                         </span>
 
-                        {item.price !== undefined && (
-                          <span className="text-[11px] font-black text-slate-900">₹{Number(item.price).toLocaleString()}</span>
+                        {priceDisplay && (
+                          <span
+                            className={`text-[11px] font-black ${
+                              priceDisplay.isValid
+                                ? "text-slate-900"
+                                : "px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 font-bold text-[10px]"
+                            }`}
+                          >
+                            {priceDisplay.formatted}
+                            {nativePriceDisplay?.isValid && (
+                              <span className="ml-1 text-[10px] font-medium text-slate-500">
+                                ({nativePriceDisplay.formatted})
+                              </span>
+                            )}
+                          </span>
                         )}
                       </div>
                     </div>

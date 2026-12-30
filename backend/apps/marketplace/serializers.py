@@ -86,7 +86,14 @@ from apps.marketplace.tax import (
     resolve_default_hsn_for_category,
     calculate_gst_breakdown,
 )
+from platform_core.tax.registry.uk_vat_schedules import resolve_uk_vat_classification
 from platform_core.audit.writer import record_denied_audit_entry
+from platform_core.regional import (
+    CurrencySerializerDecimalMixin,
+    get_default_odometer_unit_for_country,
+    resolve_currency_to_default_country,
+    resolve_organisation_currency,
+)
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import URLValidator
 from apps.organisations.models import Organisation, OrganisationRoleChoices
@@ -97,6 +104,103 @@ from apps.catalogue.serializers import (
     PartCategorySerializer,
     validate_image_url_list,
 )
+
+
+def _resolve_listing_organisation_and_currency(serializer, attrs: dict):
+    """Resolves seller's active organisation when omitted and enforces currency/org country match."""
+    raw_initial = getattr(serializer, 'initial_data', None) or {}
+    instance = getattr(serializer, 'instance', None)
+
+    if instance is None and not attrs.get('organisation'):
+        request = serializer.context.get('request') if hasattr(serializer, 'context') else None
+        user = getattr(request, 'user', None) if request else None
+        if user and getattr(user, 'is_authenticated', False):
+            active_orgs = list(
+                Organisation.objects.filter(
+                    is_active=True,
+                    memberships__user=user,
+                    memberships__is_active=True,
+                    memberships__role__in=(
+                        OrganisationRoleChoices.OWNER,
+                        OrganisationRoleChoices.ADMIN,
+                    ),
+                ).distinct()[:2]
+            )
+            if len(active_orgs) == 1:
+                attrs['organisation'] = active_orgs[0]
+            elif len(active_orgs) > 1 and (
+                'organisation' not in raw_initial or raw_initial.get('organisation') in (None, '')
+            ):
+                raise serializers.ValidationError({
+                    'organisation': (
+                        "Multiple active organisations found for your account. "
+                        "Please specify which organisation owns this listing."
+                    )
+                })
+
+    org = attrs['organisation'] if 'organisation' in attrs else getattr(instance, 'organisation', None)
+    if org is None:
+        return None
+
+    expected_curr = resolve_organisation_currency(org)
+    if not expected_curr:
+        return org
+
+    if instance is None:
+        has_explicit_currency = 'currency' in raw_initial and raw_initial.get('currency') not in (None, '')
+        if not has_explicit_currency:
+            attrs['currency'] = expected_curr
+        else:
+            submitted_curr = str(attrs.get('currency', '')).strip().upper()
+            if submitted_curr != expected_curr:
+                raise serializers.ValidationError({
+                    'currency': (
+                        f"Currency '{submitted_curr}' does not match organisation country "
+                        f"'{org.country}' (expected '{expected_curr}')."
+                    )
+                })
+            attrs['currency'] = expected_curr
+    else:
+        currency_touched = 'currency' in raw_initial
+        org_touched = 'organisation' in raw_initial
+        if currency_touched or org_touched:
+            effective_curr = (
+                attrs.get('currency') if 'currency' in attrs else getattr(instance, 'currency', '') or ''
+            ).strip().upper()
+            if effective_curr != expected_curr:
+                if currency_touched:
+                    raise serializers.ValidationError({
+                        'currency': (
+                            f"Currency '{effective_curr}' conflicts with organisation country "
+                            f"'{org.country}' (expected '{expected_curr}')."
+                        )
+                    })
+                raise serializers.ValidationError({
+                    'organisation': (
+                        f"Organisation country '{org.country}' expects currency '{expected_curr}', "
+                        f"which conflicts with listing currency '{effective_curr}'."
+                    )
+                })
+            if 'currency' in attrs:
+                attrs['currency'] = expected_curr
+
+    return org
+
+
+def _has_explicit_unregistered_uk_tax_profile(org, seller) -> bool:
+    """Returns True when an explicit workshop or seller record marks supplier unregistered for VAT."""
+    workshop = getattr(org, 'workshop_profile', None) or getattr(seller, 'workshop_profile', None)
+    if workshop is not None:
+        return not getattr(workshop, 'is_tax_registered', False)
+    if seller and hasattr(seller, 'seller_applications'):
+        app = seller.seller_applications.filter(status='APPROVED').order_by('-created_at').first()
+        if app is not None and not (getattr(app, 'tax_id', '') or '').strip():
+            return True
+    if org is not None and getattr(org, 'is_tax_registered', None) is False:
+        return True
+    if seller is not None and getattr(seller, 'is_tax_registered', None) is False:
+        return True
+    return False
 
 
 def compute_price_flags(listing):
@@ -163,9 +267,11 @@ def compute_price_flags(listing):
     }
 
 
-class VehicleListingSellerSerializer(serializers.ModelSerializer):
+class VehicleListingSellerSerializer(CurrencySerializerDecimalMixin, serializers.ModelSerializer):
+    currency_decimal_fields = ('price',)
     seller_name = serializers.CharField(source='seller.full_name', read_only=True)
     organisation_name = serializers.CharField(source='organisation.name', read_only=True, allow_null=True)
+    country = serializers.CharField(source='organisation.country', read_only=True, allow_null=True, default=None)
     make_name = serializers.CharField(source='make.name', read_only=True)
     model_name = serializers.CharField(source='model.name', read_only=True)
     variant_name = serializers.CharField(source='variant.display_name', read_only=True, allow_null=True)
@@ -200,6 +306,7 @@ class VehicleListingSellerSerializer(serializers.ModelSerializer):
             'body_type',
             'price',
             'currency',
+            'country',
             'condition',
             'description',
             'primary_image_url',
@@ -291,12 +398,36 @@ class VehicleListingSellerSerializer(serializers.ModelSerializer):
         elif primary and primary not in imgs and len(imgs) < 10:
             attrs['images'] = [primary] + [i for i in imgs if i != primary]
 
+        _resolve_listing_organisation_and_currency(self, attrs)
+
         return attrs
 
 
-class SparePartListingSellerSerializer(serializers.ModelSerializer):
+class _SparePartTaxBreakdownCacheMixin:
+    """Caches obj.tax_breakdown within the current serializer instance/context only."""
+
+    def _get_request_tax_breakdown(self, obj) -> dict:
+        cache = self.context.setdefault('_spare_part_tax_breakdown_cache', {})
+        cache_key = getattr(obj, 'pk', None) or id(obj)
+        if cache_key not in cache:
+            cache[cache_key] = obj.tax_breakdown
+        return cache[cache_key]
+
+    def get_gst_amount(self, obj) -> Decimal:
+        return self._get_request_tax_breakdown(obj)['gst_amount']
+
+    def get_total_price(self, obj) -> Decimal:
+        return self._get_request_tax_breakdown(obj)['total_price']
+
+    def get_tax_breakdown(self, obj) -> dict:
+        return self._get_request_tax_breakdown(obj)
+
+
+class SparePartListingSellerSerializer(CurrencySerializerDecimalMixin, _SparePartTaxBreakdownCacheMixin, serializers.ModelSerializer):
+    currency_decimal_fields = ('price', 'compare_at_price', 'price_before_gst')
     seller_name = serializers.CharField(source='seller.full_name', read_only=True)
     organisation_name = serializers.CharField(source='organisation.name', read_only=True, allow_null=True)
+    country = serializers.CharField(source='organisation.country', read_only=True, allow_null=True, default=None)
     category_name = serializers.CharField(source='category.name', read_only=True)
     catalogue_part_name = serializers.CharField(source='catalogue_part.name', read_only=True, allow_null=True)
     reviewed_by_name = serializers.CharField(source='reviewed_by.full_name', read_only=True, allow_null=True)
@@ -321,7 +452,7 @@ class SparePartListingSellerSerializer(serializers.ModelSerializer):
     hsn_code = serializers.CharField(required=False, allow_blank=True, default='')
     gst_rate = serializers.DecimalField(max_digits=5, decimal_places=2, required=False, allow_null=True)
     is_tax_verified = serializers.BooleanField(read_only=True)
-    price_before_gst = serializers.DecimalField(source='price', max_digits=10, decimal_places=2, read_only=True)
+    price_before_gst = serializers.DecimalField(source='price', max_digits=18, decimal_places=3, read_only=True)
     gst_amount = serializers.SerializerMethodField(read_only=True)
     total_price = serializers.SerializerMethodField(read_only=True)
     tax_breakdown = serializers.SerializerMethodField(read_only=True)
@@ -354,6 +485,7 @@ class SparePartListingSellerSerializer(serializers.ModelSerializer):
             'tax_breakdown',
             'price_flags',
             'currency',
+            'country',
             'country_prices',
             'stock_quantity',
             'low_stock_threshold',
@@ -441,15 +573,6 @@ class SparePartListingSellerSerializer(serializers.ModelSerializer):
     def get_price_flags(self, obj) -> dict:
         return compute_price_flags(obj)
 
-    def get_gst_amount(self, obj) -> Decimal:
-        return obj.gst_amount
-
-    def get_total_price(self, obj) -> Decimal:
-        return obj.total_price
-
-    def get_tax_breakdown(self, obj) -> dict:
-        return obj.tax_breakdown
-
     def validate(self, attrs):
         if self.instance is not None:
             initial_data = getattr(self, 'initial_data', {})
@@ -475,40 +598,115 @@ class SparePartListingSellerSerializer(serializers.ModelSerializer):
                     'compare_at_price': "Compare-at price must be strictly greater than retail price."
                 })
 
-        # GST classification & rate validation
-        if self.instance is None:
-            # Creation mode: provide smart defaults if not supplied
-            hsn = attrs.get('hsn_code')
-            rate = attrs.get('gst_rate')
-            cat = attrs.get('category')
-            cat_name = getattr(cat, 'name', '') if cat else ''
-            part_name = attrs.get('name', '')
+        # Regional tax & currency routing (India GST/HSN vs UK VAT vs non-IN/GB international)
+        org = _resolve_listing_organisation_and_currency(self, attrs)
+        raw_initial = getattr(self, 'initial_data', None) or {}
 
-            if not hsn and rate is None:
-                default_hsn, default_rate = resolve_default_hsn_for_category(cat_name, part_name)
-                attrs['hsn_code'] = default_hsn
-                attrs['gst_rate'] = default_rate
-                attrs['is_tax_verified'] = True
-            elif hsn and rate is None:
-                entry = get_official_hsn_entry(hsn)
-                if entry:
-                    attrs['gst_rate'] = entry['standard_rate']
-                    attrs['is_tax_verified'] = entry['is_verified']
+        effective_currency = (
+            attrs.get('currency') or getattr(self.instance, 'currency', '') or ''
+        ).strip().upper()
+
+        raw_hsn = attrs.get('hsn_code')
+        if org is not None and getattr(org, 'country', None):
+            resolved_country = org.country.strip().upper()
+        elif effective_currency == 'GBP' and not (raw_hsn and str(raw_hsn).strip()):
+            resolved_country = 'GB'
+        elif effective_currency == 'INR':
+            resolved_country = 'IN'
+        elif raw_hsn and str(raw_hsn).strip() and effective_currency != 'GBP':
+            resolved_country = 'IN'
+        elif effective_currency:
+            resolved_country = resolve_currency_to_default_country(effective_currency) or ''
+        else:
+            # Legacy no-org/no-currency fallback only applies India GST when legacy Indian caller creates a part
+            resolved_country = 'IN'
+
+        is_uk_context = resolved_country == 'GB'
+        is_india_context = resolved_country == 'IN'
+
+        if self.instance is None:
+            if is_uk_context:
+                rate = attrs.get('gst_rate')
+                attrs['hsn_code'] = ''
+                if rate is None:
+                    request = self.context.get('request') if hasattr(self, 'context') else None
+                    seller_user = getattr(request, 'user', None) if request else None
+                    if _has_explicit_unregistered_uk_tax_profile(org, seller_user):
+                        attrs['gst_rate'] = Decimal("0.00")
+                    else:
+                        statutory_rate, _, _, _, _ = resolve_uk_vat_classification(
+                            item_type='PART',
+                            description=attrs.get('name', ''),
+                        )
+                        attrs['gst_rate'] = statutory_rate
                 else:
-                    attrs['gst_rate'] = Decimal("18.00")
-                    attrs['is_tax_verified'] = False
+                    rate_dec = Decimal(str(rate))
+                    if rate_dec < Decimal("0.00") or rate_dec > Decimal("100.00"):
+                        raise serializers.ValidationError({
+                            'gst_rate': f"Invalid UK VAT rate '{rate_dec}%'. Must be between 0.00 and 100.00."
+                        })
+                    attrs['gst_rate'] = rate_dec
+                attrs['is_tax_verified'] = False
+            elif not is_india_context:
+                # Non-Indian / non-UK markets: never assign Indian HSN codes or GST defaults
+                rate = attrs.get('gst_rate')
+                attrs['hsn_code'] = ''
+                if rate is None:
+                    attrs['gst_rate'] = Decimal("0.00")
+                else:
+                    rate_dec = Decimal(str(rate))
+                    if rate_dec < Decimal("0.00") or rate_dec > Decimal("100.00"):
+                        raise serializers.ValidationError({
+                            'gst_rate': f"Invalid tax rate '{rate_dec}%'. Must be between 0.00 and 100.00."
+                        })
+                    attrs['gst_rate'] = rate_dec
+                attrs['is_tax_verified'] = False
             else:
-                is_valid, err_msg, is_verified = validate_gst_classification(hsn, rate)
-                if not is_valid:
-                    raise serializers.ValidationError({
-                        'gst_rate': err_msg or "Invalid GST rate for specified HSN classification."
-                    })
-                attrs['is_tax_verified'] = is_verified
+                # Creation mode (India GST): provide smart defaults if not supplied
+                hsn = attrs.get('hsn_code')
+                rate = attrs.get('gst_rate')
+                cat = attrs.get('category')
+                cat_name = getattr(cat, 'name', '') if cat else ''
+                part_name = attrs.get('name', '')
+
+                if not hsn and rate is None:
+                    default_hsn, default_rate = resolve_default_hsn_for_category(cat_name, part_name)
+                    attrs['hsn_code'] = default_hsn
+                    attrs['gst_rate'] = default_rate
+                    attrs['is_tax_verified'] = True
+                elif hsn and rate is None:
+                    entry = get_official_hsn_entry(hsn)
+                    if entry:
+                        attrs['gst_rate'] = entry['standard_rate']
+                        attrs['is_tax_verified'] = entry['is_verified']
+                    else:
+                        attrs['gst_rate'] = Decimal("18.00")
+                        attrs['is_tax_verified'] = False
+                else:
+                    is_valid, err_msg, is_verified = validate_gst_classification(hsn, rate)
+                    if not is_valid:
+                        raise serializers.ValidationError({
+                            'gst_rate': err_msg or "Invalid GST rate for specified HSN classification."
+                        })
+                    attrs['is_tax_verified'] = is_verified
         else:
             # Update mode: only process tax fields if explicitly supplied in the request payload
-            has_hsn_input = 'hsn_code' in getattr(self, 'initial_data', {})
-            has_rate_input = 'gst_rate' in getattr(self, 'initial_data', {})
-            if has_hsn_input or has_rate_input:
+            has_hsn_input = 'hsn_code' in raw_initial
+            has_rate_input = 'gst_rate' in raw_initial
+            if is_uk_context or not is_india_context:
+                if has_hsn_input or not is_india_context:
+                    if getattr(self.instance, 'hsn_code', '') or has_hsn_input:
+                        attrs['hsn_code'] = ''
+                if has_rate_input:
+                    effective_rate = attrs.get('gst_rate')
+                    if effective_rate is not None:
+                        rate_dec = Decimal(str(effective_rate))
+                        if rate_dec < Decimal("0.00") or rate_dec > Decimal("100.00"):
+                            raise serializers.ValidationError({
+                                'gst_rate': f"Invalid tax rate '{rate_dec}%'. Must be between 0.00 and 100.00."
+                            })
+                    attrs['is_tax_verified'] = False
+            elif has_hsn_input or has_rate_input:
                 effective_hsn = attrs.get('hsn_code', self.instance.hsn_code)
                 effective_rate = attrs.get('gst_rate', self.instance.gst_rate)
                 cat = attrs.get('category') or getattr(self.instance, 'category', None)
@@ -773,18 +971,37 @@ class ListingReviewSerializer(serializers.Serializer):
         return attrs
 
 
-class VehicleListingPublicSerializer(serializers.ModelSerializer):
+class VehicleListingPublicSerializer(CurrencySerializerDecimalMixin, serializers.ModelSerializer):
+    currency_decimal_fields = ('price',)
     make_name = serializers.CharField(source='make.name', read_only=True)
     model_name = serializers.CharField(source='model.name', read_only=True)
     variant_details = VehicleVariantSerializer(source='variant', read_only=True)
-    seller_name = serializers.CharField(source='seller.full_name', read_only=True)
+    seller_name = serializers.SerializerMethodField()
     organisation_name = serializers.CharField(source='organisation.name', read_only=True, allow_null=True)
+    country = serializers.CharField(source='organisation.country', read_only=True, allow_null=True, default=None)
+    odometer_unit = serializers.SerializerMethodField()
     masked_vin = serializers.CharField(read_only=True)
     masked_registration = serializers.CharField(read_only=True)
     seller_info = serializers.SerializerMethodField()
 
+    def get_seller_name(self, obj):
+        from common.privacy import safe_public_display_name
+        org = getattr(obj, 'organisation', None)
+        if org and org.name:
+            return org.name
+        return safe_public_display_name(getattr(obj, 'seller', None), fallback="Registered Seller")
+
     def get_seller_info(self, obj):
         return get_seller_public_info(obj)
+
+    def get_odometer_unit(self, obj) -> str | None:
+        org = getattr(obj, 'organisation', None)
+        if org and getattr(org, 'country', None):
+            try:
+                return get_default_odometer_unit_for_country(org.country)
+            except KeyError:
+                return None
+        return None
 
     class Meta:
         model = VehicleListing
@@ -801,11 +1018,13 @@ class VehicleListingPublicSerializer(serializers.ModelSerializer):
             'masked_vin',
             'masked_registration',
             'mileage',
+            'odometer_unit',
             'fuel_type',
             'transmission',
             'body_type',
             'price',
             'currency',
+            'country',
             'condition',
             'description',
             'primary_image_url',
@@ -820,13 +1039,28 @@ class VehicleListingPublicSerializer(serializers.ModelSerializer):
             'created_at',
         ]
 
+    def to_representation(self, instance):
+        ret = super().to_representation(instance)
+        presentment_country = self.context.get('presentment_country')
+        if presentment_country:
+            from apps.marketplace.pricing import calculate_listing_presentment_summary
+            ret['presentment'] = calculate_listing_presentment_summary(
+                instance.price,
+                instance.currency,
+                presentment_country,
+                cross_border_purchasable=False,
+            )
+        return ret
 
-class SparePartListingPublicSerializer(serializers.ModelSerializer):
+
+class SparePartListingPublicSerializer(CurrencySerializerDecimalMixin, _SparePartTaxBreakdownCacheMixin, serializers.ModelSerializer):
+    currency_decimal_fields = ('price', 'compare_at_price', 'price_before_gst')
     category_name = serializers.CharField(source='category.name', read_only=True)
     category_slug = serializers.CharField(source='category.slug', read_only=True)
     seller_id = serializers.UUIDField(source='seller.id', read_only=True)
-    seller_name = serializers.CharField(source='seller.full_name', read_only=True)
+    seller_name = serializers.SerializerMethodField()
     organisation_name = serializers.CharField(source='organisation.name', read_only=True, allow_null=True)
+    country = serializers.CharField(source='organisation.country', read_only=True, allow_null=True, default=None)
     compatible_variants = VehicleVariantSerializer(many=True, read_only=True)
     availability = serializers.SerializerMethodField()
     fitment = serializers.SerializerMethodField()
@@ -838,7 +1072,7 @@ class SparePartListingPublicSerializer(serializers.ModelSerializer):
     hsn_code = serializers.CharField(read_only=True)
     gst_rate = serializers.DecimalField(max_digits=5, decimal_places=2, read_only=True)
     is_tax_verified = serializers.BooleanField(read_only=True)
-    price_before_gst = serializers.DecimalField(source='price', max_digits=10, decimal_places=2, read_only=True)
+    price_before_gst = serializers.DecimalField(source='price', max_digits=18, decimal_places=3, read_only=True)
     gst_amount = serializers.SerializerMethodField(read_only=True)
     total_price = serializers.SerializerMethodField(read_only=True)
     tax_breakdown = serializers.SerializerMethodField(read_only=True)
@@ -868,6 +1102,7 @@ class SparePartListingPublicSerializer(serializers.ModelSerializer):
             'tax_breakdown',
             'dealer_pricing',
             'currency',
+            'country',
             'country_prices',
             'stock_quantity',
             'low_stock_threshold',
@@ -911,15 +1146,6 @@ class SparePartListingPublicSerializer(serializers.ModelSerializer):
             status=ReviewStatusChoices.APPROVED,
         ).aggregate(Avg('rating'))['rating__avg']
         return round(float(avg or 0.0), 1)
-
-    def get_gst_amount(self, obj) -> Decimal:
-        return obj.gst_amount
-
-    def get_total_price(self, obj) -> Decimal:
-        return obj.total_price
-
-    def get_tax_breakdown(self, obj) -> dict:
-        return obj.tax_breakdown
 
     def get_availability(self, obj) -> str:
         if obj.stock_quantity == 0:
@@ -991,20 +1217,43 @@ class SparePartListingPublicSerializer(serializers.ModelSerializer):
         ret = super().to_representation(instance)
         if 'fits_vehicle' not in self.context:
             ret.pop('fitment', None)
+        presentment_country = self.context.get('presentment_country')
+        if presentment_country:
+            from apps.marketplace.pricing import calculate_part_presentment_summary
+            ret['presentment'] = calculate_part_presentment_summary(
+                instance,
+                presentment_country,
+                base_tax_breakdown=ret.get('tax_breakdown'),
+            )
         return ret
 
+    def get_seller_name(self, obj) -> str:
+        from common.privacy import safe_public_display_name
+        org = getattr(obj, 'organisation', None)
+        if org and org.name:
+            return org.name
+        return safe_public_display_name(getattr(obj, 'seller', None), fallback="Registered Seller")
 
-class CataloguePartOfferSerializer(serializers.ModelSerializer):
+
+class CataloguePartOfferSerializer(CurrencySerializerDecimalMixin, _SparePartTaxBreakdownCacheMixin, serializers.ModelSerializer):
     """Public serializer for competitive offers on a specific canonical catalogue part."""
-    seller_name = serializers.CharField(source='seller.full_name', read_only=True)
+    currency_decimal_fields = ('price', 'compare_at_price', 'price_before_gst')
+    seller_name = serializers.SerializerMethodField()
     organisation_name = serializers.CharField(source='organisation.name', read_only=True, allow_null=True)
+
+    def get_seller_name(self, obj) -> str:
+        from common.privacy import safe_public_display_name
+        org = getattr(obj, 'organisation', None)
+        if org and org.name:
+            return org.name
+        return safe_public_display_name(getattr(obj, 'seller', None), fallback="Registered Seller")
     availability = serializers.SerializerMethodField()
     is_available = serializers.SerializerMethodField()
 
     hsn_code = serializers.CharField(read_only=True)
     gst_rate = serializers.DecimalField(max_digits=5, decimal_places=2, read_only=True)
     is_tax_verified = serializers.BooleanField(read_only=True)
-    price_before_gst = serializers.DecimalField(source='price', max_digits=10, decimal_places=2, read_only=True)
+    price_before_gst = serializers.DecimalField(source='price', max_digits=18, decimal_places=3, read_only=True)
     gst_amount = serializers.SerializerMethodField(read_only=True)
     total_price = serializers.SerializerMethodField(read_only=True)
     tax_breakdown = serializers.SerializerMethodField(read_only=True)
@@ -1034,14 +1283,17 @@ class CataloguePartOfferSerializer(serializers.ModelSerializer):
             'created_at',
         ]
 
-    def get_gst_amount(self, obj) -> Decimal:
-        return obj.gst_amount
-
-    def get_total_price(self, obj) -> Decimal:
-        return obj.total_price
-
-    def get_tax_breakdown(self, obj) -> dict:
-        return obj.tax_breakdown
+    def to_representation(self, instance):
+        ret = super().to_representation(instance)
+        presentment_country = self.context.get('presentment_country')
+        if presentment_country:
+            from apps.marketplace.pricing import calculate_part_presentment_summary
+            ret['presentment'] = calculate_part_presentment_summary(
+                instance,
+                presentment_country,
+                base_tax_breakdown=ret.get('tax_breakdown'),
+            )
+        return ret
 
     def get_availability(self, obj) -> str:
         if obj.stock_quantity == 0:
@@ -1054,8 +1306,9 @@ class CataloguePartOfferSerializer(serializers.ModelSerializer):
         return obj.stock_quantity > 0 and self.get_availability(obj) != 'OUT_OF_STOCK'
 
 
-class PriceChangeSerializer(serializers.ModelSerializer):
+class PriceChangeSerializer(CurrencySerializerDecimalMixin, serializers.ModelSerializer):
     """Serializer for immutable price modification audit trail."""
+    currency_decimal_fields = ('old_price', 'new_price', 'old_compare_at_price', 'new_compare_at_price')
     actor_name = serializers.CharField(source='actor.full_name', read_only=True, allow_null=True)
 
     class Meta:
@@ -1243,7 +1496,18 @@ VALID_ORDER_STATUS_TRANSITIONS = {
 }
 
 
-class OrderItemSerializer(serializers.ModelSerializer):
+class OrderItemSerializer(CurrencySerializerDecimalMixin, serializers.ModelSerializer):
+    currency_decimal_fields = (
+        'unit_price',
+        'taxable_amount',
+        'cgst_amount',
+        'sgst_amount',
+        'igst_amount',
+        'tax_amount',
+        'total_amount',
+        'retail_unit_price',
+        'discount_amount',
+    )
     seller_name = serializers.SerializerMethodField()
     seller_id = serializers.SerializerMethodField()
     listing_id = serializers.UUIDField(source='listing.id', read_only=True, allow_null=True)
@@ -1385,7 +1649,16 @@ class ShipmentSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
-class OrderSerializer(serializers.ModelSerializer):
+class OrderSerializer(CurrencySerializerDecimalMixin, serializers.ModelSerializer):
+    currency_decimal_fields = (
+        'subtotal_taxable_amount',
+        'cgst_amount',
+        'sgst_amount',
+        'igst_amount',
+        'total_tax_amount',
+        'total_amount',
+        'total_discount_amount',
+    )
     items = OrderItemSerializer(many=True, read_only=True)
     shipments = serializers.SerializerMethodField()
     return_requests = serializers.SerializerMethodField()
@@ -1705,8 +1978,8 @@ class CheckoutPayloadSerializer(serializers.Serializer):
     shipping_postal_code = serializers.CharField(max_length=20, required=False, allow_blank=True, default='')
     shipping_country = serializers.CharField(max_length=100, required=False, allow_blank=True, default='')
     expected_total_amount = serializers.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         required=False,
         allow_null=True,
         default=None,
@@ -1727,7 +2000,7 @@ class PaymentVerifyPayloadSerializer(serializers.Serializer):
     session_id = serializers.CharField(required=False, allow_blank=True, default='')
     checkout_session_id = serializers.CharField(required=False, allow_blank=True, default='')
     client_secret = serializers.CharField(required=False, allow_blank=True, default='')
-    amount = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True)
+    amount = serializers.DecimalField(max_digits=18, decimal_places=3, required=False, allow_null=True)
     currency = serializers.CharField(max_length=10, required=False, allow_blank=True, default='')
 
     def validate(self, attrs):
@@ -2010,6 +2283,8 @@ class TrackingEventCreatePayloadSerializer(serializers.Serializer):
 class ReturnRequestSerializer(serializers.ModelSerializer):
     order_id = serializers.UUIDField(source='order.id', read_only=True)
     order_number = serializers.CharField(source='order.order_number', read_only=True)
+    currency = serializers.CharField(source='order.currency', read_only=True, default='')
+    order_currency = serializers.CharField(source='order.currency', read_only=True, default='')
     order_item_id = serializers.UUIDField(source='order_item.id', read_only=True, allow_null=True)
     item_title = serializers.CharField(source='order_item.title', read_only=True, default='')
     item_brand = serializers.CharField(source='order_item.brand', read_only=True, default='')
@@ -2024,6 +2299,8 @@ class ReturnRequestSerializer(serializers.ModelSerializer):
             'request_number',
             'order_id',
             'order_number',
+            'currency',
+            'order_currency',
             'order_item_id',
             'item_title',
             'item_brand',
@@ -2083,7 +2360,8 @@ class ReturnRequestReviewPayloadSerializer(serializers.Serializer):
         return attrs
 
 
-class RefundSerializer(serializers.ModelSerializer):
+class RefundSerializer(CurrencySerializerDecimalMixin, serializers.ModelSerializer):
+    currency_decimal_fields = ('amount',)
     order_id = serializers.UUIDField(source='order.id', read_only=True)
     order_number = serializers.CharField(source='order.order_number', read_only=True)
     return_request_id = serializers.UUIDField(source='return_request.id', read_only=True, allow_null=True)
@@ -2126,7 +2404,7 @@ class RefundSerializer(serializers.ModelSerializer):
 
 
 class RefundCreatePayloadSerializer(serializers.Serializer):
-    amount = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal('0.01'))
+    amount = serializers.DecimalField(max_digits=18, decimal_places=3, min_value=Decimal('0.001'))
     reason = serializers.CharField(required=True, min_length=3)
     refund_method = serializers.ChoiceField(
         choices=RefundMethodChoices.choices,
@@ -2141,7 +2419,7 @@ class RefundCreatePayloadSerializer(serializers.Serializer):
 
 
 class SellerRecordRefundPayloadSerializer(serializers.Serializer):
-    amount = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal('0.01'))
+    amount = serializers.DecimalField(max_digits=18, decimal_places=3, min_value=Decimal('0.001'))
     transaction_reference = serializers.CharField(required=True, min_length=3, max_length=255)
     reason = serializers.CharField(required=False, allow_blank=True, default='')
     refund_method = serializers.ChoiceField(
@@ -2155,7 +2433,7 @@ class SellerRecordRefundPayloadSerializer(serializers.Serializer):
 
 
 class SellerRequestPlatformRefundPayloadSerializer(serializers.Serializer):
-    amount = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal('0.01'))
+    amount = serializers.DecimalField(max_digits=18, decimal_places=3, min_value=Decimal('0.001'))
     reason = serializers.CharField(required=True, min_length=3)
     return_request_id = serializers.UUIDField(required=False, allow_null=True, default=None)
     notes = serializers.CharField(required=False, allow_blank=True, default='')
@@ -2274,11 +2552,11 @@ class ProductReviewSerializer(serializers.ModelSerializer):
     listing_name = serializers.CharField(source='listing.name', read_only=True)
     listing_image_url = serializers.CharField(source='listing.primary_image_url', read_only=True)
     buyer_id = serializers.UUIDField(source='buyer.id', read_only=True)
-    buyer_name = serializers.CharField(source='buyer.full_name', read_only=True)
+    buyer_name = serializers.SerializerMethodField()
     seller_id = serializers.UUIDField(source='seller.id', read_only=True)
-    seller_name = serializers.CharField(source='seller.full_name', read_only=True)
+    seller_name = serializers.SerializerMethodField()
     organisation_name = serializers.CharField(source='organisation.name', read_only=True, allow_null=True)
-    seller_replied_by_name = serializers.CharField(source='seller_replied_by.full_name', read_only=True, allow_null=True)
+    seller_replied_by_name = serializers.SerializerMethodField()
     has_seller_reply = serializers.SerializerMethodField()
 
     class Meta:
@@ -2314,6 +2592,26 @@ class ProductReviewSerializer(serializers.ModelSerializer):
     def get_has_seller_reply(self, obj) -> bool:
         return bool(obj.seller_reply and obj.seller_reply.strip())
 
+    def get_buyer_name(self, obj) -> str:
+        from common.privacy import safe_public_display_name
+        return safe_public_display_name(getattr(obj, 'buyer', None), fallback="Verified Buyer")
+
+    def get_seller_name(self, obj) -> str:
+        from common.privacy import safe_public_display_name
+        org = getattr(obj, 'organisation', None)
+        if org and org.name:
+            return org.name
+        return safe_public_display_name(getattr(obj, 'seller', None), fallback="Registered Seller")
+
+    def get_seller_replied_by_name(self, obj):
+        from common.privacy import safe_public_display_name
+        replied_by = getattr(obj, 'seller_replied_by', None)
+        if not replied_by:
+            return None
+        org = getattr(obj, 'organisation', None)
+        fallback = org.name if (org and org.name) else "Seller Team"
+        return safe_public_display_name(replied_by, fallback=fallback)
+
 
 class ProductReviewCreatePayloadSerializer(serializers.Serializer):
     order_id = serializers.CharField(required=False, allow_blank=True, default='')
@@ -2335,11 +2633,31 @@ class SellerReviewSerializer(serializers.ModelSerializer):
     order_id = serializers.UUIDField(source='order.id', read_only=True)
     order_number = serializers.CharField(source='order.order_number', read_only=True)
     buyer_id = serializers.UUIDField(source='buyer.id', read_only=True)
-    buyer_name = serializers.CharField(source='buyer.full_name', read_only=True)
+    buyer_name = serializers.SerializerMethodField()
     seller_id = serializers.UUIDField(source='seller.id', read_only=True)
-    seller_name = serializers.CharField(source='seller.full_name', read_only=True)
+    seller_name = serializers.SerializerMethodField()
     organisation_name = serializers.CharField(source='organisation.name', read_only=True, allow_null=True)
-    seller_replied_by_name = serializers.CharField(source='seller_replied_by.full_name', read_only=True, allow_null=True)
+    seller_replied_by_name = serializers.SerializerMethodField()
+
+    def get_buyer_name(self, obj) -> str:
+        from common.privacy import safe_public_display_name
+        return safe_public_display_name(getattr(obj, 'buyer', None), fallback="Verified Buyer")
+
+    def get_seller_name(self, obj) -> str:
+        from common.privacy import safe_public_display_name
+        org = getattr(obj, 'organisation', None)
+        if org and org.name:
+            return org.name
+        return safe_public_display_name(getattr(obj, 'seller', None), fallback="Registered Seller")
+
+    def get_seller_replied_by_name(self, obj):
+        from common.privacy import safe_public_display_name
+        replied_by = getattr(obj, 'seller_replied_by', None)
+        if not replied_by:
+            return None
+        org = getattr(obj, 'organisation', None)
+        fallback = org.name if (org and org.name) else "Seller Team"
+        return safe_public_display_name(replied_by, fallback=fallback)
 
     class Meta:
         model = SellerReview
@@ -2534,18 +2852,20 @@ class VehiclePurchaseOfferSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
     def get_order_id(self, obj) -> str | None:
-        if hasattr(obj, 'order') and obj.order:
-            return str(obj.order.id)
+        linked_order = getattr(obj, 'vehicle_order', None) or getattr(obj, 'order', None)
+        if linked_order:
+            return str(linked_order.id)
         return None
 
     def get_order_number(self, obj) -> str | None:
-        if hasattr(obj, 'order') and obj.order:
-            return obj.order.order_number
+        linked_order = getattr(obj, 'vehicle_order', None) or getattr(obj, 'order', None)
+        if linked_order:
+            return linked_order.order_number
         return None
 
 
 class VehicleOfferSubmitSerializer(serializers.Serializer):
-    offered_price = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.01"))
+    offered_price = serializers.DecimalField(max_digits=18, decimal_places=3, min_value=Decimal("0.001"))
     handover_preference = serializers.ChoiceField(
         choices=VehicleHandoverTypeChoices.choices,
         default=VehicleHandoverTypeChoices.COLLECTION,
@@ -2554,7 +2874,7 @@ class VehicleOfferSubmitSerializer(serializers.Serializer):
 
 
 class VehicleOfferCounterSerializer(serializers.Serializer):
-    counter_price = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.01"))
+    counter_price = serializers.DecimalField(max_digits=18, decimal_places=3, min_value=Decimal("0.001"))
     handover_preference = serializers.ChoiceField(
         choices=VehicleHandoverTypeChoices.choices,
         required=False,
@@ -2619,7 +2939,7 @@ class VehiclePaymentReportSerializer(serializers.ModelSerializer):
 
 
 class VehiclePaymentReportSubmitSerializer(serializers.Serializer):
-    amount_paid = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.01"))
+    amount_paid = serializers.DecimalField(max_digits=18, decimal_places=3, min_value=Decimal("0.001"))
     currency = serializers.CharField(max_length=10)
     payment_reference = serializers.CharField(max_length=100, min_length=3)
     paid_at = serializers.DateTimeField()
@@ -3173,13 +3493,38 @@ class AdvertisingCampaignSerializer(serializers.ModelSerializer):
         return obj.sponsored_listings.count()
 
     def get_target_country(self, obj) -> str:
+        from platform_core.regional.specs import resolve_currency_to_default_country
+        from platform_core.regional.validators import normalize_country_code
+
         if obj.organisation and getattr(obj.organisation, 'country', None):
-            return obj.organisation.country
-        return 'IN' if obj.currency == 'INR' else 'GB'
+            norm = normalize_country_code(obj.organisation.country)
+            if norm:
+                return norm
+        resolved = resolve_currency_to_default_country(obj.currency)
+        return resolved or ''
+
+    def _get_campaign_tax_meta(self, obj) -> tuple[Decimal, str, str]:
+        country = self.get_target_country(obj)
+        if country == 'IN':
+            return Decimal('18.00'), 'Indian GST', '998365'
+        if country == 'GB':
+            return Decimal('20.00'), 'UK VAT', ''
+        if country:
+            from apps.marketplace.advertising_pricing import (
+                _resolve_advertising_tax_config,
+                get_advertising_country_readiness,
+            )
+
+            readiness = get_advertising_country_readiness(country)
+            if readiness.get('tax_configured') and readiness.get('tax_ready'):
+                cfg = _resolve_advertising_tax_config(country, obj.currency)
+                return Decimal(str(cfg['rate_percent'])), str(cfg['tax_name']), ''
+        return Decimal('0.00'), 'UNCONFIGURED', ''
 
     def get_net_amount_minor(self, obj) -> int:
-        country = self.get_target_country(obj)
-        rate = Decimal('18.00') if country == 'IN' else Decimal('20.00')
+        rate, _, _ = self._get_campaign_tax_meta(obj)
+        if rate <= Decimal('0.00'):
+            return int(obj.total_budget_minor)
         net = (Decimal(obj.total_budget_minor) / (Decimal('1.00') + (rate / Decimal('100.00')))).quantize(Decimal('1'))
         return int(net)
 
@@ -3187,16 +3532,16 @@ class AdvertisingCampaignSerializer(serializers.ModelSerializer):
         return max(0, obj.total_budget_minor - self.get_net_amount_minor(obj))
 
     def get_tax_rate_percent(self, obj) -> float:
-        country = self.get_target_country(obj)
-        return 18.0 if country == 'IN' else 20.0
+        rate, _, _ = self._get_campaign_tax_meta(obj)
+        return float(rate)
 
     def get_tax_regime(self, obj) -> str:
-        country = self.get_target_country(obj)
-        return 'Indian GST' if country == 'IN' else 'UK VAT'
+        _, regime, _ = self._get_campaign_tax_meta(obj)
+        return regime
 
     def get_sac_code(self, obj) -> str:
-        country = self.get_target_country(obj)
-        return '998365' if country == 'IN' else ''
+        _, _, sac = self._get_campaign_tax_meta(obj)
+        return sac
 
     def get_rejected_at(self, obj):
         return obj.updated_at if obj.status == CampaignStatusChoices.REJECTED else None
@@ -3207,8 +3552,8 @@ class AdvertisingCampaignCreateSerializer(serializers.Serializer):
     title = serializers.CharField(max_length=200, required=True)
     description = serializers.CharField(required=False, allow_blank=True, default='')
     campaign_type = serializers.ChoiceField(choices=CampaignTypeChoices.choices, required=True)
-    target_country = serializers.ChoiceField(choices=[('GB', 'United Kingdom'), ('IN', 'India')], required=True)
-    currency = serializers.ChoiceField(choices=[('GBP', 'GBP'), ('INR', 'INR')], required=True)
+    target_country = serializers.CharField(max_length=100, required=True)
+    currency = serializers.CharField(max_length=10, required=True)
     package_code = serializers.ChoiceField(
         choices=['7_DAYS', '14_DAYS', '30_DAYS', 'CUSTOM'],
         default='7_DAYS',
@@ -3228,15 +3573,42 @@ class AdvertisingCampaignCreateSerializer(serializers.Serializer):
     )
 
     def validate(self, attrs):
+        from apps.marketplace.advertising_pricing import get_advertising_country_readiness
+        from platform_core.regional.specs import get_global_country_config
+
         user = self.context['request'].user
-        country = normalize_advertising_country(attrs['target_country'])
+        try:
+            country = normalize_advertising_country(attrs['target_country'])
+        except ValueError as exc:
+            raise serializers.ValidationError({"target_country": str(exc)})
         attrs['target_country'] = country
         currency = attrs['currency'].strip().upper()
+        attrs['currency'] = currency
 
-        if country == 'GB' and currency != 'GBP':
-            raise serializers.ValidationError({"currency": "Campaigns targeting United Kingdom (GB) must use GBP currency."})
-        elif country == 'IN' and currency != 'INR':
-            raise serializers.ValidationError({"currency": "Campaigns targeting India (IN) must use INR currency."})
+        spec = get_global_country_config(country)
+        if not spec or currency != spec.default_currency.value:
+            expected = spec.default_currency.value if spec else 'valid ISO currency'
+            raise serializers.ValidationError(
+                {"currency": f"Campaigns targeting {spec.name if spec else country} ({country}) must use {expected} currency."}
+            )
+
+        adv_readiness = get_advertising_country_readiness(country)
+        if not adv_readiness.get('advertising_ready'):
+            reasons = adv_readiness.get('blocking_reasons') or [
+                f"Advertising is not currently enabled for country '{country}'."
+            ]
+            raise serializers.ValidationError({"target_country": reasons[0]})
+
+        org = attrs.get('organisation')
+        if org and getattr(org, 'country', None):
+            try:
+                org_country = normalize_advertising_country(org.country)
+            except ValueError as exc:
+                raise serializers.ValidationError({"organisation": str(exc)})
+            if org_country != country:
+                raise serializers.ValidationError(
+                    {"target_country": f"Campaign target country '{country}' must match organisation country '{org_country}'."}
+                )
 
         package_code = attrs.get('package_code', 'CUSTOM')
         pkg_alias_map = {
@@ -3340,15 +3712,19 @@ class AdvertisingCampaignUpdateSerializer(serializers.Serializer):
 
 class CampaignPricingQuoteRequestSerializer(serializers.Serializer):
     """Dynamic pricing calculator request serializer."""
-    currency = serializers.ChoiceField(choices=['GBP', 'INR'], required=True)
+    currency = serializers.CharField(max_length=10, required=True)
     duration_days = serializers.IntegerField(min_value=3, max_value=90, required=False)
     package_code = serializers.ChoiceField(choices=['7_DAYS', '14_DAYS', '30_DAYS', 'CUSTOM'], default='7_DAYS')
     target_country = serializers.CharField(required=False, allow_blank=True, default='')
 
     def validate(self, attrs):
         currency = attrs['currency'].strip().upper()
-        country = attrs.get('target_country') or ('GB' if currency == 'GBP' else 'IN')
-        attrs['target_country'] = normalize_advertising_country(country)
+        attrs['currency'] = currency
+        try:
+            country = normalize_advertising_country(attrs.get('target_country'), currency)
+        except ValueError as exc:
+            raise serializers.ValidationError({"target_country": str(exc)})
+        attrs['target_country'] = country
 
         package_code = attrs.get('package_code', 'CUSTOM')
         pkg_alias_map = {

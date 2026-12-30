@@ -7,6 +7,16 @@ import {
   CampaignAnalytics,
   CampaignStatus,
 } from "@/lib/api/client";
+import {
+  formatSellerMinorAmount,
+  groupAdvertisingTotalsByCurrency,
+  resolveSellerRegionContext,
+} from "@/lib/seller-currency";
+import {
+  isValidStripeCheckoutUrl,
+  resolvePaymentProvider,
+} from "@/lib/payment-helpers";
+import { useAuth } from "@/lib/prototype-auth/auth-context";
 import CreateCampaignModal from "./CreateCampaignModal";
 import {
   Megaphone,
@@ -84,6 +94,11 @@ export default function SellerAdvertisingView({
 }: {
   initialCampaignId?: string;
 } = {}) {
+  const { user } = useAuth();
+  const sellerRegion = resolveSellerRegionContext({
+    organisations: user?.organisations,
+    userCountry: user?.jurisdiction,
+  });
   const [campaigns, setCampaigns] = useState<AdvertisingCampaign[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -112,6 +127,8 @@ export default function SellerAdvertisingView({
   const [confirmingPayment, setConfirmingPayment] = useState(false);
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [paymentSuccessMsg, setPaymentSuccessMsg] = useState<string | null>(null);
+  const processedStripeSessionsRef = useRef<Set<string>>(new Set());
+  const paymentLockRef = useRef<boolean>(false);
 
   const fetchCampaigns = useCallback(async () => {
     setLoading(true);
@@ -141,6 +158,84 @@ export default function SellerAdvertisingView({
   }, [fetchCampaigns]);
 
   useEffect(() => {
+    if (typeof window === "undefined") return;
+    const searchParams = new URLSearchParams(window.location.search);
+    const stripeCheckout = searchParams.get("stripe_checkout");
+    const sessionId = searchParams.get("session_id");
+    const campaignId = searchParams.get("campaign_id") || searchParams.get("order_id");
+    const paymentIntentId = searchParams.get("payment_intent") || searchParams.get("payment_intent_id");
+
+    if (!stripeCheckout) return;
+
+    const cleanAdStripeUrl = () => {
+      const currentUrl = new URL(window.location.href);
+      currentUrl.searchParams.delete("stripe_checkout");
+      currentUrl.searchParams.delete("session_id");
+      currentUrl.searchParams.delete("campaign_id");
+      currentUrl.searchParams.delete("order_id");
+      currentUrl.searchParams.delete("payment_intent");
+      currentUrl.searchParams.delete("payment_intent_id");
+      if (!currentUrl.searchParams.has("tab")) {
+        currentUrl.searchParams.set("tab", "seller_advertising");
+      }
+      window.history.replaceState({}, document.title, currentUrl.pathname + currentUrl.search + currentUrl.hash);
+    };
+
+    if (stripeCheckout === "cancelled") {
+      cleanAdStripeUrl();
+      queueMicrotask(() => {
+        if (campaignId) setFocusedCampaignId(campaignId);
+        setErrorMsg("Stripe advertising payment was cancelled. You can retry Pay & Activate below whenever ready.");
+      });
+      return;
+    }
+
+    if (stripeCheckout === "true") {
+      if (!sessionId || !sessionId.trim() || !campaignId) {
+        cleanAdStripeUrl();
+        queueMicrotask(() => {
+          setErrorMsg(
+            "Stripe checkout returned without a valid session or campaign identifier. Please retry payment from your campaign row."
+          );
+        });
+        return;
+      }
+
+      const dedupeKey = `${campaignId}_${sessionId}`;
+      if (processedStripeSessionsRef.current.has(dedupeKey)) {
+        return;
+      }
+      processedStripeSessionsRef.current.add(dedupeKey);
+      cleanAdStripeUrl();
+
+      const verifyPayload: Record<string, unknown> = { session_id: sessionId };
+      if (paymentIntentId) {
+        verifyPayload.payment_intent_id = paymentIntentId;
+      }
+
+      api.marketplace
+        .confirmAdvertisingPayment(campaignId, verifyPayload)
+        .then(async (res) => {
+          setFocusedCampaignId(campaignId);
+          setPaymentSuccessMsg(
+            `Payment confirmed for "${res.campaign.title}". Campaign status is now ${res.campaign.status_display || res.campaign.status}!`
+          );
+          await fetchCampaigns();
+        })
+        .catch((err: unknown) => {
+          const msg =
+            err instanceof Error
+              ? err.message
+              : typeof err === "object" && err !== null && "detail" in err
+                ? String((err as { detail: unknown }).detail)
+                : "Failed to verify Stripe campaign payment.";
+          setErrorMsg(msg);
+          void fetchCampaigns();
+        });
+    }
+  }, [fetchCampaigns]);
+
+  useEffect(() => {
     if (!initialCampaignId || lastHandledCampaignIdRef.current === initialCampaignId) return;
     queueMicrotask(() => {
       if (statusFilter !== "ALL") setStatusFilter("ALL");
@@ -156,13 +251,10 @@ export default function SellerAdvertisingView({
   }, [initialCampaignId, campaigns, loading, statusFilter, typeFilter]);
 
   // Aggregate Metrics
-  const totalSpendMinor = campaigns.reduce((acc, c) => acc + (c.spent_amount_minor || 0), 0);
-  const totalBudgetMinor = campaigns.reduce((acc, c) => acc + (c.total_budget_minor || 0), 0);
   const activeCount = campaigns.filter((c) => c.status === "ACTIVE").length;
   const totalImpressions = campaigns.reduce((acc, c) => acc + (c.total_impressions || 0), 0);
   const totalClicks = campaigns.reduce((acc, c) => acc + (c.total_clicks || 0), 0);
   const overallCtr = totalImpressions > 0 ? ((totalClicks / totalImpressions) * 100).toFixed(2) : "0.00";
-  const remainingBudgetMinor = Math.max(0, totalBudgetMinor - totalSpendMinor);
 
   // Action Handlers
   const handleOpenAnalytics = async (campaignId: string) => {
@@ -219,10 +311,9 @@ export default function SellerAdvertisingView({
       setCampaignToCancel(null);
       setCancelReason("");
       alert(
-        `Campaign cancelled. ${
-          res.refund_amount_minor > 0
-            ? `A pro-rata refund of ${(res.refund_amount_minor / 100).toFixed(2)} ${campaignToCancel.currency} has been processed.`
-            : "No remaining unserved days for refund."
+        `Campaign cancelled. ${res.refund_amount_minor > 0
+          ? `A pro-rata refund of ${formatSellerMinorAmount(res.refund_amount_minor, campaignToCancel.currency)} has been processed.`
+          : "No remaining unserved days for refund."
         }`
       );
       await fetchCampaigns();
@@ -235,138 +326,161 @@ export default function SellerAdvertisingView({
   };
 
   const handleInitiatePayment = async (campaign: AdvertisingCampaign) => {
+    if (payingCampaignId || paymentLockRef.current) return;
+    paymentLockRef.current = true;
     setPayingCampaignId(campaign.id);
     setPaymentError(null);
+    setErrorMsg(null);
     try {
-      const returnUrl = typeof window !== "undefined" ? window.location.href : "";
-      const session = await api.marketplace.getAdvertisingPaymentSession(campaign.id, returnUrl, returnUrl);
-
-      if (session.session_data?.checkout_url) {
-        window.location.assign(session.session_data.checkout_url);
-      } else {
-        setActivePaymentSession({
-          campaign,
-          provider: session.provider || (campaign.currency === "INR" ? "RAZORPAY" : "STRIPE"),
-          currency: campaign.currency || "GBP",
-          amount_minor: session.amount_minor || campaign.total_budget_minor,
-          session_data: session.session_data || {},
-          is_resumed: campaign.status === "PAYMENT_PENDING",
-        });
+      const origin = typeof window !== "undefined" ? window.location.origin : "";
+      const returnUrl = origin
+        ? `${origin}/platform?tab=seller_advertising&stripe_checkout=true&campaign_id=${encodeURIComponent(campaign.id)}`
+        : "";
+      const cancelUrl = origin
+        ? `${origin}/platform?tab=seller_advertising&stripe_checkout=cancelled&campaign_id=${encodeURIComponent(campaign.id)}`
+        : "";
+      const session = await api.marketplace.getAdvertisingPaymentSession(campaign.id, returnUrl, cancelUrl);
+      const resolvedCurrency = String(campaign.currency || session.currency || "").trim().toUpperCase();
+      const { provider, error: providerError } = resolvePaymentProvider(
+        session.provider,
+        resolvedCurrency
+      );
+      if (!provider || !resolvedCurrency) {
+        setErrorMsg(
+          providerError ||
+          "Unable to resolve payment gateway for this campaign. Unsupported or missing currency."
+        );
+        return;
       }
+
+      if (provider === "STRIPE") {
+        const rawCheckoutUrl = session.session_data?.checkout_url;
+        if (isValidStripeCheckoutUrl(rawCheckoutUrl)) {
+          window.location.assign(String(rawCheckoutUrl).trim());
+          return;
+        }
+        setErrorMsg("Unable to launch Stripe Checkout: payment gateway did not return a valid hosted checkout URL.");
+        return;
+      }
+
+      setActivePaymentSession({
+        campaign,
+        provider,
+        currency: resolvedCurrency,
+        amount_minor: session.amount_minor || campaign.total_budget_minor,
+        session_data: session.session_data || {},
+        is_resumed: campaign.status === "PAYMENT_PENDING",
+      });
     } catch (err: unknown) {
       console.error("Payment error", err);
       const msg = err instanceof Error ? err.message : (typeof err === "object" && err !== null && "detail" in err ? String((err as { detail: unknown }).detail) : "Unable to initiate payment session.");
-      alert(msg);
+      setErrorMsg(msg);
     } finally {
+      paymentLockRef.current = false;
       setPayingCampaignId(null);
     }
   };
 
   const handleConfirmPayment = async () => {
-    if (!activePaymentSession) return;
+    if (!activePaymentSession || confirmingPayment) return;
     setConfirmingPayment(true);
     setPaymentError(null);
     try {
-      const { campaign, session_data, currency } = activePaymentSession;
+      const { campaign, session_data, currency, provider } = activePaymentSession;
 
-      if (currency.toUpperCase() === "INR") {
-        const loaded = await loadRazorpayScript();
-        const RazorpayClass = (window as unknown as {
-          Razorpay?: new (opts: unknown) => {
-            open: () => void;
-            on: (evt: string, cb: (resp: unknown) => void) => void;
-          };
-        }).Razorpay;
+      if (provider === "STRIPE") {
+        // Never allow client-side client_secret confirmation bypass for Stripe; redirect via Hosted Checkout only.
+        setConfirmingPayment(false);
+        setActivePaymentSession(null);
+        await handleInitiatePayment(campaign);
+        return;
+      }
 
-        if (!loaded || !RazorpayClass) {
-          setPaymentError("Unable to load Razorpay Checkout SDK. Please check your network connection and retry.");
-          setConfirmingPayment(false);
-          return;
-        }
-
-        const razorpayKey =
-          session_data.key_id ||
-          process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID ||
-          "rzp_test_placeholder_key";
-        const razorpayOrderId =
-          session_data.order_id || session_data.provider_order_id || "";
-
-        const options = {
-          key: razorpayKey,
-          amount: activePaymentSession.amount_minor,
-          currency: "INR",
-          name: "DriverXtra Platform",
-          description: `Sponsored Campaign: ${campaign.title}`,
-          order_id: razorpayOrderId,
-          prefill: {
-            name: campaign.seller_name || "",
-            email: campaign.seller_email || "",
-          },
-          theme: {
-            color: "#f59e0b",
-          },
-          modal: {
-            confirm_close: true,
-            ondismiss: function () {
-              setConfirmingPayment(false);
-            },
-          },
-          handler: async function (response: {
-            razorpay_payment_id: string;
-            razorpay_order_id: string;
-            razorpay_signature: string;
-          }) {
-            setConfirmingPayment(true);
-            setPaymentError(null);
-            try {
-              const res = await api.marketplace.confirmAdvertisingPayment(campaign.id, {
-                razorpay_payment_id: response.razorpay_payment_id,
-                razorpay_order_id: response.razorpay_order_id,
-                razorpay_signature: response.razorpay_signature,
-              });
-              setPaymentSuccessMsg(`Payment confirmed for "${campaign.title}". Campaign status is now ${res.campaign.status_display || res.campaign.status}!`);
-              await fetchCampaigns();
-              setTimeout(() => {
-                setActivePaymentSession(null);
-                setConfirmingPayment(false);
-              }, 1200);
-            } catch (err: unknown) {
-              console.error("Confirmation error", err);
-              const msg = err instanceof Error ? err.message : (typeof err === "object" && err !== null && "detail" in err ? String((err as { detail: unknown }).detail) : "Payment verification failed.");
-              setPaymentError(msg);
-              setConfirmingPayment(false);
-            }
-          },
-        };
-
-        const rzp = new RazorpayClass(options);
-        rzp.on("payment.failed", function (resp: unknown) {
-          setConfirmingPayment(false);
-          const desc =
-            (resp as { error?: { description?: string } })?.error?.description ||
-            "Payment was declined or failed.";
-          setPaymentError(desc);
-        });
-        rzp.open();
+      if (provider !== "RAZORPAY") {
+        setPaymentError(`Unsupported payment gateway '${provider}'.`);
         setConfirmingPayment(false);
         return;
       }
 
-      let payload: Record<string, unknown> = {};
-      if (currency.toUpperCase() === "GBP") {
-        payload = {
-          payment_intent_id: session_data.provider_order_id,
-          client_secret: session_data.client_secret,
+      const loaded = await loadRazorpayScript();
+      const RazorpayClass = (window as unknown as {
+        Razorpay?: new (opts: unknown) => {
+          open: () => void;
+          on: (evt: string, cb: (resp: unknown) => void) => void;
         };
+      }).Razorpay;
+
+      if (!loaded || !RazorpayClass) {
+        setPaymentError("Unable to load Razorpay Checkout SDK. Please check your network connection and retry.");
+        setConfirmingPayment(false);
+        return;
       }
 
-      const res = await api.marketplace.confirmAdvertisingPayment(campaign.id, payload);
-      setPaymentSuccessMsg(`Payment confirmed for "${campaign.title}". Campaign status is now ${res.campaign.status_display || res.campaign.status}!`);
-      await fetchCampaigns();
-      setTimeout(() => {
-        setActivePaymentSession(null);
+      const razorpayKey =
+        session_data.key_id ||
+        process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID ||
+        "rzp_test_placeholder_key";
+      const razorpayOrderId =
+        session_data.order_id || session_data.provider_order_id || "";
+
+      const options = {
+        key: razorpayKey,
+        amount: activePaymentSession.amount_minor,
+        currency,
+        name: "DriverXtra Platform",
+        description: `Sponsored Campaign: ${campaign.title}`,
+        order_id: razorpayOrderId,
+        prefill: {
+          name: campaign.seller_name || "",
+          email: campaign.seller_email || "",
+        },
+        theme: {
+          color: "#f59e0b",
+        },
+        modal: {
+          confirm_close: true,
+          ondismiss: function () {
+            setConfirmingPayment(false);
+          },
+        },
+        handler: async function (response: {
+          razorpay_payment_id: string;
+          razorpay_order_id: string;
+          razorpay_signature: string;
+        }) {
+          setConfirmingPayment(true);
+          setPaymentError(null);
+          try {
+            const res = await api.marketplace.confirmAdvertisingPayment(campaign.id, {
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_order_id: response.razorpay_order_id,
+              razorpay_signature: response.razorpay_signature,
+            });
+            setPaymentSuccessMsg(`Payment confirmed for "${campaign.title}". Campaign status is now ${res.campaign.status_display || res.campaign.status}!`);
+            await fetchCampaigns();
+            setTimeout(() => {
+              setActivePaymentSession(null);
+              setConfirmingPayment(false);
+            }, 1200);
+          } catch (err: unknown) {
+            console.error("Confirmation error", err);
+            const msg = err instanceof Error ? err.message : (typeof err === "object" && err !== null && "detail" in err ? String((err as { detail: unknown }).detail) : "Payment verification failed.");
+            setPaymentError(msg);
+            setConfirmingPayment(false);
+          }
+        },
+      };
+
+      const rzp = new RazorpayClass(options);
+      rzp.on("payment.failed", function (resp: unknown) {
         setConfirmingPayment(false);
-      }, 1200);
+        const desc =
+          (resp as { error?: { description?: string } })?.error?.description ||
+          "Payment was declined or failed.";
+        setPaymentError(desc);
+      });
+      rzp.open();
+      setConfirmingPayment(false);
     } catch (err: unknown) {
       console.error("Confirmation error", err);
       const msg = err instanceof Error ? err.message : (typeof err === "object" && err !== null && "detail" in err ? String((err as { detail: unknown }).detail) : "Payment verification failed.");
@@ -518,7 +632,9 @@ export default function SellerAdvertisingView({
           </div>
           <div className="mt-2">
             <span className="text-lg sm:text-xl font-bold text-white block truncate">
-              £ {(totalSpendMinor / 100).toFixed(2)}
+              {groupAdvertisingTotalsByCurrency(
+                campaigns.map((c) => ({ currency: c.currency, amountMinor: c.spent_amount_minor || 0 }))
+              ).summaryText}
             </span>
             <span className="text-[10px] text-slate-500 block truncate">Across all campaigns</span>
           </div>
@@ -575,7 +691,12 @@ export default function SellerAdvertisingView({
           </div>
           <div className="mt-2">
             <span className="text-lg sm:text-xl font-bold text-white block truncate">
-              £ {(remainingBudgetMinor / 100).toFixed(2)}
+              {groupAdvertisingTotalsByCurrency(
+                campaigns.map((c) => ({
+                  currency: c.currency,
+                  amountMinor: Math.max(0, (c.total_budget_minor || 0) - (c.spent_amount_minor || 0)),
+                }))
+              ).summaryText}
             </span>
             <span className="text-[10px] text-slate-500 block truncate">Committed unspent</span>
           </div>
@@ -599,11 +720,10 @@ export default function SellerAdvertisingView({
             <button
               key={st.id}
               onClick={() => setStatusFilter(st.id)}
-              className={`px-3 py-1.5 rounded-lg font-semibold transition shrink-0 ${
-                statusFilter === st.id
-                  ? "bg-amber-400 text-slate-950 shadow"
-                  : "bg-slate-950 text-slate-400 hover:text-white border border-slate-800"
-              }`}
+              className={`px-3 py-1.5 rounded-lg font-semibold transition shrink-0 ${statusFilter === st.id
+                ? "bg-amber-400 text-slate-950 shadow"
+                : "bg-slate-950 text-slate-400 hover:text-white border border-slate-800"
+                }`}
             >
               {st.label}
             </button>
@@ -616,11 +736,10 @@ export default function SellerAdvertisingView({
             <button
               key={tp}
               onClick={() => setTypeFilter(tp)}
-              className={`px-3 py-1.5 rounded-lg font-semibold transition shrink-0 ${
-                typeFilter === tp
-                  ? "bg-slate-800 text-amber-400 border border-amber-400/30"
-                  : "bg-slate-950 text-slate-400 hover:text-white border border-slate-800"
-              }`}
+              className={`px-3 py-1.5 rounded-lg font-semibold transition shrink-0 ${typeFilter === tp
+                ? "bg-slate-800 text-amber-400 border border-amber-400/30"
+                : "bg-slate-950 text-slate-400 hover:text-white border border-slate-800"
+                }`}
             >
               {tp === "ALL" ? "All Types" : tp === "VEHICLES" ? "Vehicles" : "Spare Parts"}
             </button>
@@ -672,9 +791,8 @@ export default function SellerAdvertisingView({
                   return (
                     <tr
                       key={c.id}
-                      className={`hover:bg-slate-800/40 transition ${
-                        focusedCampaignId === c.id ? "bg-amber-400/10 ring-1 ring-inset ring-amber-400/40" : ""
-                      }`}
+                      className={`hover:bg-slate-800/40 transition ${focusedCampaignId === c.id ? "bg-amber-400/10 ring-1 ring-inset ring-amber-400/40" : ""
+                        }`}
                     >
                       <td className="py-3.5 px-4">
                         <div className="flex items-center gap-2.5">
@@ -700,10 +818,10 @@ export default function SellerAdvertisingView({
 
                       <td className="py-3.5 px-4">
                         <span className="font-bold text-white block">
-                          {c.currency} {(c.total_budget_minor / 100).toFixed(2)}
+                          {formatSellerMinorAmount(c.total_budget_minor, c.currency)}
                         </span>
                         <span className="text-[11px] text-slate-400">
-                          Spent: {c.currency} {(c.spent_amount_minor / 100).toFixed(2)}
+                          Spent: {formatSellerMinorAmount(c.spent_amount_minor, c.currency)}
                         </span>
                       </td>
 
@@ -823,6 +941,7 @@ export default function SellerAdvertisingView({
         isOpen={isCreateOpen}
         onClose={() => setIsCreateOpen(false)}
         onSuccess={() => fetchCampaigns()}
+        defaultCountry={sellerRegion.countryCode}
       />
 
       {/* ANALYTICS DRAWER / MODAL */}
@@ -871,7 +990,7 @@ export default function SellerAdvertisingView({
                 <div className="p-3 rounded-xl bg-slate-950 border border-slate-800">
                   <span className="text-[10px] text-slate-500 uppercase font-semibold">Spend</span>
                   <p className="text-lg font-bold text-white mt-1">
-                    {selectedAnalytics.currency} {(selectedAnalytics.spent_amount_minor / 100).toFixed(2)}
+                    {formatSellerMinorAmount(selectedAnalytics.spent_amount_minor, selectedAnalytics.currency)}
                   </p>
                 </div>
               </div>
@@ -934,7 +1053,7 @@ export default function SellerAdvertisingView({
                             <td className="py-2 px-3 text-white">{dm.clicks}</td>
                             <td className="py-2 px-3 text-amber-400 font-semibold">{dm.ctr_pct}%</td>
                             <td className="py-2 px-3 text-slate-300">
-                              {selectedAnalytics.currency} {(dm.spend_minor / 100).toFixed(2)}
+                              {formatSellerMinorAmount(dm.spend_minor, selectedAnalytics.currency)}
                             </td>
                           </tr>
                         ))}
@@ -1086,7 +1205,9 @@ export default function SellerAdvertisingView({
                 <div className="flex items-center justify-between text-xs border-b border-slate-800/80 pb-2.5">
                   <span className="text-slate-400">Payment Gateway</span>
                   <span className="font-semibold text-slate-200">
-                    {activePaymentSession.currency === "GBP" ? "Stripe UK (Online Card)" : "Razorpay India (UPI / Cards)"}
+                    {activePaymentSession.provider === "STRIPE"
+                      ? `Stripe (${activePaymentSession.currency})`
+                      : "Razorpay India (UPI / Cards)"}
                   </span>
                 </div>
                 {activePaymentSession.session_data?.provider_order_id && (
@@ -1100,21 +1221,22 @@ export default function SellerAdvertisingView({
                 <div className="flex items-center justify-between pt-1">
                   <span className="text-sm font-bold text-white">Total Amount Due</span>
                   <span className="text-lg font-black text-emerald-400">
-                    {activePaymentSession.currency} {(activePaymentSession.amount_minor / 100).toFixed(2)}
+                    {formatSellerMinorAmount(activePaymentSession.amount_minor, activePaymentSession.currency)}
                   </span>
                 </div>
               </div>
 
-              {/* Non-Live / Sandbox Configuration Indicator */}
-              <div className="p-3 rounded-xl bg-amber-400/10 border border-amber-400/20 text-amber-300 text-xs flex items-start gap-2.5">
-                <ShieldCheck className="w-4 h-4 text-amber-400 mt-0.5 shrink-0" />
-                <div>
-                  <p className="font-semibold text-white">Non-Live Payment Sandbox</p>
-                  <p className="text-slate-400 text-[11px] mt-0.5">
-                    Live commercial payment charges are currently disabled. This session operates in secure sandbox mode.
-                  </p>
+              {activePaymentSession.session_data?.is_test_mode && (
+                <div className="p-3 rounded-xl bg-amber-400/10 border border-amber-400/20 text-amber-300 text-xs flex items-start gap-2.5">
+                  <ShieldCheck className="w-4 h-4 text-amber-400 mt-0.5 shrink-0" />
+                  <div>
+                    <p className="font-semibold text-white">Test Gateway Mode</p>
+                    <p className="text-slate-400 text-[11px] mt-0.5">
+                      Live commercial payment charges are disabled. Verification still requires gateway confirmation.
+                    </p>
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
 
             {/* Modal Actions */}
@@ -1146,9 +1268,9 @@ export default function SellerAdvertisingView({
                   <>
                     <CreditCard className="w-4 h-4" />
                     <span>
-                      {activePaymentSession.currency === 'INR'
-                        ? `Open Razorpay Checkout (${activePaymentSession.currency} ${(activePaymentSession.amount_minor / 100).toFixed(2)})`
-                        : `Confirm & Pay ${activePaymentSession.currency} ${(activePaymentSession.amount_minor / 100).toFixed(2)}`}
+                      {activePaymentSession.provider === "RAZORPAY"
+                        ? `Open Razorpay Checkout (${formatSellerMinorAmount(activePaymentSession.amount_minor, activePaymentSession.currency)})`
+                        : `Proceed to Stripe Checkout (${formatSellerMinorAmount(activePaymentSession.amount_minor, activePaymentSession.currency)})`}
                     </span>
                   </>
                 )}

@@ -462,3 +462,74 @@ def test_available_carriers_requires_supported_explicit_country():
     accepted = client.get("/api/v1/marketplace/logistics/carriers/?country=GBR")
     assert accepted.status_code == status.HTTP_200_OK
     assert accepted.data["country"] == "GB"
+
+
+@pytest.mark.django_db
+def test_cross_currency_checkout_records_fx_rate_snapshot_and_address_eligibility(
+    buyer_client, buyer_user, gbp_part
+):
+    from apps.identity.models import DeliveryAddress
+    from apps.identity.serializers import DeliveryAddressSerializer
+
+    # 1. Cross-currency checkout (GBP part -> India INR checkout) records fx_rate_snapshot
+    calc_res = buyer_client.post(
+        "/api/v1/marketplace/orders/calculate/",
+        {
+            "items": [{"listing_id": str(gbp_part.id), "quantity": 1}],
+            "shipping_country": "IN",
+            "shipping_state": "MH",
+        },
+        format="json",
+    )
+    assert calc_res.status_code == status.HTTP_200_OK
+    expected_total = calc_res.json()["total_amount"]
+
+    chk_res = buyer_client.post(
+        "/api/v1/marketplace/orders/checkout/",
+        {
+            "items": [{"listing_id": str(gbp_part.id), "quantity": 1}],
+            "shipping_name": "Anita Buyer",
+            "shipping_phone": "+919123456789",
+            "shipping_address_line1": "10 MG Road",
+            "shipping_city": "Mumbai",
+            "shipping_state": "MH",
+            "shipping_postal_code": "400001",
+            "shipping_country": "IN",
+            "payment_method": "ONLINE",
+            "expected_total_amount": expected_total,
+        },
+        format="json",
+    )
+    assert chk_res.status_code == status.HTTP_201_CREATED, chk_res.content
+    order = Order.objects.get(id=chk_res.json()["order"]["id"])
+    assert order.currency == "INR"
+    assert order.fx_rate_snapshot["target_currency"] == "INR"
+    assert order.fx_rate_snapshot["country_code"] == "IN"
+    assert len(order.fx_rate_snapshot["items"]) == 1
+    assert order.fx_rate_snapshot["items"][0]["source_currency"] == "GBP"
+
+    # 2. DeliveryAddressSerializer uses dynamic is_supported_country
+    addr = DeliveryAddress.objects.create(
+        user=buyer_user,
+        recipient_name="Anita Buyer",
+        phone_number="+919123456789",
+        address_line1="10 MG Road",
+        city="Mumbai",
+        state="MH",
+        postal_code="400001",
+        country="India",
+        country_code="IN",
+    )
+    assert DeliveryAddressSerializer(addr).data["is_checkout_eligible"] is True
+    us_addr = DeliveryAddress.objects.create(
+        user=buyer_user,
+        recipient_name="US Test",
+        phone_number="+14155550100",
+        address_line1="1 Market St",
+        city="San Francisco",
+        state="CA",
+        postal_code="94105",
+        country="United States",
+        country_code="US",
+    )
+    assert DeliveryAddressSerializer(us_addr).data["is_checkout_eligible"] is False

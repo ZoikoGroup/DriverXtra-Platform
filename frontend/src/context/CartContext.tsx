@@ -8,8 +8,15 @@ import React, {
   useCallback,
   useMemo,
 } from "react";
-import { api, ApiError } from "@/lib/api/client";
-import { getCountryConfig } from "@/lib/currencies";
+import { api, ApiError, PartPresentmentSummary } from "@/lib/api/client";
+import { getActiveCheckoutCurrencies, getCountryConfig } from "@/lib/currencies";
+import { useMarket } from "@/context/MarketContext";
+import {
+  convertBuyerCurrencyAmount,
+  isSupportedCheckoutCurrency,
+  normalizeCurrencyCode,
+  summarizeCartCurrencies,
+} from "@/lib/buyer-currency";
 
 const CART_STORAGE_KEY = "dx_shopping_cart_v1";
 
@@ -21,8 +28,9 @@ export interface CartItem {
   mpn?: string;
   image_url?: string | null;
   condition: string;
-  price: number; // Unit price
+  price: number; // Unit price in seller native currency
   currency: string;
+  presentment?: PartPresentmentSummary | null;
   gst_rate?: number;
   stock_quantity: number; // Last known stock quantity from backend (1 for unique vehicle)
   quantity: number; // Quantity selected by buyer (strictly 1 for vehicle)
@@ -65,7 +73,19 @@ interface CartContextType {
   totalUnits: number;
   distinctItemCount: number;
   displayedSubtotal: number;
+  estimatedLocalSubtotal: number | null;
+  estimatedLocalCurrency: string;
   currency: string;
+  currencies: string[];
+  unsupportedCurrencies: string[];
+  hasMixedCurrencies: boolean;
+  hasMissingCurrency: boolean;
+  hasUnsupportedCurrency: boolean;
+  canConvertMixedCurrencies: boolean;
+  subtotalsByCurrency: Record<string, number>;
+  mixedCurrencyWarning: string | null;
+  currencyValidationError: string | null;
+  canCheckoutCurrency: boolean;
   groupedBySeller: SellerCartGroup[];
   isCartOpen: boolean;
   openCart: () => void;
@@ -128,11 +148,13 @@ function sanitizeCartItem(raw: unknown): CartItem | null {
       typeof candidate.condition === "string" ? candidate.condition : "VERY_GOOD",
     price: price,
     currency:
-      typeof candidate.currency === "string"
-        ? candidate.currency
-        : isVehicle
-        ? "GBP"
-        : "INR",
+      typeof candidate.currency === "string" && candidate.currency.trim()
+        ? normalizeCurrencyCode(candidate.currency)
+        : "",
+    presentment:
+      candidate.presentment && typeof candidate.presentment === "object"
+        ? (candidate.presentment as PartPresentmentSummary)
+        : null,
     gst_rate:
       typeof candidate.gst_rate === "number"
         ? candidate.gst_rate
@@ -156,7 +178,44 @@ function sanitizeCartItem(raw: unknown): CartItem | null {
   };
 }
 
+function computeEstimatedLocalCartTotal(
+  items: ReadonlyArray<CartItem>,
+  targetCurrency: string,
+  hasMissingCurrency: boolean,
+  hasUnsupportedCurrency: boolean,
+  exchangeRates: Record<string, Record<string, number>>
+): { subtotal: number | null; currency: string } {
+  if (!targetCurrency || hasMissingCurrency || hasUnsupportedCurrency) {
+    return { subtotal: null, currency: "" };
+  }
+  let total = 0;
+  for (const item of items) {
+    const pres = item.presentment;
+    const presCurr = normalizeCurrencyCode(pres?.presentment_currency || "");
+    const presVal = pres?.presentment_price ?? pres?.presentment_total_price;
+    if (pres && presCurr === targetCurrency && presVal !== null && presVal !== undefined) {
+      const parsed = Number(presVal);
+      if (Number.isFinite(parsed)) {
+        total += parsed * item.quantity;
+        continue;
+      }
+    }
+    const conv = convertBuyerCurrencyAmount(
+      item.price,
+      item.currency,
+      targetCurrency,
+      exchangeRates
+    );
+    if (!conv) {
+      return { subtotal: null, currency: "" };
+    }
+    total += conv.amount * item.quantity;
+  }
+  return { subtotal: total, currency: targetCurrency };
+}
+
 export function CartProvider({ children }: { children: React.ReactNode }) {
+  const { selectedConfig, exchangeRates } = useMarket();
   const [items, setItems] = useState<CartItem[]>([]);
   const [isInitialized, setIsInitialized] = useState(false);
   const [isCartOpen, setIsCartOpen] = useState(false);
@@ -230,66 +289,86 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
         };
       }
 
+      const itemCurrency = normalizeCurrencyCode(item.currency);
+      if (!itemCurrency || !/^[A-Z]{3}$/.test(itemCurrency)) {
+        return {
+          success: false,
+          message: `"${item.title}" cannot be added to your cart because its listing currency is missing.`,
+        };
+      }
+      if (!isSupportedCheckoutCurrency(itemCurrency)) {
+        const supportedList = Array.from(getActiveCheckoutCurrencies()).join(", ") || "INR, GBP";
+        return {
+          success: false,
+          message: `"${item.title}" uses unsupported currency (${itemCurrency}). Supported checkout currencies: ${supportedList}.`,
+        };
+      }
+
+      const normalizedItem: Omit<CartItem, "quantity"> = {
+        ...item,
+        currency: itemCurrency,
+      };
+
       let resultMessage = "";
       let success = true;
 
       setItems((prev) => {
         const existingIndex = prev.findIndex(
-          (i) => i.listing_id === item.listing_id
+          (i) => i.listing_id === normalizedItem.listing_id
         );
 
         // Vehicle uniqueness check: Vehicles represent single physical assets
-        if (item.listing_type === "vehicle") {
+        if (normalizedItem.listing_type === "vehicle") {
           if (existingIndex >= 0) {
             success = false;
-            resultMessage = `"${item.title}" is already in your basket. Each vehicle is a unique asset (quantity cannot exceed 1).`;
+            resultMessage = `"${normalizedItem.title}" is already in your basket. Each vehicle is a unique asset (quantity cannot exceed 1).`;
             return prev;
           }
-          resultMessage = `Added vehicle "${item.title}" to your shopping basket.`;
-          return [...prev, { ...item, quantity: 1, stock_quantity: 1 }];
+          resultMessage = `Added vehicle "${normalizedItem.title}" to your shopping basket.`;
+          return [...prev, { ...normalizedItem, quantity: 1, stock_quantity: 1 }];
         }
 
         if (existingIndex >= 0) {
           const existing = prev[existingIndex];
           const proposedQty = existing.quantity + quantityToAdd;
 
-          if (proposedQty > item.stock_quantity) {
-            const availableToAdd = item.stock_quantity - existing.quantity;
+          if (proposedQty > normalizedItem.stock_quantity) {
+            const availableToAdd = normalizedItem.stock_quantity - existing.quantity;
             if (availableToAdd <= 0) {
               success = false;
-              resultMessage = `Maximum available stock (${item.stock_quantity}) for "${item.title}" is already in your cart.`;
+              resultMessage = `Maximum available stock (${normalizedItem.stock_quantity}) for "${normalizedItem.title}" is already in your cart.`;
               return prev;
             }
             // Add remaining available units up to stock limit
             const updated = [...prev];
             updated[existingIndex] = {
               ...existing,
-              ...item,
-              quantity: item.stock_quantity,
+              ...normalizedItem,
+              quantity: normalizedItem.stock_quantity,
             };
-            resultMessage = `Added ${availableToAdd} unit(s). Cart reached maximum available stock (${item.stock_quantity}).`;
+            resultMessage = `Added ${availableToAdd} unit(s). Cart reached maximum available stock (${normalizedItem.stock_quantity}).`;
             return updated;
           }
 
           const updated = [...prev];
           updated[existingIndex] = {
             ...existing,
-            ...item,
+            ...normalizedItem,
             quantity: proposedQty,
           };
-          resultMessage = `Added ${quantityToAdd} more unit(s) of "${item.title}" to your cart.`;
+          resultMessage = `Added ${quantityToAdd} more unit(s) of "${normalizedItem.title}" to your cart.`;
           return updated;
         }
 
         // New item
-        if (quantityToAdd > item.stock_quantity) {
+        if (quantityToAdd > normalizedItem.stock_quantity) {
           success = false;
-          resultMessage = `Requested quantity (${quantityToAdd}) exceeds available stock (${item.stock_quantity}).`;
+          resultMessage = `Requested quantity (${quantityToAdd}) exceeds available stock (${normalizedItem.stock_quantity}).`;
           return prev;
         }
 
-        resultMessage = `Added "${item.title}" to your shopping cart.`;
-        return [...prev, { ...item, quantity: quantityToAdd }];
+        resultMessage = `Added "${normalizedItem.title}" to your shopping cart.`;
+        return [...prev, { ...normalizedItem, quantity: quantityToAdd }];
       });
 
       // Clear any prior validation cache so user is prompted to revalidate
@@ -377,7 +456,38 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
     [items]
   );
 
-  const currency = items[0]?.currency || "INR";
+  const activeMarketCurrency = normalizeCurrencyCode(selectedConfig?.currency || "");
+
+  const cartCurrencySummary = useMemo(
+    () =>
+      summarizeCartCurrencies(items, {
+        targetCurrency: activeMarketCurrency,
+        exchangeRates,
+      }),
+    [items, activeMarketCurrency, exchangeRates]
+  );
+
+  const estimatedLocalSummary = useMemo(
+    () =>
+      computeEstimatedLocalCartTotal(
+        items,
+        activeMarketCurrency,
+        cartCurrencySummary.hasMissingCurrency,
+        cartCurrencySummary.hasUnsupportedCurrency,
+        exchangeRates
+      ),
+    [
+      items,
+      activeMarketCurrency,
+      cartCurrencySummary.hasMissingCurrency,
+      cartCurrencySummary.hasUnsupportedCurrency,
+      exchangeRates,
+    ]
+  );
+  const estimatedLocalSubtotal = estimatedLocalSummary.subtotal;
+  const estimatedLocalCurrency = estimatedLocalSummary.currency;
+
+  const currency = cartCurrencySummary.singleCurrency;
 
   // Group items by Seller / Organisation
   const groupedBySeller = useMemo(() => {
@@ -455,6 +565,25 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
         return vehicleOnlyResult;
       }
 
+      // Block validation / checkout calculation only if cart currencies cannot safely checkout
+      if (
+        cartCurrencySummary.hasMissingCurrency ||
+        cartCurrencySummary.hasUnsupportedCurrency ||
+        (cartCurrencySummary.hasMixedCurrencies && !cartCurrencySummary.canConvertMixedCurrencies)
+      ) {
+        if (cartCurrencySummary.currencyValidationError) {
+          issues.push(cartCurrencySummary.currencyValidationError);
+        }
+        setIsValidating(false);
+        const currencyInvalidResult: CartValidationResult = {
+          isValid: false,
+          issues,
+          calculatedSummary: null,
+        };
+        setLastValidationResult(currencyInvalidResult);
+        return currencyInvalidResult;
+      }
+
       // ENG-01/ENG-03: no implicit delivery country. Without one, only the local stock check above applies;
       // the backend would refuse the calculation (DELIVERY_COUNTRY_REQUIRED), so it is not called.
       const targetCountry = (options?.country || "").trim();
@@ -477,7 +606,22 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
           targetCountry.toLowerCase() === "uk" ||
           targetCountry.toLowerCase() === "gb";
         const targetCurrency =
-          options?.currency || (countryConf ? countryConf.currency : (isUK ? "GBP" : "INR"));
+          normalizeCurrencyCode(options?.currency) || (countryConf ? countryConf.currency : "");
+        if (!targetCurrency || !isSupportedCheckoutCurrency(targetCurrency)) {
+          issues.push(
+            targetCurrency
+              ? `Delivery currency "${targetCurrency}" is not supported for marketplace checkout.`
+              : "Could not determine a supported checkout currency for the selected delivery country."
+          );
+          setIsValidating(false);
+          const unsupportedDestResult: CartValidationResult = {
+            isValid: false,
+            issues,
+            calculatedSummary: null,
+          };
+          setLastValidationResult(unsupportedDestResult);
+          return unsupportedDestResult;
+        }
         const targetSupply =
           options?.place_of_supply || (isUK ? "London" : countryConf?.code === "IN" ? "MH" : "International");
 
@@ -547,7 +691,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
         setIsValidating(false);
       }
     },
-    [items]
+    [items, cartCurrencySummary]
   );
 
   return (
@@ -557,7 +701,19 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
         totalUnits,
         distinctItemCount,
         displayedSubtotal,
+        estimatedLocalSubtotal,
+        estimatedLocalCurrency,
         currency,
+        currencies: cartCurrencySummary.currencies,
+        unsupportedCurrencies: cartCurrencySummary.unsupportedCurrencies,
+        hasMixedCurrencies: cartCurrencySummary.hasMixedCurrencies,
+        hasMissingCurrency: cartCurrencySummary.hasMissingCurrency,
+        hasUnsupportedCurrency: cartCurrencySummary.hasUnsupportedCurrency,
+        canConvertMixedCurrencies: cartCurrencySummary.canConvertMixedCurrencies,
+        subtotalsByCurrency: cartCurrencySummary.subtotalsByCurrency,
+        mixedCurrencyWarning: cartCurrencySummary.mixedCurrencyWarning,
+        currencyValidationError: cartCurrencySummary.currencyValidationError,
+        canCheckoutCurrency: cartCurrencySummary.canCheckout,
         groupedBySeller,
         isCartOpen,
         openCart,

@@ -21,6 +21,18 @@ import {
   SponsoredItemListing,
 } from "@/lib/api/client";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
+import { useMarket } from "@/context/MarketContext";
+import {
+  formatBuyerCountryName,
+  formatBuyerMonetaryAmount,
+  formatBuyerOdometer,
+  getCurrencyPrefixSymbol,
+  getEffectiveListingPresentmentDisplay,
+  getEffectivePartPresentmentDisplay,
+  getPartTaxDisplay,
+  getRegionalPhonePlaceholder,
+  resolveBuyerRegionContext,
+} from "@/lib/buyer-currency";
 import {
   Search,
   Car,
@@ -107,7 +119,25 @@ function SponsoredListingCard({
     listing.title ||
     (isVehicle ? `${listing.make || ""} ${listing.model || ""}`.trim() : listing.part?.name) ||
     "Featured Listing";
-  const price = listing.price ? `£${Number(listing.price).toLocaleString()}` : "Price On Request";
+  const pres = listing.presentment;
+  const presVal = pres?.presentment_total_price || pres?.presentment_price;
+  const usePresentment = Boolean(
+    pres &&
+      presVal &&
+      pres.presentment_currency &&
+      (isVehicle || pres.cross_border_purchasable)
+  );
+  const price = usePresentment && pres
+    ? formatBuyerMonetaryAmount(presVal!, pres.presentment_currency, {
+      minimumFractionDigits: 0,
+      maximumFractionDigits: 2,
+    })
+    : listing.price
+      ? formatBuyerMonetaryAmount(listing.price, listing.currency, {
+        minimumFractionDigits: 0,
+        maximumFractionDigits: 2,
+      })
+      : "Price On Request";
   const imgUrl = typeof listing.primary_image_url === "string" ? resolveMediaUrl(listing.primary_image_url) : null;
 
   return (
@@ -147,9 +177,10 @@ function SponsoredListingCard({
           <div className="flex items-center justify-between text-[11px] text-amber-400/90 font-semibold">
             <span>
               {isVehicle
-                ? `${listing.year || 2024} • ${
-                    listing.mileage ? `${Number(listing.mileage).toLocaleString()} mi` : "Low Mileage"
-                  }`
+                ? `${listing.year || 2024} • ${listing.mileage
+                  ? formatBuyerOdometer(listing.mileage, listing.odometer_unit, listing.country)
+                  : "Low Mileage"
+                }`
                 : String(listing.part_category || "OEM Part")}
             </span>
             <span className="text-slate-400">
@@ -189,9 +220,11 @@ export default function MarketplaceBrowseView({
   initialPartId,
 }: MarketplaceBrowseViewProps = {}) {
   const { user } = useAuth();
+  const { preferredCountry, selectedConfig } = useMarket();
   const { addItem, getItemQuantity, isItemInCart } = useCart();
-  const [cartFeedback, setCartFeedback] = useState<{ id: string; message: string } | null>(null);
+  const [cartFeedback, setCartFeedback] = useState<{ id: string; message: string; success: boolean } | null>(null);
   const [activeTab, setActiveTab] = useState<"vehicles" | "parts">("vehicles");
+  const [marketScope, setMarketScope] = useState<"all" | "local">("all");
 
   // Garage Vehicles State (Phase 3 Part C)
   const [garageVehicles, setGarageVehicles] = useState<GarageVehicle[]>([]);
@@ -209,7 +242,22 @@ export default function MarketplaceBrowseView({
     async function loadSponsoredFeed() {
       try {
         const type = activeTab === "vehicles" ? "VEHICLES" : "SPARE_PARTS";
-        const feed = await api.marketplace.getSponsoredFeed(type, "GB", 2);
+        const buyerRegion = resolveBuyerRegionContext(user);
+        let regionCountry = preferredCountry || buyerRegion.countryCode;
+        if (!regionCountry && !buyerRegion.isAmbiguous && user) {
+          try {
+            const addresses = await api.users.addresses.list();
+            const preferred =
+              addresses?.find((a) => a.is_default && a.country) ||
+              addresses?.find((a) => Boolean(a.country));
+            if (preferred?.country) {
+              regionCountry = resolveBuyerRegionContext(null, preferred.country).countryCode;
+            }
+          } catch {
+            // Non-blocking fallback when addresses fail to load
+          }
+        }
+        const feed = await api.marketplace.getSponsoredFeed(type, regionCountry, 2);
         if (!ignore) {
           setSponsoredItems(feed || []);
         }
@@ -221,7 +269,7 @@ export default function MarketplaceBrowseView({
     return () => {
       ignore = true;
     };
-  }, [activeTab]);
+  }, [activeTab, user, preferredCountry]);
   const [vehicleSearch, setVehicleSearch] = useState("");
   const [selectedMake, setSelectedMake] = useState("");
   const [selectedModel, setSelectedModel] = useState("");
@@ -310,14 +358,14 @@ export default function MarketplaceBrowseView({
   useEffect(() => {
     if (!initialVehicleId) return;
     api.marketplace
-      .getVehicle(initialVehicleId)
+      .getVehicle(initialVehicleId, preferredCountry ? { presentment_country: preferredCountry } : undefined)
       .then((v) => {
         setActiveTab("vehicles");
         setSelectedVehicle(v);
         setSelectedVehicleImageIdx(0);
       })
       .catch(console.error);
-  }, [initialVehicleId]);
+  }, [initialVehicleId, preferredCountry]);
 
   // Reviews and Seller Reputation Loaders (Task 4)
   const loadPartReviewsAndReputation = useCallback(async (partId: string, sellerId?: string | number | { id: string }) => {
@@ -339,8 +387,8 @@ export default function MarketplaceBrowseView({
       typeof sellerId === "object" && sellerId !== null && "id" in sellerId
         ? String((sellerId as { id: string }).id)
         : sellerId
-        ? String(sellerId)
-        : "";
+          ? String(sellerId)
+          : "";
 
     if (resolvedSellerId) {
       setSellerReputationLoading(true);
@@ -362,7 +410,10 @@ export default function MarketplaceBrowseView({
   useEffect(() => {
     if (!initialPartId) return;
     api.marketplace
-      .getPart(initialPartId)
+      .getPart(
+        initialPartId,
+        preferredCountry ? { presentment_country: preferredCountry } : undefined
+      )
       .then((p) => {
         setActiveTab("parts");
         setSelectedPart(p);
@@ -371,7 +422,7 @@ export default function MarketplaceBrowseView({
         loadPartReviewsAndReputation(p.id, p.seller_id || p.seller);
       })
       .catch(console.error);
-  }, [initialPartId, loadPartReviewsAndReputation]);
+  }, [initialPartId, preferredCountry, loadPartReviewsAndReputation]);
 
   const handleOpenEnquiryModal = (vehicle: MarketplaceVehicleListing) => {
     setEnquiryVehicle(vehicle);
@@ -403,11 +454,10 @@ export default function MarketplaceBrowseView({
         buyer_phone: enquiryBuyerPhone.trim(),
       });
       setEnquirySuccess(
-        `Your enquiry has been sent directly to ${
-          enquiryVehicle.seller_info?.name || enquiryVehicle.seller_name || "the seller"
+        `Your enquiry has been sent directly to ${enquiryVehicle.seller_info?.name || enquiryVehicle.seller_name || "the seller"
         }! Reference: #${result.id.slice(0, 8)}`
       );
-        } catch (err: unknown) {
+    } catch (err: unknown) {
       const error = err as {
         details?: { detail?: unknown };
         message?: string;
@@ -457,8 +507,11 @@ export default function MarketplaceBrowseView({
         notes: offerNotes.trim(),
       });
       setOfferSuccess(
-        `Your purchase offer of ${res.currency} ${Number(res.proposals[0]?.offered_price || num).toLocaleString()} has been sent to ${
-          offerVehicle.seller_info?.name || offerVehicle.seller_name || "the dealer"
+        `Your purchase offer of ${formatBuyerMonetaryAmount(
+          res.proposals[0]?.offered_price || num,
+          res.currency || offerVehicle.currency,
+          { minimumFractionDigits: 0, maximumFractionDigits: 2 }
+        )} has been sent to ${offerVehicle.seller_info?.name || offerVehicle.seller_name || "the dealer"
         }. You can view the negotiation and counteroffers in My Orders.`
       );
     } catch (err: unknown) {
@@ -491,7 +544,8 @@ export default function MarketplaceBrowseView({
         image_url: partListing.primary_image_url || null,
         condition: partListing.condition,
         price: Number(partListing.price),
-        currency: partListing.currency || "INR",
+        currency: partListing.currency || "",
+        presentment: partListing.presentment ?? null,
         gst_rate:
           partListing.gst_rate !== undefined && partListing.gst_rate !== null
             ? Number(partListing.gst_rate)
@@ -504,7 +558,7 @@ export default function MarketplaceBrowseView({
       1
     );
 
-    setCartFeedback({ id: partListing.id, message: result.message });
+    setCartFeedback({ id: partListing.id, message: result.message, success: result.success });
     setTimeout(() => setCartFeedback(null), 3000);
   };
 
@@ -523,7 +577,8 @@ export default function MarketplaceBrowseView({
         image_url: offer.primary_image_url || selectedPart?.primary_image_url || null,
         condition: offer.condition,
         price: Number(offer.price),
-        currency: offer.currency || "INR",
+        currency: offer.currency || "",
+        presentment: offer.presentment ?? null,
         gst_rate:
           offer.gst_rate !== undefined && offer.gst_rate !== null
             ? Number(offer.gst_rate)
@@ -536,7 +591,7 @@ export default function MarketplaceBrowseView({
       1
     );
 
-    setCartFeedback({ id: offer.id, message: result.message });
+    setCartFeedback({ id: offer.id, message: result.message, success: result.success });
     setTimeout(() => setCartFeedback(null), 3000);
   };
 
@@ -563,6 +618,8 @@ export default function MarketplaceBrowseView({
       if (fuelType) params.fuel_type = fuelType;
       if (transmission) params.transmission = transmission;
       if (maxVehiclePrice) params.price_max = maxVehiclePrice;
+      if (preferredCountry) params.presentment_country = preferredCountry;
+      if (preferredCountry && marketScope === "local") params.country = preferredCountry;
 
       const data = await api.marketplace.browseVehicles(params);
       setVehicles(data);
@@ -571,7 +628,7 @@ export default function MarketplaceBrowseView({
     } finally {
       setVehiclesLoading(false);
     }
-  }, [vehicleSearch, selectedMake, selectedModel, fuelType, transmission, maxVehiclePrice]);
+  }, [vehicleSearch, selectedMake, selectedModel, fuelType, transmission, maxVehiclePrice, preferredCountry, marketScope]);
 
   // Load buyer garage vehicles when logged in (Phase 3 Part C)
   useEffect(() => {
@@ -724,6 +781,12 @@ export default function MarketplaceBrowseView({
           sort: sortOption,
           include_facets: true,
         };
+        if (preferredCountry) {
+          params.presentment_country = preferredCountry;
+          if (marketScope === "local") {
+            params.country = preferredCountry;
+          }
+        }
         if (debouncedSearch) params.search = debouncedSearch;
         if (partBrand) params.brand = partBrand;
         if (partMpn) params.mpn = partMpn;
@@ -783,6 +846,8 @@ export default function MarketplaceBrowseView({
     sortOption,
     currentPage,
     pageSize,
+    preferredCountry,
+    marketScope,
   ]);
 
   useEffect(() => {
@@ -797,6 +862,7 @@ export default function MarketplaceBrowseView({
           if (fuelType) params.fuel_type = fuelType;
           if (transmission) params.transmission = transmission;
           if (maxVehiclePrice) params.price_max = maxVehiclePrice;
+          if (preferredCountry && marketScope === "local") params.country = preferredCountry;
 
           const data = await api.marketplace.browseVehicles(params);
           if (!ignore) setVehicles(data);
@@ -817,6 +883,8 @@ export default function MarketplaceBrowseView({
     fuelType,
     transmission,
     maxVehiclePrice,
+    preferredCountry,
+    marketScope,
   ]);
 
   const handleRatingFilterChange = (star: number | null) => {
@@ -894,9 +962,12 @@ export default function MarketplaceBrowseView({
     setSelectedPartImageIdx(0);
     setPartReviewRatingFilter(null);
     loadPartReviewsAndReputation(part.id, part.seller_id || part.seller);
-    if (selectedVehicleId) {
+    if (selectedVehicleId || preferredCountry) {
+      const detailParams: Record<string, string> = {};
+      if (selectedVehicleId) detailParams.fits_vehicle = selectedVehicleId;
+      if (preferredCountry) detailParams.presentment_country = preferredCountry;
       api.marketplace
-        .getPart(part.id, { fits_vehicle: selectedVehicleId })
+        .getPart(part.id, detailParams)
         .then((detailed) => {
           setSelectedPart(detailed);
         })
@@ -905,7 +976,10 @@ export default function MarketplaceBrowseView({
     if (part.catalogue_part) {
       setOffersLoading(true);
       api.marketplace
-        .getCataloguePartOffers(part.catalogue_part)
+        .getCataloguePartOffers(
+          part.catalogue_part,
+          preferredCountry ? { presentment_country: preferredCountry } : undefined
+        )
         .then(setCatalogueOffers)
         .catch((err) => {
           console.error("Failed to load catalogue part offers", err);
@@ -993,28 +1067,64 @@ export default function MarketplaceBrowseView({
           </p>
         </div>
 
-        {/* Tab Switcher */}
-        <div className="flex p-1 bg-slate-950/80 rounded-2xl border border-slate-800 self-start md:self-auto">
-          <button
-            onClick={() => setActiveTab("vehicles")}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all ${activeTab === "vehicles"
+        {/* Tab Switcher & Market Presentation Scope */}
+        <div className="flex flex-col sm:flex-row sm:items-center gap-3 self-start md:self-auto">
+          {selectedConfig && (
+            <div className="flex items-center gap-1.5 bg-slate-950/80 border border-slate-800 rounded-2xl p-1 text-[11px]">
+              <span className="px-2.5 py-1 text-slate-300 font-semibold flex items-center gap-1.5">
+                <span>{selectedConfig.flag}</span>
+                <span>{selectedConfig.currency}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setMarketScope("all");
+                  setCurrentPage(1);
+                }}
+                className={`px-2.5 py-1 rounded-xl font-bold transition-colors ${marketScope === "all"
+                  ? "bg-amber-500 text-slate-950"
+                  : "text-slate-400 hover:text-white"
+                  }`}
+              >
+                All Markets
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMarketScope("local");
+                  setCurrentPage(1);
+                }}
+                className={`px-2.5 py-1 rounded-xl font-bold transition-colors ${marketScope === "local"
+                  ? "bg-amber-500 text-slate-950"
+                  : "text-slate-400 hover:text-white"
+                  }`}
+              >
+                {selectedConfig.code} Only
+              </button>
+            </div>
+          )}
+          <div className="flex p-1 bg-slate-950/80 rounded-2xl border border-slate-800">
+            <button
+              onClick={() => setActiveTab("vehicles")}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all ${activeTab === "vehicles"
                 ? "bg-amber-500 text-slate-950 shadow-md"
                 : "text-slate-400 hover:text-white"
-              }`}
-          >
-            <Car className="w-4 h-4" />
-            <span>Vehicles for Sale ({vehicles.length})</span>
-          </button>
-          <button
-            onClick={() => setActiveTab("parts")}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all ${activeTab === "parts"
+                }`}
+            >
+              <Car className="w-4 h-4" />
+              <span>Vehicles for Sale ({vehicles.length})</span>
+            </button>
+            <button
+              onClick={() => setActiveTab("parts")}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all ${activeTab === "parts"
                 ? "bg-amber-500 text-slate-950 shadow-md"
                 : "text-slate-400 hover:text-white"
-              }`}
-          >
-            <Wrench className="w-4 h-4" />
-            <span>Spare Parts ({totalCount > 0 ? totalCount : parts.length})</span>
-          </button>
+                }`}
+            >
+              <Wrench className="w-4 h-4" />
+              <span>Spare Parts ({totalCount > 0 ? totalCount : parts.length})</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -1093,7 +1203,7 @@ export default function MarketplaceBrowseView({
 
               <input
                 type="number"
-                placeholder="Max Price (£)"
+                placeholder="Max Price"
                 value={maxVehiclePrice}
                 onChange={(e) => setMaxVehiclePrice(e.target.value)}
                 className="w-full md:w-32 px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-amber-500"
@@ -1176,53 +1286,51 @@ export default function MarketplaceBrowseView({
                 </div>
               )}
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-              {vehicles.map((v) => (
-                <div
-                  key={v.id}
-                  className="bg-white rounded-3xl border border-slate-200 overflow-hidden shadow-sm hover:shadow-md transition-all flex flex-col justify-between"
-                >
-                  <div>
-                    {/* Image / Header Banner */}
-                    <div className="relative h-44 bg-slate-950 flex items-center justify-center overflow-hidden">
-                      {v.primary_image_url ? (
-                        <Image
-                          src={resolveMediaUrl(v.primary_image_url)}
-                          alt={v.title}
-                          fill
-                          sizes="(max-width: 768px) 100vw, 33vw"
-                          className="object-cover"
-                          onError={(e) => {
-                            e.currentTarget.style.display = "none";
-                            const fb = e.currentTarget.parentElement?.querySelector(".vehicle-card-fallback");
-                            if (fb) (fb as HTMLElement).style.display = "flex";
-                          }}
-                        />
-                      ) : null}
-                      <div
-                        className={`vehicle-card-fallback text-center p-4 items-center justify-center flex-col ${
-                          v.primary_image_url ? "hidden" : "flex"
-                        }`}
-                      >
-                        <Car className="w-12 h-12 text-slate-700 mx-auto mb-1" />
-                        <span className="text-[10px] text-slate-500 font-medium">Verified Dealer Vehicle</span>
-                      </div>
-                      <div className="absolute top-3 left-3 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900/80 backdrop-blur-md text-[10px] font-bold text-emerald-400 border border-emerald-500/20">
-                        <CheckCircle2 className="w-3 h-3" />
-                        <span>Verified Approved</span>
-                      </div>
-                      {/* Heart Favourite Button */}
-                      {user && (
-                        <button
-                          type="button"
-                          onClick={(e) => handleToggleFavourite(e, v.id)}
-                          disabled={favouriteLoading[v.id]}
-                          aria-label={
-                            favouriteVehicleIds.has(v.id)
-                              ? `Remove ${v.title} from favourites`
-                              : `Save ${v.title} to favourites`
-                          }
-                          className={`absolute top-3 right-3 p-2 rounded-full backdrop-blur-md transition-all shadow-md focus:outline-none focus:ring-2 focus:ring-amber-400 ${
-                            favouriteVehicleIds.has(v.id)
+                {vehicles.map((v) => (
+                  <div
+                    key={v.id}
+                    className="bg-white rounded-3xl border border-slate-200 overflow-hidden shadow-sm hover:shadow-md transition-all flex flex-col justify-between"
+                  >
+                    <div>
+                      {/* Image / Header Banner */}
+                      <div className="relative h-44 bg-slate-950 flex items-center justify-center overflow-hidden">
+                        {v.primary_image_url ? (
+                          <Image
+                            src={resolveMediaUrl(v.primary_image_url)}
+                            alt={v.title}
+                            fill
+                            sizes="(max-width: 768px) 100vw, 33vw"
+                            className="object-cover"
+                            onError={(e) => {
+                              e.currentTarget.style.display = "none";
+                              const fb = e.currentTarget.parentElement?.querySelector(".vehicle-card-fallback");
+                              if (fb) (fb as HTMLElement).style.display = "flex";
+                            }}
+                          />
+                        ) : null}
+                        <div
+                          className={`vehicle-card-fallback text-center p-4 items-center justify-center flex-col ${v.primary_image_url ? "hidden" : "flex"
+                            }`}
+                        >
+                          <Car className="w-12 h-12 text-slate-700 mx-auto mb-1" />
+                          <span className="text-[10px] text-slate-500 font-medium">Verified Dealer Vehicle</span>
+                        </div>
+                        <div className="absolute top-3 left-3 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900/80 backdrop-blur-md text-[10px] font-bold text-emerald-400 border border-emerald-500/20">
+                          <CheckCircle2 className="w-3 h-3" />
+                          <span>Verified Approved</span>
+                        </div>
+                        {/* Heart Favourite Button */}
+                        {user && (
+                          <button
+                            type="button"
+                            onClick={(e) => handleToggleFavourite(e, v.id)}
+                            disabled={favouriteLoading[v.id]}
+                            aria-label={
+                              favouriteVehicleIds.has(v.id)
+                                ? `Remove ${v.title} from favourites`
+                                : `Save ${v.title} to favourites`
+                            }
+                            className={`absolute top-3 right-3 p-2 rounded-full backdrop-blur-md transition-all shadow-md focus:outline-none focus:ring-2 focus:ring-amber-400 ${favouriteVehicleIds.has(v.id)
                               ? "bg-rose-500/95 text-white hover:bg-rose-600 border border-rose-400"
                               : "bg-slate-900/80 text-slate-300 hover:text-rose-400 hover:bg-slate-900 border border-slate-700/60"
                           } ${favouriteLoading[v.id] ? "opacity-60 cursor-not-allowed" : ""}`}
@@ -1238,79 +1346,89 @@ export default function MarketplaceBrowseView({
                           )}
                         </button>
                       )}
-                      <div className="absolute bottom-3 right-3 px-2.5 py-1 rounded-xl bg-slate-950/90 text-white font-black text-sm">
-                        £{Number(v.price).toLocaleString()}
+                      {(() => {
+                        const vEff = getEffectiveListingPresentmentDisplay(v);
+                        return (
+                          <div className="absolute bottom-3 right-3 px-2.5 py-1 rounded-xl bg-slate-950/90 text-white font-black text-sm text-right leading-tight">
+                            <div>{vEff.primaryFormatted}</div>
+                            {vEff.isConvertedPresentment && vEff.sourceCurrency && (
+                              <span className="text-[9px] text-amber-300 font-medium block">
+                                Lists in {vEff.sourceCurrency} ({vEff.sourceFormatted})
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
+                      </div>
+
+                      {/* Content */}
+                      <div className="p-5 space-y-3">
+                        <div>
+                          <div className="text-[11px] font-bold text-amber-600 uppercase tracking-wider">
+                            {v.year} · {v.make_name} {v.model_name}
+                          </div>
+                          <h4 className="text-sm font-black text-slate-900 line-clamp-1">{v.title}</h4>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2 py-2 border-y border-slate-100 text-[11px]">
+                          <div className="flex items-center gap-1 text-slate-600">
+                            <Gauge className="w-3.5 h-3.5 text-slate-400" />
+                            <span>{v.mileage ? formatBuyerOdometer(v.mileage, v.odometer_unit, v.country) : "N/A"}</span>
+                          </div>
+                          <div className="flex items-center gap-1 text-slate-600">
+                            <Fuel className="w-3.5 h-3.5 text-slate-400" />
+                            <span className="capitalize">{v.fuel_type?.toLowerCase() || "Petrol"}</span>
+                          </div>
+                          <div className="flex items-center gap-1 text-slate-600">
+                            <MapPin className="w-3.5 h-3.5 text-slate-400" />
+                            <span className="truncate">{v.location_city || formatBuyerCountryName(v.country)}</span>
+                          </div>
+                        </div>
+
+                        {/* Privacy & Seller Tag */}
+                        <div className="flex items-center justify-between text-[11px] text-slate-500">
+                          <span className="flex items-center gap-1 truncate">
+                            Seller:{" "}
+                            <strong className="text-slate-800 truncate">
+                              {v.seller_info?.name || v.organisation_name || v.seller_name || "Verified Trader"}
+                            </strong>
+                            {v.seller_info?.is_verified && (
+                              <span title="Verified Seller" className="inline-flex">
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 flex-shrink-0" />
+                              </span>
+                            )}
+                          </span>
+                          <span className="font-mono text-[10px] bg-slate-100 px-1.5 py-0.5 rounded text-slate-600 flex-shrink-0">
+                            VIN: {v.masked_vin || "***********Verified"}
+                          </span>
+                        </div>
                       </div>
                     </div>
 
-                    {/* Content */}
-                    <div className="p-5 space-y-3">
-                      <div>
-                        <div className="text-[11px] font-bold text-amber-600 uppercase tracking-wider">
-                          {v.year} · {v.make_name} {v.model_name}
-                        </div>
-                        <h4 className="text-sm font-black text-slate-900 line-clamp-1">{v.title}</h4>
-                      </div>
-
-                      <div className="grid grid-cols-3 gap-2 py-2 border-y border-slate-100 text-[11px]">
-                        <div className="flex items-center gap-1 text-slate-600">
-                          <Gauge className="w-3.5 h-3.5 text-slate-400" />
-                          <span>{v.mileage ? v.mileage.toLocaleString() : "N/A"} mi</span>
-                        </div>
-                        <div className="flex items-center gap-1 text-slate-600">
-                          <Fuel className="w-3.5 h-3.5 text-slate-400" />
-                          <span className="capitalize">{v.fuel_type?.toLowerCase() || "Petrol"}</span>
-                        </div>
-                        <div className="flex items-center gap-1 text-slate-600">
-                          <MapPin className="w-3.5 h-3.5 text-slate-400" />
-                          <span className="truncate">{v.location_city || "UK"}</span>
-                        </div>
-                      </div>
-
-                      {/* Privacy & Seller Tag */}
-                      <div className="flex items-center justify-between text-[11px] text-slate-500">
-                        <span className="flex items-center gap-1 truncate">
-                          Seller:{" "}
-                          <strong className="text-slate-800 truncate">
-                            {v.seller_info?.name || v.organisation_name || v.seller_name || "Verified Trader"}
-                          </strong>
-                          {v.seller_info?.is_verified && (
-                            <span title="Verified Seller" className="inline-flex">
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 flex-shrink-0" />
-                            </span>
-                          )}
-                        </span>
-                        <span className="font-mono text-[10px] bg-slate-100 px-1.5 py-0.5 rounded text-slate-600 flex-shrink-0">
-                          VIN: {v.masked_vin || "***********Verified"}
-                        </span>
-                      </div>
+                    {/* Actions */}
+                    <div className="p-5 pt-0 grid grid-cols-2 gap-2">
+                      <button
+                        onClick={() => {
+                          setSelectedVehicle(v);
+                          setSelectedVehicleImageIdx(0);
+                        }}
+                        className="py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition-colors flex items-center justify-center gap-1.5"
+                      >
+                        <Eye className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Inspect</span>
+                      </button>
+                      <button
+                        onClick={() => handleOpenEnquiryModal(v)}
+                        className="py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black rounded-xl transition-colors flex items-center justify-center gap-1.5 shadow-sm"
+                      >
+                        <MessageSquare className="w-3.5 h-3.5" />
+                        <span>Contact</span>
+                      </button>
                     </div>
                   </div>
-
-                  {/* Actions */}
-                  <div className="p-5 pt-0 grid grid-cols-2 gap-2">
-                    <button
-                      onClick={() => {
-                        setSelectedVehicle(v);
-                        setSelectedVehicleImageIdx(0);
-                      }}
-                      className="py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition-colors flex items-center justify-center gap-1.5"
-                    >
-                      <Eye className="w-3.5 h-3.5 text-amber-400" />
-                      <span>Inspect</span>
-                    </button>
-                    <button
-                      onClick={() => handleOpenEnquiryModal(v)}
-                      className="py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black rounded-xl transition-colors flex items-center justify-center gap-1.5 shadow-sm"
-                    >
-                      <MessageSquare className="w-3.5 h-3.5" />
-                      <span>Contact</span>
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </>
+                ))}
+              </div>
+            </>
           )}
         </div>
       )}
@@ -1353,8 +1471,8 @@ export default function MarketplaceBrowseView({
                   {/* "Only parts that fit my vehicle" Toggle (Phase 3 Part D) */}
                   <label
                     className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-xs select-none transition-all ${fitsOnly
-                        ? "bg-amber-500/20 border-amber-500 text-amber-300 font-bold"
-                        : "bg-slate-950/80 border-slate-700 text-slate-300 hover:border-slate-500"
+                      ? "bg-amber-500/20 border-amber-500 text-amber-300 font-bold"
+                      : "bg-slate-950/80 border-slate-700 text-slate-300 hover:border-slate-500"
                       } ${!selectedVehicleId || isVehicleUnlinked ? "opacity-50 cursor-not-allowed" : "cursor-pointer"}`}
                     title={
                       !selectedVehicleId
@@ -1484,8 +1602,8 @@ export default function MarketplaceBrowseView({
                     key={c.value}
                     onClick={() => setConditionFilter(c.value)}
                     className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-all ${conditionFilter === c.value
-                        ? "bg-slate-900 text-white shadow-sm"
-                        : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                      ? "bg-slate-900 text-white shadow-sm"
+                      : "bg-slate-100 text-slate-600 hover:bg-slate-200"
                       }`}
                   >
                     {c.label}
@@ -1513,7 +1631,7 @@ export default function MarketplaceBrowseView({
                 />
                 <input
                   type="number"
-                  placeholder="Max £"
+                  placeholder="Max Price"
                   value={maxPartPrice}
                   onChange={(e) => setMaxPartPrice(e.target.value)}
                   className="w-20 px-2.5 py-1 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-amber-500"
@@ -1559,8 +1677,8 @@ export default function MarketplaceBrowseView({
                           key={cat.id}
                           onClick={() => setSelectedCategory(isSelected ? "" : cat.id)}
                           className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs transition-colors text-left ${isSelected
-                              ? "bg-amber-500/10 text-amber-900 font-bold border border-amber-300"
-                              : "text-slate-600 hover:bg-slate-50"
+                            ? "bg-amber-500/10 text-amber-900 font-bold border border-amber-300"
+                            : "text-slate-600 hover:bg-slate-50"
                             }`}
                         >
                           <span className="truncate mr-2">{cat.name}</span>
@@ -1618,15 +1736,15 @@ export default function MarketplaceBrowseView({
                             setCurrentPage(1);
                           }}
                           className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs transition-colors text-left ${isSelected
-                              ? "bg-amber-500/10 text-amber-900 font-bold border border-amber-300"
-                              : "text-slate-600 hover:bg-slate-50"
+                            ? "bg-amber-500/10 text-amber-900 font-bold border border-amber-300"
+                            : "text-slate-600 hover:bg-slate-50"
                             }`}
                         >
                           <span className="truncate mr-2">{brandName}</span>
                           <span
                             className={`text-[10px] px-1.5 py-0.5 rounded-full ${isSelected
-                                ? "bg-amber-500 text-slate-950 font-bold"
-                                : "bg-slate-100 text-slate-500"
+                              ? "bg-amber-500 text-slate-950 font-bold"
+                              : "bg-slate-100 text-slate-500"
                               }`}
                           >
                             {count}
@@ -1679,15 +1797,15 @@ export default function MarketplaceBrowseView({
                             setCurrentPage(1);
                           }}
                           className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs transition-colors text-left ${isSelected
-                              ? "bg-amber-500/10 text-amber-900 font-bold border border-amber-300"
-                              : "text-slate-600 hover:bg-slate-50"
+                            ? "bg-amber-500/10 text-amber-900 font-bold border border-amber-300"
+                            : "text-slate-600 hover:bg-slate-50"
                             }`}
                         >
                           <span className="capitalize">{condName.toLowerCase()}</span>
                           <span
                             className={`text-[10px] px-1.5 py-0.5 rounded-full ${isSelected
-                                ? "bg-amber-500 text-slate-950 font-bold"
-                                : "bg-slate-100 text-slate-500"
+                              ? "bg-amber-500 text-slate-950 font-bold"
+                              : "bg-slate-100 text-slate-500"
                               }`}
                           >
                             {count}
@@ -1861,9 +1979,8 @@ export default function MarketplaceBrowseView({
                               />
                             ) : null}
                             <div
-                              className={`part-card-fallback text-center p-4 items-center justify-center flex-col ${
-                                p.primary_image_url ? "hidden" : "flex"
-                              }`}
+                              className={`part-card-fallback text-center p-4 items-center justify-center flex-col ${p.primary_image_url ? "hidden" : "flex"
+                                }`}
                             >
                               <Wrench className="w-12 h-12 text-slate-700 mx-auto mb-1" />
                               <span className="text-[10px] text-slate-500 font-medium">Verified Spare Part</span>
@@ -1885,27 +2002,30 @@ export default function MarketplaceBrowseView({
                                     ? `Remove ${p.name} from favourites`
                                     : `Save ${p.name} to favourites`
                                 }
-                                className={`absolute top-3 right-3 p-2 rounded-full backdrop-blur-md transition-all shadow-md focus:outline-hidden focus:ring-2 focus:ring-amber-400 ${
-                                  favouritePartIds.has(p.id)
-                                    ? "bg-rose-500/95 text-white hover:bg-rose-600 border border-rose-400"
-                                    : "bg-slate-900/80 text-slate-300 hover:text-rose-400 hover:bg-slate-900 border border-slate-700/60"
-                                } ${favouritePartLoading[p.id] ? "opacity-60 cursor-not-allowed" : ""}`}
+                                className={`absolute top-3 right-3 p-2 rounded-full backdrop-blur-md transition-all shadow-md focus:outline-hidden focus:ring-2 focus:ring-amber-400 ${favouritePartIds.has(p.id)
+                                  ? "bg-rose-500/95 text-white hover:bg-rose-600 border border-rose-400"
+                                  : "bg-slate-900/80 text-slate-300 hover:text-rose-400 hover:bg-slate-900 border border-slate-700/60"
+                                  } ${favouritePartLoading[p.id] ? "opacity-60 cursor-not-allowed" : ""}`}
                               >
                                 {favouritePartLoading[p.id] ? (
                                   <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
                                 ) : (
                                   <Heart
-                                    className={`w-3.5 h-3.5 transition-transform ${
-                                      favouritePartIds.has(p.id) ? "fill-current text-white scale-110" : ""
-                                    }`}
+                                    className={`w-3.5 h-3.5 transition-transform ${favouritePartIds.has(p.id) ? "fill-current text-white scale-110" : ""
+                                      }`}
                                   />
                                 )}
                               </button>
                             )}
-                            <div className="absolute bottom-3 right-3 px-2.5 py-1 rounded-xl bg-slate-950/90 text-white font-black text-sm text-right leading-tight">
-                              <div>₹{p.total_price ? Number(p.total_price).toFixed(2) : (Number(p.price) * (1 + Number(p.gst_rate || 18) / 100)).toFixed(2)}</div>
-                              <span className="text-[9px] text-amber-400 font-medium block">incl. GST</span>
-                            </div>
+                            {(() => {
+                              const eff = getEffectivePartPresentmentDisplay(p);
+                              return (
+                                <div className="absolute bottom-3 right-3 px-2.5 py-1 rounded-xl bg-slate-950/90 text-white font-black text-sm text-right leading-tight">
+                                  <div>{eff.headlineTotalFormatted}</div>
+                                  <span className="text-[9px] text-amber-400 font-medium block">{eff.headlineSubtext}</span>
+                                </div>
+                              );
+                            })()}
                           </div>
 
                           <div className="p-5 space-y-3">
@@ -1963,66 +2083,99 @@ export default function MarketplaceBrowseView({
                               </div>
                             </div>
 
-                          <div className="p-3 bg-slate-50 rounded-2xl border border-slate-100 text-xs space-y-1">
-                            <div className="flex items-center justify-between text-slate-600">
-                              <span>Category:</span>
-                              <strong className="text-slate-900">{p.category_name || "General"}</strong>
-                            </div>
-                            <div className="flex items-center justify-between text-slate-600">
-                              <span>Condition:</span>
-                              <strong className="text-slate-900">{p.condition}</strong>
-                            </div>
-                            {p.compatible_variants && p.compatible_variants.length > 0 && (
+                            <div className="p-3 bg-slate-50 rounded-2xl border border-slate-100 text-xs space-y-1">
                               <div className="flex items-center justify-between text-slate-600">
-                                <span>Verified Fitments:</span>
-                                <span className="text-emerald-700 font-bold">
-                                  {p.compatible_variants.length} Variant(s)
-                                </span>
+                                <span>Category:</span>
+                                <strong className="text-slate-900">{p.category_name || "General"}</strong>
                               </div>
-                            )}
-                          </div>
-
-                          <div className="pt-2 border-t border-slate-100 space-y-1">
-                            <div className="flex items-baseline justify-between text-xs text-slate-600">
-                              <span>Part price:</span>
-                              <div className="flex items-baseline gap-1.5">
-                                {p.compare_at_price && Number(p.compare_at_price) > Number(p.price) && (
-                                  <span className="text-xs text-slate-400 line-through">
-                                    ₹{Number(p.compare_at_price).toFixed(2)}
+                              <div className="flex items-center justify-between text-slate-600">
+                                <span>Condition:</span>
+                                <strong className="text-slate-900">{p.condition}</strong>
+                              </div>
+                              {p.compatible_variants && p.compatible_variants.length > 0 && (
+                                <div className="flex items-center justify-between text-slate-600">
+                                  <span>Verified Fitments:</span>
+                                  <span className="text-emerald-700 font-bold">
+                                    {p.compatible_variants.length} Variant(s)
                                   </span>
+                                </div>
+                              )}
+                            </div>
+
+                          {(() => {
+                            const eff = getEffectivePartPresentmentDisplay(p);
+                            const pTax = eff.base;
+                            return (
+                              <div className="pt-2 border-t border-slate-100 space-y-1">
+                                <div className="flex items-baseline justify-between text-xs text-slate-600">
+                                  <span>Part price:</span>
+                                  <div className="flex items-baseline gap-1.5">
+                                    {!eff.isConvertedPresentment && pTax.compareAtFormatted && (
+                                      <span className="text-xs text-slate-400 line-through">
+                                        {pTax.compareAtFormatted}
+                                      </span>
+                                    )}
+                                    <span className="font-semibold text-slate-800">
+                                      {eff.headlinePriceFormatted}
+                                    </span>
+                                  </div>
+                                  {pTax.isIndianGst && p.hsn_code && (
+                                    <div className="text-[10px] text-slate-500 flex items-center justify-between pt-0.5">
+                                      <span>HSN {p.hsn_code}</span>
+                                      {p.is_tax_verified ? (
+                                        <span className="text-emerald-700 font-medium">✓ Statutory Rate</span>
+                                      ) : (
+                                        <span className="text-amber-700 font-medium">⚠️ Pending Verification</span>
+                                      )}
+                                    </div>
+                                  )}
+                                  {pTax.isUkVat && (
+                                    <div className="text-[10px] text-slate-500 pt-0.5">
+                                      <span>{pTax.taxInfo.summary}</span>
+                                    </div>
+                                  )}
+                                </div>
+                                {(eff.isConvertedPresentment ? eff.headlineTaxAmountFormatted : pTax.taxAmountFormatted) !== null && (
+                                  <div className="flex items-baseline justify-between text-xs text-slate-600">
+                                    <span>{pTax.taxInfo.label} ({pTax.taxInfo.rateLabel}):</span>
+                                    <span className="font-semibold text-slate-800">
+                                      {eff.isConvertedPresentment ? eff.headlineTaxAmountFormatted : pTax.taxAmountFormatted}
+                                    </span>
+                                  </div>
                                 )}
-                                <span className="font-semibold text-slate-800">
-                                  ₹{Number(p.price).toFixed(2)}
-                                </span>
-                              </div>
-                            </div>
-                            <div className="flex items-baseline justify-between text-xs text-slate-600">
-                              <span>GST ({p.gst_rate !== undefined && p.gst_rate !== null ? `${Number(p.gst_rate).toFixed(0)}%` : "18%"}):</span>
-                              <span className="font-semibold text-slate-800">
-                                ₹{p.gst_amount ? Number(p.gst_amount).toFixed(2) : (Number(p.price) * (Number(p.gst_rate || 18) / 100)).toFixed(2)}
-                              </span>
-                            </div>
-                            <div className="flex items-baseline justify-between text-sm font-black text-slate-950 pt-0.5 border-t border-dashed border-slate-200">
-                              <span>Total including GST:</span>
-                              <span className="text-base text-slate-950 font-black">
-                                ₹{p.total_price ? Number(p.total_price).toFixed(2) : (Number(p.price) * (1 + Number(p.gst_rate || 18) / 100)).toFixed(2)}
-                              </span>
-                            </div>
-                            {p.hsn_code && (
-                              <div className="text-[10px] text-slate-500 flex items-center justify-between pt-0.5">
-                                <span>HSN {p.hsn_code}</span>
-                                {p.is_tax_verified ? (
-                                  <span className="text-emerald-700 font-medium">✓ Statutory Rate</span>
-                                ) : (
-                                  <span className="text-amber-700 font-medium">⚠️ Pending Verification</span>
+                                <div className="flex items-baseline justify-between text-sm font-black text-slate-950 pt-0.5 border-t border-dashed border-slate-200">
+                                  <span>Total ({eff.headlineSubtext}):</span>
+                                  <span className="text-base text-slate-950 font-black">
+                                    {eff.headlineTotalFormatted}
+                                  </span>
+                                </div>
+                                {eff.isConvertedPresentment && eff.sourceCurrency && (
+                                  <div className="text-[10px] text-slate-500 flex items-center justify-between pt-0.5">
+                                    <span>Seller lists in {eff.sourceCurrency} ({eff.sourceTotalFormatted})</span>
+                                  </div>
+                                )}
+                                {pTax.isIndianGst && p.hsn_code && (
+                                  <div className="text-[10px] text-slate-500 flex items-center justify-between pt-0.5">
+                                    <span>HSN {p.hsn_code}</span>
+                                    {p.is_tax_verified ? (
+                                      <span className="text-emerald-700 font-medium">✓ Statutory Rate</span>
+                                    ) : (
+                                      <span className="text-amber-700 font-medium">⚠️ Pending Verification</span>
+                                    )}
+                                  </div>
+                                )}
+                                {pTax.isUkVat && (
+                                  <div className="text-[10px] text-slate-500 pt-0.5">
+                                    <span>{pTax.taxInfo.summary}</span>
+                                  </div>
                                 )}
                               </div>
-                            )}
+                            );
+                          })()}
                           </div>
                         </div>
-                      </div>
 
-                      <div className="p-5 pt-0 space-y-2">
+                        <div className="p-5 pt-0 space-y-2">
                           <button
                             onClick={() => handleSelectPart(p)}
                             className="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition-colors flex items-center justify-center gap-1.5"
@@ -2033,25 +2186,28 @@ export default function MarketplaceBrowseView({
                           <button
                             onClick={(e) => handleAddToCart(p, e)}
                             disabled={p.stock_quantity === 0 || p.availability === "OUT_OF_STOCK"}
-                            className={`w-full py-2.5 text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-1.5 ${
-                              p.stock_quantity === 0 || p.availability === "OUT_OF_STOCK"
-                                ? "bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed"
-                                : cartFeedback?.id === p.id
-                                ? "bg-emerald-600 text-white shadow-sm"
+                            className={`w-full py-2.5 text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-1.5 ${p.stock_quantity === 0 || p.availability === "OUT_OF_STOCK"
+                              ? "bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed"
+                              : cartFeedback?.id === p.id
+                                ? cartFeedback.success
+                                  ? "bg-emerald-600 text-white shadow-sm"
+                                  : "bg-rose-600 text-white shadow-sm"
                                 : isItemInCart(p.id)
-                                ? "bg-amber-400 hover:bg-amber-300 text-slate-950 font-black border border-amber-500 shadow-sm"
-                                : "bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-sm"
-                            }`}
+                                  ? "bg-amber-400 hover:bg-amber-300 text-slate-950 font-black border border-amber-500 shadow-sm"
+                                  : "bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-sm"
+                              }`}
                           >
                             <ShoppingCart className="w-3.5 h-3.5" />
                             <span>
                               {p.stock_quantity === 0 || p.availability === "OUT_OF_STOCK"
                                 ? "Out of Stock · Unavailable to Purchase"
                                 : cartFeedback?.id === p.id
-                                ? "✓ Added to Basket"
-                                : isItemInCart(p.id)
-                                ? `In Basket (${getItemQuantity(p.id)}) · Add Another`
-                                : "Add to Basket"}
+                                  ? cartFeedback.success
+                                    ? "✓ Added to Basket"
+                                    : cartFeedback.message
+                                  : isItemInCart(p.id)
+                                    ? `In Basket (${getItemQuantity(p.id)}) · Add Another`
+                                    : "Add to Basket"}
                             </span>
                           </button>
                         </div>
@@ -2072,8 +2228,8 @@ export default function MarketplaceBrowseView({
                         disabled={currentPage <= 1}
                         onClick={() => setCurrentPage((prev) => Math.max(1, prev - 1))}
                         className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1 border ${currentPage <= 1
-                            ? "bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed"
-                            : "bg-white hover:bg-slate-50 text-slate-700 border-slate-300 shadow-sm"
+                          ? "bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed"
+                          : "bg-white hover:bg-slate-50 text-slate-700 border-slate-300 shadow-sm"
                           }`}
                       >
                         <ChevronLeft className="w-3.5 h-3.5" />
@@ -2088,8 +2244,8 @@ export default function MarketplaceBrowseView({
                             key={pageNum}
                             onClick={() => setCurrentPage(pageNum)}
                             className={`w-8 h-8 rounded-xl text-xs font-bold transition-all ${currentPage === pageNum
-                                ? "bg-amber-500 text-slate-950 shadow-sm"
-                                : "bg-white hover:bg-slate-50 text-slate-700 border border-slate-200"
+                              ? "bg-amber-500 text-slate-950 shadow-sm"
+                              : "bg-white hover:bg-slate-50 text-slate-700 border border-slate-200"
                               }`}
                           >
                             {pageNum}
@@ -2105,8 +2261,8 @@ export default function MarketplaceBrowseView({
                           )
                         }
                         className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1 border ${currentPage >= Math.max(1, Math.ceil(totalCount / pageSize))
-                            ? "bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed"
-                            : "bg-white hover:bg-slate-50 text-slate-700 border-slate-300 shadow-sm"
+                          ? "bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed"
+                          : "bg-white hover:bg-slate-50 text-slate-700 border-slate-300 shadow-sm"
                           }`}
                       >
                         <span>Next</span>
@@ -2145,19 +2301,17 @@ export default function MarketplaceBrowseView({
                         ? `Remove ${selectedVehicle.title} from favourites`
                         : `Save ${selectedVehicle.title} to favourites`
                     }
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors ${
-                      favouriteVehicleIds.has(selectedVehicle.id)
-                        ? "bg-rose-50 border-rose-200 text-rose-600 hover:bg-rose-100"
-                        : "bg-slate-100 border-slate-200 text-slate-700 hover:bg-slate-200"
-                    } ${favouriteLoading[selectedVehicle.id] ? "opacity-60 cursor-not-allowed" : ""}`}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors ${favouriteVehicleIds.has(selectedVehicle.id)
+                      ? "bg-rose-50 border-rose-200 text-rose-600 hover:bg-rose-100"
+                      : "bg-slate-100 border-slate-200 text-slate-700 hover:bg-slate-200"
+                      } ${favouriteLoading[selectedVehicle.id] ? "opacity-60 cursor-not-allowed" : ""}`}
                   >
                     {favouriteLoading[selectedVehicle.id] ? (
                       <div className="w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" />
                     ) : (
                       <Heart
-                        className={`w-3.5 h-3.5 ${
-                          favouriteVehicleIds.has(selectedVehicle.id) ? "fill-current text-rose-600" : ""
-                        }`}
+                        className={`w-3.5 h-3.5 ${favouriteVehicleIds.has(selectedVehicle.id) ? "fill-current text-rose-600" : ""
+                          }`}
                       />
                     )}
                     <span>
@@ -2248,11 +2402,10 @@ export default function MarketplaceBrowseView({
                           key={idx}
                           type="button"
                           onClick={() => setSelectedVehicleImageIdx(idx)}
-                          className={`relative flex-shrink-0 w-16 h-16 rounded-xl overflow-hidden border-2 transition-all ${
-                            idx === activeIdx
-                              ? "border-amber-400 ring-2 ring-amber-400/40"
-                              : "border-slate-200 hover:border-slate-400 opacity-70 hover:opacity-100"
-                          }`}
+                          className={`relative flex-shrink-0 w-16 h-16 rounded-xl overflow-hidden border-2 transition-all ${idx === activeIdx
+                            ? "border-amber-400 ring-2 ring-amber-400/40"
+                            : "border-slate-200 hover:border-slate-400 opacity-70 hover:opacity-100"
+                            }`}
                         >
                           <div className="absolute inset-0 bg-slate-100 flex items-center justify-center">
                             <Car className="w-6 h-6 text-slate-400" />
@@ -2283,9 +2436,21 @@ export default function MarketplaceBrowseView({
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
                 <span className="text-[10px] text-slate-500">Asking Price</span>
-                <p className="font-black text-sm text-slate-950 mt-0.5">
-                  £{Number(selectedVehicle.price).toLocaleString()}
-                </p>
+                {(() => {
+                  const vEff = getEffectiveListingPresentmentDisplay(selectedVehicle);
+                  return (
+                    <>
+                      <p className="font-black text-sm text-slate-950 mt-0.5">
+                        {vEff.primaryFormatted}
+                      </p>
+                      {vEff.isConvertedPresentment && vEff.secondaryOriginNote && (
+                        <span className="text-[10px] text-slate-500 block mt-0.5">
+                          {vEff.secondaryOriginNote}
+                        </span>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
                 <span className="text-[10px] text-slate-500">Year / Plate</span>
@@ -2294,7 +2459,11 @@ export default function MarketplaceBrowseView({
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
                 <span className="text-[10px] text-slate-500">Mileage</span>
                 <p className="font-bold text-slate-900 mt-0.5">
-                  {selectedVehicle.mileage.toLocaleString()} mi
+                  {formatBuyerOdometer(
+                    selectedVehicle.mileage,
+                    selectedVehicle.odometer_unit,
+                    selectedVehicle.country
+                  )}
                 </p>
               </div>
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
@@ -2450,19 +2619,17 @@ export default function MarketplaceBrowseView({
                         ? `Remove ${selectedPart.name} from favourites`
                         : `Save ${selectedPart.name} to favourites`
                     }
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors ${
-                      favouritePartIds.has(selectedPart.id)
-                        ? "bg-rose-50 border-rose-200 text-rose-600 hover:bg-rose-100"
-                        : "bg-slate-100 border-slate-200 text-slate-700 hover:bg-slate-200"
-                    } ${favouritePartLoading[selectedPart.id] ? "opacity-60 cursor-not-allowed" : ""}`}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors ${favouritePartIds.has(selectedPart.id)
+                      ? "bg-rose-50 border-rose-200 text-rose-600 hover:bg-rose-100"
+                      : "bg-slate-100 border-slate-200 text-slate-700 hover:bg-slate-200"
+                      } ${favouritePartLoading[selectedPart.id] ? "opacity-60 cursor-not-allowed" : ""}`}
                   >
                     {favouritePartLoading[selectedPart.id] ? (
                       <div className="w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" />
                     ) : (
                       <Heart
-                        className={`w-3.5 h-3.5 ${
-                          favouritePartIds.has(selectedPart.id) ? "fill-current text-rose-600" : ""
-                        }`}
+                        className={`w-3.5 h-3.5 ${favouritePartIds.has(selectedPart.id) ? "fill-current text-rose-600" : ""
+                          }`}
                       />
                     )}
                     <span>
@@ -2554,11 +2721,10 @@ export default function MarketplaceBrowseView({
                           key={idx}
                           type="button"
                           onClick={() => setSelectedPartImageIdx(idx)}
-                          className={`relative flex-shrink-0 w-16 h-16 rounded-xl overflow-hidden border-2 transition-all ${
-                            idx === activeIdx
-                              ? "border-amber-400 ring-2 ring-amber-400/40"
-                              : "border-slate-200 hover:border-slate-400 opacity-70 hover:opacity-100"
-                          }`}
+                          className={`relative flex-shrink-0 w-16 h-16 rounded-xl overflow-hidden border-2 transition-all ${idx === activeIdx
+                            ? "border-amber-400 ring-2 ring-amber-400/40"
+                            : "border-slate-200 hover:border-slate-400 opacity-70 hover:opacity-100"
+                            }`}
                         >
                           <div className="absolute inset-0 bg-slate-100 flex items-center justify-center">
                             <Wrench className="w-5 h-5 text-slate-400" />
@@ -2586,103 +2752,144 @@ export default function MarketplaceBrowseView({
               );
             })()}
 
-            <div className="grid grid-cols-3 gap-3 text-xs">
-              <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
-                <span className="text-[10px] text-slate-500">Part Price (excl. GST)</span>
-                <div className="flex items-baseline gap-1.5 mt-0.5">
-                  {selectedPart.compare_at_price && Number(selectedPart.compare_at_price) > Number(selectedPart.price) && (
-                    <span className="text-xs text-slate-400 line-through">
-                      ₹{Number(selectedPart.compare_at_price).toFixed(2)}
-                    </span>
+            {(() => {
+              const sEff = getEffectivePartPresentmentDisplay(selectedPart);
+              const sTax = sEff.base;
+              return (
+                <>
+                  {sEff.isConvertedPresentment && sEff.sourceCurrency && (
+                    <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
+                      <span className="font-bold">
+                        Showing local market price ({sEff.headlineCurrency}):{" "}
+                        <span className="text-sm font-black">{sEff.headlineTotalFormatted}</span>
+                      </span>
+                      <span className="text-[11px] text-amber-800">
+                        Seller lists in {sEff.sourceCurrency}: {sEff.sourceTotalFormatted} • Indicative conversion — final total &amp; tax verified at delivery
+                      </span>
+                    </div>
                   )}
-                  <p className="font-black text-base text-slate-950">
-                    ₹{Number(selectedPart.price).toFixed(2)}
-                  </p>
-                </div>
-              </div>
-              <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
-                <span className="text-[10px] text-slate-500">Stock Availability</span>
-                <p
-                  className={`font-bold mt-0.5 ${selectedPart.stock_quantity === 0 || selectedPart.availability === "OUT_OF_STOCK"
-                      ? "text-rose-600"
-                      : selectedPart.stock_quantity <= (selectedPart.low_stock_threshold ?? 3)
-                        ? "text-amber-600"
-                        : "text-emerald-700"
-                    }`}
-                >
-                  {selectedPart.stock_quantity === 0 || selectedPart.availability === "OUT_OF_STOCK"
-                    ? "Out of Stock (Unavailable)"
-                    : `${selectedPart.stock_quantity} Units Available`}
-                </p>
-              </div>
-              <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
-                <span className="text-[10px] text-slate-500">Condition</span>
-                <p className="font-bold text-slate-900 mt-0.5">{selectedPart.condition}</p>
-              </div>
-            </div>
-
-            {/* Statutory Indian GST Breakdown Panel */}
-            <div className="p-4 bg-gradient-to-br from-slate-900 to-slate-950 text-white rounded-2xl border border-slate-800 space-y-3 shadow-lg">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-400 text-[10px] font-bold border border-amber-500/30">
-                    GST Tax Breakdown (Indian CBIC Standard)
-                  </span>
-                  {selectedPart.hsn_code && (
-                    <span className="text-[11px] text-slate-300 font-mono">
-                      HSN: <strong className="text-white">{selectedPart.hsn_code}</strong>
-                    </span>
-                  )}
-                </div>
-                {selectedPart.is_tax_verified ? (
-                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-400 bg-emerald-950/60 px-2 py-0.5 rounded-full border border-emerald-500/30">
-                    <CheckCircle2 className="w-3 h-3" />
-                    Statutory Rate Verified
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-400 bg-amber-950/60 px-2 py-0.5 rounded-full border border-amber-500/30">
-                    <AlertTriangle className="w-3 h-3" />
-                    Pending Tax Verification
-                  </span>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-                <div className="p-3 bg-slate-800/60 rounded-xl border border-slate-700/50">
-                  <span className="text-[10px] text-slate-400 block">Part Price (before GST)</span>
-                  <span className="text-base font-bold text-slate-100 font-mono">
-                    ₹{Number(selectedPart.price).toFixed(2)}
-                  </span>
-                </div>
-                <div className="p-3 bg-slate-800/60 rounded-xl border border-slate-700/50">
-                  <span className="text-[10px] text-slate-400 block">
-                    Applicable GST ({selectedPart.gst_rate !== undefined && selectedPart.gst_rate !== null ? `${Number(selectedPart.gst_rate).toFixed(0)}%` : "18%"})
-                  </span>
-                  <span className="text-base font-bold text-amber-400 font-mono">
-                    ₹{selectedPart.gst_amount ? Number(selectedPart.gst_amount).toFixed(2) : (Number(selectedPart.price) * (Number(selectedPart.gst_rate || 18) / 100)).toFixed(2)}
-                  </span>
-                </div>
-                <div className="p-3 bg-amber-500/10 rounded-xl border border-amber-500/30">
-                  <span className="text-[10px] text-amber-300 block font-medium">Total (inclusive of GST)</span>
-                  <span className="text-lg font-black text-amber-400 font-mono">
-                    ₹{selectedPart.total_price ? Number(selectedPart.total_price).toFixed(2) : (Number(selectedPart.price) * (1 + Number(selectedPart.gst_rate || 18) / 100)).toFixed(2)}
-                  </span>
-                </div>
-              </div>
-
-              {selectedPart.tax_breakdown && (
-                <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between text-[11px] text-slate-400">
-                  <div className="flex items-center gap-3">
-                    <span>CGST: <strong className="text-slate-200">₹{Number(selectedPart.tax_breakdown.cgst_amount || 0).toFixed(2)}</strong></span>
-                    <span>SGST: <strong className="text-slate-200">₹{Number(selectedPart.tax_breakdown.sgst_amount || 0).toFixed(2)}</strong></span>
-                    <span>IGST: <strong className="text-slate-200">₹{Number(selectedPart.tax_breakdown.igst_amount || 0).toFixed(2)}</strong></span>
+                  <div className="grid grid-cols-3 gap-3 text-xs">
+                    <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
+                      <span className="text-[10px] text-slate-500">
+                        Part Price ({sTax.hasBackendTax ? `excl. ${sTax.taxInfo.label}` : "Base"})
+                      </span>
+                      <div className="flex items-baseline gap-1.5 mt-0.5">
+                        {!sEff.isConvertedPresentment && sTax.compareAtFormatted && (
+                          <span className="text-xs text-slate-400 line-through">
+                            {sTax.compareAtFormatted}
+                          </span>
+                        )}
+                        <p className="font-black text-base text-slate-950">
+                          {sEff.headlinePriceFormatted}
+                        </p>
+                      </div>
+                      {sEff.isConvertedPresentment && sEff.sourceCurrency && (
+                        <span className="text-[10px] text-slate-500 block mt-0.5">
+                          Lists at {sEff.sourceBaseFormatted}
+                        </span>
+                      )}
+                    </div>
+                    <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
+                      <span className="text-[10px] text-slate-500">Stock Availability</span>
+                      <p
+                        className={`font-bold mt-0.5 ${selectedPart.stock_quantity === 0 || selectedPart.availability === "OUT_OF_STOCK"
+                          ? "text-rose-600"
+                          : selectedPart.stock_quantity <= (selectedPart.low_stock_threshold ?? 3)
+                            ? "text-amber-600"
+                            : "text-emerald-700"
+                          }`}
+                      >
+                        {selectedPart.stock_quantity === 0 || selectedPart.availability === "OUT_OF_STOCK"
+                          ? "Out of Stock (Unavailable)"
+                          : `${selectedPart.stock_quantity} Units Available`}
+                      </p>
+                    </div>
+                    <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
+                      <span className="text-[10px] text-slate-500">Condition</span>
+                      <p className="font-bold text-slate-900 mt-0.5">{selectedPart.condition}</p>
+                    </div>
                   </div>
-                  <span className="text-[10px] text-slate-500 italic">
-                    {selectedPart.tax_breakdown.is_interstate ? "Inter-state supply (IGST)" : "Intra-state supply (CGST + SGST)"}
-                  </span>
-                </div>
-              )}
-            </div>
+
+                  {/* Statutory Tax Breakdown Panel */}
+                  <div className="p-4 bg-gradient-to-br from-slate-900 to-slate-950 text-white rounded-2xl border border-slate-800 space-y-3 shadow-lg">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-400 text-[10px] font-bold border border-amber-500/30">
+                          {sTax.isUkVat
+                            ? "UK VAT Breakdown (HMRC VATA 1994)"
+                            : sTax.isIndianGst
+                              ? "GST Tax Breakdown (Indian CBIC Standard)"
+                              : "Tax Breakdown"}
+                        </span>
+                        {sTax.isIndianGst && selectedPart.hsn_code && (
+                          <span className="text-[11px] text-slate-300 font-mono">
+                            HSN: <strong className="text-white">{selectedPart.hsn_code}</strong>
+                          </span>
+                        )}
+                      </div>
+                      {sTax.isIndianGst && (
+                        selectedPart.is_tax_verified ? (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-400 bg-emerald-950/60 px-2 py-0.5 rounded-full border border-emerald-500/30">
+                            <CheckCircle2 className="w-3 h-3" />
+                            Statutory Rate Verified
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-400 bg-amber-950/60 px-2 py-0.5 rounded-full border border-amber-500/30">
+                            <AlertTriangle className="w-3 h-3" />
+                            Pending Tax Verification
+                          </span>
+                        )
+                      )}
+                      {sTax.isUkVat && (
+                        <span className="text-[10px] text-slate-300 font-medium">
+                          {sTax.taxInfo.summary}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+                      <div className="p-3 bg-slate-800/60 rounded-xl border border-slate-700/50">
+                        <span className="text-[10px] text-slate-400 block">
+                          Part Price (before {sTax.taxInfo.label})
+                        </span>
+                        <span className="text-base font-bold text-slate-100 font-mono">
+                          {sEff.headlinePriceFormatted}
+                        </span>
+                      </div>
+                      <div className="p-3 bg-slate-800/60 rounded-xl border border-slate-700/50">
+                        <span className="text-[10px] text-slate-400 block">
+                          Applicable {sTax.taxInfo.label} ({sTax.taxInfo.rateLabel})
+                        </span>
+                        <span className="text-base font-bold text-amber-400 font-mono">
+                          {(sEff.isConvertedPresentment ? sEff.headlineTaxAmountFormatted : sTax.taxAmountFormatted) ?? "Calculated at checkout"}
+                        </span>
+                      </div>
+                      <div className="p-3 bg-amber-500/10 rounded-xl border border-amber-500/30">
+                        <span className="text-[10px] text-amber-300 block font-medium">
+                          Total ({sEff.headlineSubtext})
+                        </span>
+                        <span className="text-lg font-black text-amber-400 font-mono">
+                          {sEff.headlineTotalFormatted}
+                        </span>
+                      </div>
+                    </div>
+
+                    {sTax.isIndianGst && selectedPart.tax_breakdown && (
+                      <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between text-[11px] text-slate-400">
+                        <div className="flex items-center gap-3">
+                          <span>CGST: <strong className="text-slate-200">{sTax.cgstFormatted}</strong></span>
+                          <span>SGST: <strong className="text-slate-200">{sTax.sgstFormatted}</strong></span>
+                          <span>IGST: <strong className="text-slate-200">{sTax.igstFormatted}</strong></span>
+                        </div>
+                        <span className="text-[10px] text-slate-500 italic">
+                          {selectedPart.tax_breakdown.is_interstate ? "Inter-state supply (IGST)" : "Intra-state supply (CGST + SGST)"}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </>
+              );
+            })()}
 
             {/* Buyer Vehicle Fitment Verification (Phase 3 Part C) */}
             {selectedGarageVehicle && (
@@ -2783,45 +2990,58 @@ export default function MarketplaceBrowseView({
                             </p>
                           </div>
 
-                          <div className="text-right flex sm:flex-col items-center sm:items-end justify-between sm:justify-center">
-                            <div className="flex flex-col items-end">
-                              <div className="flex items-baseline gap-1.5">
-                                {offer.compare_at_price && Number(offer.compare_at_price) > Number(offer.price) && (
-                                  <span className="text-xs text-slate-400 line-through font-mono">
-                                    ₹{Number(offer.compare_at_price).toFixed(2)}
+                          {(() => {
+                            const oEff = getEffectivePartPresentmentDisplay(offer);
+                            const oTax = getPartTaxDisplay(offer);
+                            return (
+                              <div className="text-right flex sm:flex-col items-center sm:items-end justify-between sm:justify-center">
+                                <div className="flex flex-col items-end">
+                                  <div className="flex items-baseline gap-1.5">
+                                    {!oEff.isConvertedPresentment && oTax.compareAtFormatted && (
+                                      <span className="text-xs text-slate-400 line-through font-mono">
+                                        {oTax.compareAtFormatted}
+                                      </span>
+                                    )}
+                                    <span className="text-sm font-black text-slate-950 font-mono">
+                                      {oEff.headlinePriceFormatted}
+                                    </span>
+                                  </div>
+                                  {(oEff.isConvertedPresentment ? oEff.headlineTaxAmountFormatted : oTax.taxAmountFormatted) !== null && (
+                                    <span className="text-[10px] text-slate-500 font-mono">
+                                      + {oTax.taxInfo.rateLabel} {oTax.taxInfo.label} = {oEff.headlineTotalFormatted}
+                                    </span>
+                                  )}
+                                  {oEff.isConvertedPresentment && oEff.sourceCurrency && (
+                                    <span className="text-[10px] text-slate-400 font-mono">
+                                      Lists in {oEff.sourceCurrency} ({oEff.sourceTotalFormatted})
+                                    </span>
+                                  )}
+                                </div>
+                                {offer.availability === "OUT_OF_STOCK" || offer.stock_quantity === 0 ? (
+                                  <span className="text-[10px] text-rose-600 font-bold mt-0.5">
+                                    Unavailable
                                   </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => handleAddOfferToCart(offer, e)}
+                                    className="mt-1 px-3 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-[11px] rounded-lg transition-colors flex items-center gap-1 shadow-2xs"
+                                  >
+                                    <ShoppingCart className="w-3 h-3" />
+                                    <span>
+                                      {cartFeedback?.id === offer.id
+                                        ? cartFeedback.success
+                                          ? "✓ Added"
+                                          : cartFeedback.message
+                                        : isItemInCart(offer.id)
+                                          ? `In Basket (${getItemQuantity(offer.id)})`
+                                          : "Add Offer"}
+                                    </span>
+                                  </button>
                                 )}
-                                <span className="text-sm font-black text-slate-950 font-mono">
-                                  ₹{Number(offer.price).toFixed(2)}
-                                </span>
                               </div>
-                              {offer.gst_rate !== undefined && (
-                                <span className="text-[10px] text-slate-500 font-mono">
-                                  + {Number(offer.gst_rate).toFixed(0)}% GST = ₹{Number(offer.total_price || (Number(offer.price) * (1 + Number(offer.gst_rate)/100))).toFixed(2)}
-                                </span>
-                              )}
-                            </div>
-                            {offer.availability === "OUT_OF_STOCK" || offer.stock_quantity === 0 ? (
-                              <span className="text-[10px] text-rose-600 font-bold mt-0.5">
-                                Unavailable
-                              </span>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={(e) => handleAddOfferToCart(offer, e)}
-                                className="mt-1 px-3 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-[11px] rounded-lg transition-colors flex items-center gap-1 shadow-2xs"
-                              >
-                                <ShoppingCart className="w-3 h-3" />
-                                <span>
-                                  {cartFeedback?.id === offer.id
-                                    ? "✓ Added"
-                                    : isItemInCart(offer.id)
-                                    ? `In Basket (${getItemQuantity(offer.id)})`
-                                    : "Add Offer"}
-                                </span>
-                              </button>
-                            )}
-                          </div>
+                            );
+                          })()}
                         </div>
                       ))}
                   </div>
@@ -2928,11 +3148,10 @@ export default function MarketplaceBrowseView({
                       {[1, 2, 3, 4, 5].map((star) => (
                         <Star
                           key={star}
-                          className={`w-3.5 h-3.5 ${
-                            star <= Math.round(partRatingSummary.average_rating)
-                              ? "fill-amber-400 text-amber-400"
-                              : "text-slate-300"
-                          }`}
+                          className={`w-3.5 h-3.5 ${star <= Math.round(partRatingSummary.average_rating)
+                            ? "fill-amber-400 text-amber-400"
+                            : "text-slate-300"
+                            }`}
                         />
                       ))}
                     </div>
@@ -2970,9 +3189,8 @@ export default function MarketplaceBrowseView({
                         key={star}
                         type="button"
                         onClick={() => handleRatingFilterChange(isSelected ? null : star)}
-                        className={`w-full flex items-center gap-2 text-xs py-0.5 px-1.5 rounded-lg transition-colors text-left ${
-                          isSelected ? "bg-amber-100/80 font-bold" : "hover:bg-slate-100"
-                        }`}
+                        className={`w-full flex items-center gap-2 text-xs py-0.5 px-1.5 rounded-lg transition-colors text-left ${isSelected ? "bg-amber-100/80 font-bold" : "hover:bg-slate-100"
+                          }`}
                       >
                         <span className="w-12 text-[11px] text-slate-600 font-medium flex items-center gap-1">
                           {star} <Star className="w-2.5 h-2.5 fill-amber-400 text-amber-400 inline" />
@@ -3030,9 +3248,8 @@ export default function MarketplaceBrowseView({
                               {[1, 2, 3, 4, 5].map((s) => (
                                 <Star
                                   key={s}
-                                  className={`w-3 h-3 ${
-                                    s <= review.rating ? "fill-amber-400 text-amber-400" : "text-slate-300"
-                                  }`}
+                                  className={`w-3 h-3 ${s <= review.rating ? "fill-amber-400 text-amber-400" : "text-slate-300"
+                                    }`}
                                 />
                               ))}
                             </div>
@@ -3086,16 +3303,14 @@ export default function MarketplaceBrowseView({
                           type="button"
                           disabled={votingHelpfulId === review.id}
                           onClick={() => handleVoteHelpful(review.id)}
-                          className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs font-semibold transition-colors ${
-                            review.has_voted_helpful
-                              ? "bg-amber-100 text-amber-900 border border-amber-300"
-                              : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-                          }`}
+                          className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs font-semibold transition-colors ${review.has_voted_helpful
+                            ? "bg-amber-100 text-amber-900 border border-amber-300"
+                            : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                            }`}
                         >
                           <ThumbsUp
-                            className={`w-3 h-3 ${
-                              review.has_voted_helpful ? "fill-amber-600 text-amber-600" : ""
-                            }`}
+                            className={`w-3 h-3 ${review.has_voted_helpful ? "fill-amber-600 text-amber-600" : ""
+                              }`}
                           />
                           <span>{review.helpful_count || 0}</span>
                         </button>
@@ -3111,25 +3326,24 @@ export default function MarketplaceBrowseView({
                 type="button"
                 onClick={() => handleAddToCart(selectedPart)}
                 disabled={selectedPart.stock_quantity === 0 || selectedPart.availability === "OUT_OF_STOCK"}
-                className={`px-5 py-2.5 text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 ${
-                  selectedPart.stock_quantity === 0 || selectedPart.availability === "OUT_OF_STOCK"
-                    ? "bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed"
-                    : cartFeedback?.id === selectedPart.id
+                className={`px-5 py-2.5 text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 ${selectedPart.stock_quantity === 0 || selectedPart.availability === "OUT_OF_STOCK"
+                  ? "bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed"
+                  : cartFeedback?.id === selectedPart.id
                     ? "bg-emerald-600 text-white shadow-sm"
                     : isItemInCart(selectedPart.id)
-                    ? "bg-amber-400 hover:bg-amber-300 text-slate-950 font-black border border-amber-500 shadow-sm"
-                    : "bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-sm"
-                }`}
+                      ? "bg-amber-400 hover:bg-amber-300 text-slate-950 font-black border border-amber-500 shadow-sm"
+                      : "bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-sm"
+                  }`}
               >
                 <ShoppingCart className="w-3.5 h-3.5" />
                 <span>
                   {selectedPart.stock_quantity === 0 || selectedPart.availability === "OUT_OF_STOCK"
                     ? "Out of Stock · Unavailable"
                     : cartFeedback?.id === selectedPart.id
-                    ? "✓ Added to Basket"
-                    : isItemInCart(selectedPart.id)
-                    ? `In Basket (${getItemQuantity(selectedPart.id)}) · Add Another`
-                    : "Add to Basket"}
+                      ? "✓ Added to Basket"
+                      : isItemInCart(selectedPart.id)
+                        ? `In Basket (${getItemQuantity(selectedPart.id)}) · Add Another`
+                        : "Add to Basket"}
                 </span>
               </button>
               <button
@@ -3272,11 +3486,19 @@ export default function MarketplaceBrowseView({
               <div className="min-w-0 flex-1">
                 <h4 className="text-xs font-black text-slate-900 truncate">{enquiryVehicle.title}</h4>
                 <div className="text-[11px] text-slate-500">
-                  <span>£{Number(enquiryVehicle.price).toLocaleString()}</span>
+                  {(() => {
+                    const vEff = getEffectiveListingPresentmentDisplay(enquiryVehicle);
+                    return (
+                      <span>
+                        {vEff.primaryFormatted}
+                        {vEff.isConvertedPresentment && ` (${vEff.sourceFormatted})`}
+                      </span>
+                    );
+                  })()}
                   <span className="mx-1.5">·</span>
                   <span>{enquiryVehicle.year}</span>
                   <span className="mx-1.5">·</span>
-                  <span>{enquiryVehicle.location_city || "UK"}</span>
+                  <span>{enquiryVehicle.location_city || formatBuyerCountryName(enquiryVehicle.country)}</span>
                 </div>
                 <div className="text-[10px] text-slate-600 mt-0.5 flex items-center gap-1">
                   <span>
@@ -3348,7 +3570,7 @@ export default function MarketplaceBrowseView({
                     type="tel"
                     value={enquiryBuyerPhone}
                     onChange={(e) => setEnquiryBuyerPhone(e.target.value)}
-                    placeholder="+44 7123 456789"
+                    placeholder={getRegionalPhonePlaceholder(enquiryVehicle.currency, enquiryVehicle.country)}
                     className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-400 focus:bg-white"
                   />
                   <span className="text-[10px] text-slate-400 block mt-1">
@@ -3439,11 +3661,19 @@ export default function MarketplaceBrowseView({
               <div className="min-w-0 flex-1">
                 <h4 className="text-xs font-black text-slate-900 truncate">{offerVehicle.title}</h4>
                 <div className="text-[11px] text-slate-500">
-                  <span>Listed: £{Number(offerVehicle.price).toLocaleString()}</span>
+                  {(() => {
+                    const vEff = getEffectiveListingPresentmentDisplay(offerVehicle);
+                    return (
+                      <span>
+                        Listed: {vEff.primaryFormatted}
+                        {vEff.isConvertedPresentment && ` (${vEff.sourceFormatted})`}
+                      </span>
+                    );
+                  })()}
                   <span className="mx-1.5">·</span>
                   <span>{offerVehicle.year}</span>
                   <span className="mx-1.5">·</span>
-                  <span>{offerVehicle.location_city || "UK"}</span>
+                  <span>{offerVehicle.location_city || formatBuyerCountryName(offerVehicle.country)}</span>
                 </div>
                 <div className="text-[10px] text-slate-600 mt-0.5 flex items-center gap-1">
                   <span>
@@ -3484,12 +3714,14 @@ export default function MarketplaceBrowseView({
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Your Proposed Price ({offerVehicle.currency || "GBP"}) <span className="text-rose-500">*</span>
+                    Your Proposed Price{offerVehicle.currency ? ` (${offerVehicle.currency})` : ""} <span className="text-rose-500">*</span>
                   </label>
                   <div className="relative">
-                    <span className="absolute left-3.5 top-2.5 text-xs font-bold text-slate-500">
-                      {offerVehicle.currency === "INR" ? "₹" : "£"}
-                    </span>
+                    {getCurrencyPrefixSymbol(offerVehicle.currency) && (
+                      <span className="absolute left-3.5 top-2.5 text-xs font-bold text-slate-500">
+                        {getCurrencyPrefixSymbol(offerVehicle.currency)}
+                      </span>
+                    )}
                     <input
                       type="number"
                       step="1"
@@ -3497,12 +3729,17 @@ export default function MarketplaceBrowseView({
                       value={offeredPrice}
                       onChange={(e) => setOfferedPrice(e.target.value)}
                       placeholder={String(offerVehicle.price)}
-                      className="w-full pl-8 pr-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 font-bold focus:outline-none focus:ring-2 focus:ring-amber-400 focus:bg-white"
+                      className={`w-full ${getCurrencyPrefixSymbol(offerVehicle.currency) ? "pl-8" : "pl-3.5"} pr-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 font-bold focus:outline-none focus:ring-2 focus:ring-amber-400 focus:bg-white`}
                       required
                     />
                   </div>
                   <span className="text-[10px] text-slate-400 block mt-1">
-                    Asking price: £{Number(offerVehicle.price).toLocaleString()}. Offers are subject to dealer acceptance.
+                    Asking price:{" "}
+                    {formatBuyerMonetaryAmount(offerVehicle.price, offerVehicle.currency, {
+                      minimumFractionDigits: 0,
+                      maximumFractionDigits: 2,
+                    })}
+                    . Offers are subject to dealer acceptance.
                   </span>
                 </div>
 
@@ -3514,22 +3751,20 @@ export default function MarketplaceBrowseView({
                     <button
                       type="button"
                       onClick={() => setHandoverPreference("COLLECTION")}
-                      className={`p-2.5 rounded-xl border text-xs font-bold text-left transition-all ${
-                        handoverPreference === "COLLECTION"
-                          ? "bg-amber-500/10 border-amber-500 text-slate-900"
-                          : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100"
-                      }`}
+                      className={`p-2.5 rounded-xl border text-xs font-bold text-left transition-all ${handoverPreference === "COLLECTION"
+                        ? "bg-amber-500/10 border-amber-500 text-slate-900"
+                        : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100"
+                        }`}
                     >
                       Dealership Collection
                     </button>
                     <button
                       type="button"
                       onClick={() => setHandoverPreference("DELIVERY")}
-                      className={`p-2.5 rounded-xl border text-xs font-bold text-left transition-all ${
-                        handoverPreference === "DELIVERY"
-                          ? "bg-amber-500/10 border-amber-500 text-slate-900"
-                          : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100"
-                      }`}
+                      className={`p-2.5 rounded-xl border text-xs font-bold text-left transition-all ${handoverPreference === "DELIVERY"
+                        ? "bg-amber-500/10 border-amber-500 text-slate-900"
+                        : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100"
+                        }`}
                     >
                       Dealer Delivery
                     </button>

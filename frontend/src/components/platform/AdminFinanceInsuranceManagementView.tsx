@@ -26,6 +26,18 @@ import {
   resolveFinanceInsuranceTab,
 } from "@/lib/rbac-view-permissions";
 import {
+  formatEnquiryAnnualDistance,
+  formatFICountryName,
+  formatFIMonetaryAmount,
+  formatPartnerQuoteOneLiner,
+  formatSeparatedIndicativeQuoteBuckets,
+  formatSeparatedRequestedFinanceBuckets,
+  getFIQuoteTaxNote,
+  getFIRegionalPlaceholders,
+  resolveEnquiryCountry,
+  resolveEnquiryCurrency,
+} from "@/lib/fi-currency";
+import {
   Landmark,
   Shield,
   Car,
@@ -124,10 +136,7 @@ const STATUS_CONFIG: Record<
 };
 
 function formatCurrencyValue(amount?: string | number | null, currency?: string | null): string {
-  const num = typeof amount === "number" ? amount : parseFloat(String(amount ?? "0"));
-  const safeNum = Number.isFinite(num) ? num : 0;
-  const code = (currency || "GBP").trim().toUpperCase();
-  return `${code} ${safeNum.toLocaleString()}`;
+  return formatFIMonetaryAmount(amount, currency);
 }
 
 function formatSafeTimestamp(value?: string | null, fallback = "Timestamp unavailable"): string {
@@ -170,7 +179,7 @@ function getPartnerDisplayName(enquiry: VehicleFinanceEnquiry | VehicleInsurance
 }
 
 function getEnquiryCurrency(enquiry: VehicleFinanceEnquiry | VehicleInsuranceEnquiry): string {
-  return (enquiry.currency || enquiry.listing?.currency || "GBP").trim().toUpperCase();
+  return resolveEnquiryCurrency(enquiry);
 }
 
 function getListingPriceDisplay(enquiry: VehicleFinanceEnquiry | VehicleInsuranceEnquiry): string {
@@ -178,7 +187,8 @@ function getListingPriceDisplay(enquiry: VehicleFinanceEnquiry | VehicleInsuranc
   if (raw === undefined || raw === null || raw === "") {
     return "Not listed";
   }
-  return formatCurrencyValue(raw, getEnquiryCurrency(enquiry));
+  const curr = getEnquiryCurrency(enquiry);
+  return curr ? formatCurrencyValue(raw, curr) : `${String(raw)} (Currency unavailable)`;
 }
 
 export default function AdminFinanceInsuranceManagementView() {
@@ -927,6 +937,39 @@ export default function AdminFinanceInsuranceManagementView() {
             <p className="text-2xl font-bold text-cyan-300 mt-1">{metrics?.recent_activity_count ?? 0}</p>
           </div>
         </div>
+
+        {/* Separated Currency Breakdowns (Indicative Only - No Mixed Totals) */}
+        {(() => {
+          const finBuckets = formatSeparatedRequestedFinanceBuckets(metrics?.requested_finance_by_currency);
+          const quoteBuckets = formatSeparatedIndicativeQuoteBuckets(metrics?.indicative_quotes_by_currency);
+          if (finBuckets.length === 0 && quoteBuckets.length === 0) return null;
+          return (
+            <div className="mt-4 pt-4 border-t border-white/10 relative z-10 flex flex-wrap items-center justify-between gap-3 text-[11px]">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-slate-300 font-semibold">Indicative Volume by Currency:</span>
+                {finBuckets.map((b) => (
+                  <span
+                    key={`fin-${b.currency}`}
+                    className="px-2.5 py-1 rounded-lg bg-white/10 border border-white/10 text-white font-semibold"
+                  >
+                    {b.currency} Requested Finance ({b.enquiryCount}): {b.requestedLoanTotalFormatted}
+                  </span>
+                ))}
+                {quoteBuckets.map((q) => (
+                  <span
+                    key={`qt-${q.currency}`}
+                    className="px-2.5 py-1 rounded-lg bg-indigo-500/20 border border-indigo-400/30 text-indigo-100 font-semibold"
+                  >
+                    {q.currency} Quotes ({q.approvedQuoteCount}/{q.quoteCount} approved)
+                  </span>
+                ))}
+              </div>
+              <span className="text-slate-300">
+                Indicative partner quotations only (no platform commission or settlement flow).
+              </span>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Alerts */}
@@ -1118,18 +1161,16 @@ export default function AdminFinanceInsuranceManagementView() {
                             {enquiry.listing?.title}
                           </span>
                           <span className="text-slate-500 text-[11px]">
-                            Asking: {enquiry.currency}{" "}
-                            {parseFloat(
-                              String(enquiry.listing?.price || enquiry.listing?.asking_price || "0")
-                            ).toLocaleString()}
+                            Asking: {getListingPriceDisplay(enquiry)}
                           </span>
                         </td>
                         <td className="py-3 px-4">
                           <span className="font-bold text-indigo-700 block">
-                            {enquiry.currency} {parseFloat(enquiry.requested_loan_amount || "0").toLocaleString()}
+                            {formatCurrencyValue(enquiry.requested_loan_amount, getEnquiryCurrency(enquiry))}
                           </span>
                           <span className="text-slate-500 text-[11px]">
-                            {enquiry.loan_tenure_months} mo · DP: {enquiry.currency} {parseFloat(enquiry.down_payment_amount || "0").toLocaleString()}
+                            {enquiry.loan_tenure_months} mo · DP:{" "}
+                            {formatCurrencyValue(enquiry.down_payment_amount, getEnquiryCurrency(enquiry))}
                           </span>
                         </td>
                         <td className="py-3 px-4">
@@ -1285,8 +1326,12 @@ export default function AdminFinanceInsuranceManagementView() {
                             {enquiry.insurance_type_display || enquiry.insurance_type}
                           </span>
                           <span className="text-slate-500 text-[11px]">
-                            {(enquiry.estimated_annual_mileage ?? 0).toLocaleString()} mi/yr ·{" "}
-                            {enquiry.vehicle_usage_display || enquiry.vehicle_usage}
+                            {formatEnquiryAnnualDistance(
+                              enquiry.estimated_annual_mileage,
+                              resolveEnquiryCurrency(enquiry),
+                              resolveEnquiryCountry(enquiry)
+                            )}
+                            /yr · {enquiry.vehicle_usage_display || enquiry.vehicle_usage}
                           </span>
                         </td>
                         <td className="py-3 px-4">
@@ -1590,15 +1635,10 @@ export default function AdminFinanceInsuranceManagementView() {
                       </td>
                       <td className="py-3 px-4 font-semibold text-slate-800">{q.partner_name}</td>
                       <td className="py-3 px-4 text-slate-700">
-                        {q.enquiry_type === "FINANCE" ? (
-                          <span>
-                            {q.currency} {q.offered_loan_amount} · {q.currency} {q.monthly_instalment}/mo · APR {q.apr_percent}% ({q.loan_term_months}m)
-                          </span>
-                        ) : (
-                          <span>
-                            {q.insurer_name} · {q.currency} {q.annual_premium}/yr
-                          </span>
-                        )}
+                        <div>{formatPartnerQuoteOneLiner(q)}</div>
+                        <div className="text-[10px] text-slate-500 mt-0.5">
+                          {getFIQuoteTaxNote(q.currency, q.country)}
+                        </div>
                       </td>
                       <td className="py-3 px-4 font-mono text-slate-600">{q.valid_until}</td>
                       <td className="py-3 px-4">
@@ -1739,7 +1779,10 @@ export default function AdminFinanceInsuranceManagementView() {
                 <span className="font-bold text-slate-900 block font-mono">{selectedEnquiry.enquiry_number}</span>
                 <span className="text-slate-600 block">Vehicle: {selectedEnquiry.listing?.title}</span>
                 <span className="text-slate-500 block">
-                  Region: <strong>{eligibleCountry || (getEnquiryCurrency(selectedEnquiry) === "INR" ? "IN" : "GB")}</strong>
+                  Region:{" "}
+                  <strong>
+                    {eligibleCountry || resolveEnquiryCountry(selectedEnquiry) || "Unspecified"}
+                  </strong>
                   {" · "}
                   Category: <strong>{"requested_loan_amount" in selectedEnquiry ? "Finance" : "Insurance"}</strong>
                 </span>
@@ -1777,7 +1820,7 @@ export default function AdminFinanceInsuranceManagementView() {
                         ? "No partners have been registered in the Partner Directory yet."
                         : `No active compatible partners match this ${
                             "requested_loan_amount" in selectedEnquiry ? "Finance" : "Insurance"
-                          } enquiry (${eligibleCountry || (getEnquiryCurrency(selectedEnquiry) === "INR" ? "IN" : "GB")}).`}
+                          } enquiry (${eligibleCountry || resolveEnquiryCountry(selectedEnquiry) || "Unspecified"}).`}
                     </p>
                     <p className="text-[11px] text-amber-800">
                       Only active partners matching the enquiry category, destination country, and supported products can be assigned.
@@ -1877,7 +1920,7 @@ export default function AdminFinanceInsuranceManagementView() {
                     <label className="block text-[11px] font-semibold text-slate-600 mb-1">APR / Premium Rate</label>
                     <input
                       type="text"
-                      placeholder="e.g. 7.9% APR or £650/yr"
+                      placeholder={getFIRegionalPlaceholders(getEnquiryCurrency(selectedEnquiry)).aprOrPremiumExample}
                       value={statusQuoteApr}
                       onChange={(e) => setStatusQuoteApr(e.target.value)}
                       className="w-full text-xs border border-slate-300 rounded-lg p-2 text-slate-800"
@@ -1887,7 +1930,7 @@ export default function AdminFinanceInsuranceManagementView() {
                     <label className="block text-[11px] font-semibold text-slate-600 mb-1">Monthly Payment</label>
                     <input
                       type="text"
-                      placeholder="e.g. £285.50/mo"
+                      placeholder={getFIRegionalPlaceholders(getEnquiryCurrency(selectedEnquiry)).monthlyExample}
                       value={statusQuoteMonthly}
                       onChange={(e) => setStatusQuoteMonthly(e.target.value)}
                       className="w-full text-xs border border-slate-300 rounded-lg p-2 text-slate-800"
@@ -1914,7 +1957,7 @@ export default function AdminFinanceInsuranceManagementView() {
                   rows={2}
                   value={statusBuyerRemarks}
                   onChange={(e) => setStatusBuyerRemarks(e.target.value)}
-                  placeholder="e.g. Partner has offered 7.9% APR. Please contact them at 0800-123456 with reference QUOTE-X88."
+                  placeholder="e.g. Partner offered 7.9% indicative APR. Reference QUOTE-X88."
                   className="w-full text-sm border border-slate-300 rounded-xl p-2.5 text-slate-800 focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
@@ -2046,7 +2089,7 @@ export default function AdminFinanceInsuranceManagementView() {
                     type="tel"
                     value={partnerForm.contact_phone}
                     onChange={(e) => setPartnerForm({ ...partnerForm, contact_phone: e.target.value })}
-                    placeholder="+44 20 7946 0990"
+                    placeholder={getFIRegionalPlaceholders(partnerCountriesStr.includes("IN") && !partnerCountriesStr.includes("GB") ? "IN" : "").phonePlaceholder}
                     className="w-full text-sm border border-slate-300 rounded-xl px-3 py-2 text-slate-800"
                   />
                 </div>
@@ -2072,7 +2115,7 @@ export default function AdminFinanceInsuranceManagementView() {
                     type="text"
                     value={partnerCountriesStr}
                     onChange={(e) => setPartnerCountriesStr(e.target.value)}
-                    placeholder="GB, IN, US"
+                    placeholder="GB, IN"
                     className="w-full text-sm border border-slate-300 rounded-xl px-3 py-2 text-slate-800 font-mono"
                   />
                 </div>
@@ -2357,9 +2400,13 @@ export default function AdminFinanceInsuranceManagementView() {
                       </span>
                     </div>
                     <div>
-                      <span className="text-slate-400 block">Annual Mileage</span>
+                      <span className="text-slate-400 block">Annual Distance</span>
                       <span className="font-semibold text-slate-800">
-                        {(selectedEnquiry.estimated_annual_mileage ?? 0).toLocaleString()} miles
+                        {formatEnquiryAnnualDistance(
+                          selectedEnquiry.estimated_annual_mileage,
+                          currencyCode,
+                          resolveEnquiryCountry(selectedEnquiry)
+                        )}
                       </span>
                     </div>
                     <div>
@@ -2519,16 +2566,17 @@ export default function AdminFinanceInsuranceManagementView() {
             <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
               <div><strong>Partner:</strong> {selectedQuoteReview.partner_name}</div>
               <div><strong>Type:</strong> {selectedQuoteReview.enquiry_type}</div>
-              {selectedQuoteReview.enquiry_type === "FINANCE" ? (
+              <div className="space-y-1 text-[11px] text-slate-600">
                 <div>
-                  <strong>Terms:</strong> {selectedQuoteReview.currency} {selectedQuoteReview.offered_loan_amount} ·{" "}
-                  {selectedQuoteReview.monthly_instalment}/mo · APR {selectedQuoteReview.apr_percent}% · {selectedQuoteReview.loan_term_months}m
+                  <strong>Terms:</strong> {formatPartnerQuoteOneLiner(selectedQuoteReview)}
                 </div>
-              ) : (
                 <div>
-                  <strong>Terms:</strong> {selectedQuoteReview.insurer_name} · {selectedQuoteReview.currency} {selectedQuoteReview.annual_premium}/yr
+                  <strong>Market:</strong> {formatFICountryName(selectedQuoteReview.country)} ({selectedQuoteReview.currency})
                 </div>
-              )}
+                <div className="text-amber-800 font-medium">
+                  {getFIQuoteTaxNote(selectedQuoteReview.currency, selectedQuoteReview.country)}
+                </div>
+              </div>
               <div><strong>Valid Until:</strong> {selectedQuoteReview.valid_until}</div>
               {selectedQuoteReview.conditions && <div><strong>Conditions:</strong> {selectedQuoteReview.conditions}</div>}
               {selectedQuoteReview.partner_remarks && <div><strong>Partner Remarks:</strong> {selectedQuoteReview.partner_remarks}</div>}

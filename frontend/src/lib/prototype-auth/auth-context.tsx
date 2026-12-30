@@ -187,12 +187,15 @@ export function mapBackendUserToPrototypeUser(backendUser: BackendUserProfile): 
     roleLabel,
     organizationId: orgId,
     organizationName: orgName,
-    jurisdiction: "GB-ENG",
+    jurisdiction: primaryOrg?.jurisdiction || backendUser.preferred_country || primaryOrg?.country || "",
     tenantType,
     permissions: Array.isArray(backendUser.permissions) ? backendUser.permissions : permissions,
     first_name: backendUser.first_name,
     last_name: backendUser.last_name,
     phone_number: backendUser.phone_number,
+    preferred_country: backendUser.preferred_country,
+    preferred_currency: backendUser.preferred_currency,
+    ip_suggested_country: backendUser.ip_suggested_country,
     status: backendUser.status,
     rawRoles: backendUser.roles,
     activeRole: activeBackendRole,
@@ -480,6 +483,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       await api.auth.logout();
     } finally {
       tokenStorage.clearTokens();
+      if (typeof window !== "undefined") {
+        window.localStorage.removeItem("dx_preferred_country");
+      }
       setUser(null);
       setMfaChallenge(null);
       setIsLoading(false);
@@ -511,7 +517,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const updateProfile = async (data: { first_name?: string; last_name?: string; phone_number?: string }): Promise<boolean> => {
+  const updateProfile = async (data: {
+    first_name?: string;
+    last_name?: string;
+    phone_number?: string;
+    preferred_country?: string;
+    preferred_currency?: string;
+  }): Promise<boolean> => {
     try {
       setIsLoading(true);
       const updatedProfile = await api.users.updateMe(data);

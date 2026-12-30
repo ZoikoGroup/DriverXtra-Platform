@@ -30,6 +30,12 @@ from apps.workshops.models import (
     WorkshopRefundStatusChoices,
 )
 from platform_core.audit.writer import record_audit_entry
+from platform_core.regional.money import (
+    get_currency_exponent,
+    is_valid_iso_currency_code,
+    quantize_for_currency,
+    to_minor_units,
+)
 from apps.notifications.services import create_notification
 from apps.workshops.notification_helpers import (
     buyer_workshop_booking_link,
@@ -55,22 +61,26 @@ class WorkshopRefundService:
     def get_provider_for_currency(cls, currency: str, preferred_provider: Optional[str] = None) -> BasePaymentProvider:
         """
         Resolves payment gateway provider strictly compatible with currency.
-        INR -> Razorpay
-        GBP / Other -> Stripe
+        INR -> Razorpay; non-INR supported ISO currencies -> Stripe.
+        Rejects missing/unsupported currencies and conflicting preferred_provider overrides.
         """
         c_clean = (currency or '').strip().upper()
-        if c_clean == 'INR':
-            return RazorpayPaymentProvider()
-        elif c_clean == 'GBP':
-            return StripePaymentProvider()
+        if not c_clean or not is_valid_iso_currency_code(c_clean):
+            raise DjangoValidationError(f"Unsupported or missing currency '{currency}' for workshop refund.")
 
+        expected_provider = 'RAZORPAY' if c_clean == 'INR' else 'STRIPE'
         if preferred_provider:
             p_clean = preferred_provider.strip().upper()
-            if p_clean == 'RAZORPAY':
-                return RazorpayPaymentProvider()
-            elif p_clean == 'STRIPE':
-                return StripePaymentProvider()
+            if p_clean not in ('RAZORPAY', 'STRIPE'):
+                raise DjangoValidationError(f"Unsupported refund provider '{preferred_provider}'.")
+            if p_clean != expected_provider:
+                raise DjangoValidationError(
+                    f"Payment provider '{p_clean}' cannot process refunds in currency '{c_clean}' "
+                    f"(expected '{expected_provider}')."
+                )
 
+        if expected_provider == 'RAZORPAY':
+            return RazorpayPaymentProvider()
         return StripePaymentProvider()
 
     @classmethod
@@ -87,10 +97,16 @@ class WorkshopRefundService:
         work_order = getattr(booking, 'work_order', None)
         currency = (booking.workshop.currency or 'GBP').upper()
 
-        deposit_collected = Decimal('0.00')
-        deposit_already_refunded = Decimal('0.00')
-        balance_collected = Decimal('0.00')
-        balance_already_refunded = Decimal('0.00')
+        q_func = (
+            (lambda val: quantize_for_currency(val, currency))
+            if is_valid_iso_currency_code(currency)
+            else (lambda val: val.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+        )
+
+        deposit_collected = q_func(Decimal('0.00'))
+        deposit_already_refunded = q_func(Decimal('0.00'))
+        balance_collected = q_func(Decimal('0.00'))
+        balance_already_refunded = q_func(Decimal('0.00'))
 
         refundable_deposits: List[Tuple[WorkshopQuotation, Decimal]] = []
         refundable_payments: List[Tuple[WorkOrderPayment, Decimal]] = []
@@ -118,22 +134,27 @@ class WorkshopRefundService:
             # Check quotation deposits directly
             quotations = booking.quotations.all()
             for q in quotations:
-                if q.currency:
-                    currency = q.currency.upper()
-                q_amt = (q.deposit_amount or Decimal('0.00')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                q_curr = (q.currency or currency).upper()
+                q_round = (
+                    (lambda val: quantize_for_currency(val, q_curr))
+                    if is_valid_iso_currency_code(q_curr)
+                    else q_func
+                )
+                currency = q_curr
+                q_amt = q_round(q.deposit_amount or Decimal('0.00'))
                 if q.deposit_status in (DepositStatusChoices.PAID, DepositStatusChoices.REFUNDED) and q_amt > Decimal('0.00'):
                     deposit_collected += q_amt
 
                     # Determine prior refunds for this quotation from WorkshopRefund
                     q_rfnds = existing_booking_refunds.filter(quotation=q)
                     if q_rfnds.exists():
-                        q_refunded = (q_rfnds.aggregate(total=models.Sum('amount'))['total'] or Decimal('0.00')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                        q_refunded = q_round(q_rfnds.aggregate(total=models.Sum('amount'))['total'] or Decimal('0.00'))
                     else:
                         # Legacy fallback: if deposit_status is REFUNDED and no WorkshopRefund row exists
-                        q_refunded = q_amt if q.deposit_status == DepositStatusChoices.REFUNDED else Decimal('0.00')
+                        q_refunded = q_amt if q.deposit_status == DepositStatusChoices.REFUNDED else q_round(Decimal('0.00'))
 
                     deposit_already_refunded += q_refunded
-                    q_remaining = max(Decimal('0.00'), q_amt - q_refunded).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                    q_remaining = q_round(max(Decimal('0.00'), q_amt - q_refunded))
 
                     if q.deposit_status == DepositStatusChoices.PAID and q_remaining > Decimal('0.00'):
                         refundable_deposits.append((q, q_remaining))
@@ -145,9 +166,14 @@ class WorkshopRefundService:
 
             wops = list(work_order.payments.all())
             for p in wops:
-                if p.currency:
-                    currency = p.currency.upper()
-                p_amt = (p.amount or Decimal('0.00')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                p_curr = (p.currency or currency).upper()
+                p_round = (
+                    (lambda val: quantize_for_currency(val, p_curr))
+                    if is_valid_iso_currency_code(p_curr)
+                    else q_func
+                )
+                currency = p_curr
+                p_amt = p_round(p.amount or Decimal('0.00'))
 
                 # Only evaluate verified collected or previously refunded payments
                 if p.status in (WorkOrderPaymentStatusChoices.SUCCESS, WorkOrderPaymentStatusChoices.REFUNDED) and p_amt > Decimal('0.00'):
@@ -160,24 +186,30 @@ class WorkshopRefundService:
                     # Determine prior refunds for this payment from WorkshopRefund
                     p_rfnds = existing_booking_refunds.filter(work_order_payment=p)
                     if p_rfnds.exists():
-                        p_refunded = (p_rfnds.aggregate(total=models.Sum('amount'))['total'] or Decimal('0.00')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                        p_refunded = p_round(p_rfnds.aggregate(total=models.Sum('amount'))['total'] or Decimal('0.00'))
                     else:
                         # Legacy fallback: if payment status is REFUNDED and no WorkshopRefund row exists
-                        p_refunded = p_amt if p.status == WorkOrderPaymentStatusChoices.REFUNDED else Decimal('0.00')
+                        p_refunded = p_amt if p.status == WorkOrderPaymentStatusChoices.REFUNDED else p_round(Decimal('0.00'))
 
                     if is_deposit:
                         deposit_already_refunded += p_refunded
                     else:
                         balance_already_refunded += p_refunded
 
-                    p_remaining = max(Decimal('0.00'), p_amt - p_refunded).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                    p_remaining = q_round_val = p_round(max(Decimal('0.00'), p_amt - p_refunded))
+                    _ = q_round_val
 
                     if p_remaining > Decimal('0.00'):
                         refundable_payments.append((p, p_remaining))
 
-        total_collected = (deposit_collected + balance_collected).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        total_already_refunded = (deposit_already_refunded + balance_already_refunded).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        net_refundable = max(Decimal('0.00'), total_collected - total_already_refunded).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        final_round = (
+            (lambda val: quantize_for_currency(val, currency))
+            if is_valid_iso_currency_code(currency)
+            else q_func
+        )
+        total_collected = final_round(deposit_collected + balance_collected)
+        total_already_refunded = final_round(deposit_already_refunded + balance_already_refunded)
+        net_refundable = final_round(max(Decimal('0.00'), total_collected - total_already_refunded))
 
         return {
             "deposit_collected": str(deposit_collected),
@@ -290,7 +322,8 @@ class WorkshopRefundService:
                 rfnd_num = candidate_rfnd_num
 
                 target_curr = (q.currency or currency).upper()
-                p_provider = 'RAZORPAY' if target_curr == 'INR' else 'STRIPE'
+                provider_obj = cls.get_provider_for_currency(target_curr)
+                p_provider = provider_obj.provider_name
                 pay_ref = q.deposit_transaction_id or q.deposit_order_id or ''
 
                 if p_provider.upper() == 'RAZORPAY':
@@ -303,7 +336,9 @@ class WorkshopRefundService:
                     booking=locked_booking,
                     quotation=q,
                     amount=q_remaining,
-                    currency=(q.currency or currency).upper(),
+                    amount_minor=to_minor_units(q_remaining, target_curr) if is_valid_iso_currency_code(target_curr) else None,
+                    currency=target_curr,
+                    currency_minor_exponent=get_currency_exponent(target_curr) if is_valid_iso_currency_code(target_curr) else 2,
                     status=WorkshopRefundStatusChoices.PROCESSING,
                     gateway_provider=p_provider,
                     payment_reference=pay_ref,
@@ -323,7 +358,8 @@ class WorkshopRefundService:
                 rfnd_num = candidate_rfnd_num
 
                 target_curr = p.currency.upper()
-                p_provider = 'RAZORPAY' if target_curr == 'INR' else 'STRIPE'
+                provider_obj = cls.get_provider_for_currency(target_curr, preferred_provider=p.provider)
+                p_provider = provider_obj.provider_name
                 pay_ref = p.provider_payment_id or p.provider_order_id or ''
 
                 if p_provider.upper() == 'RAZORPAY':
@@ -337,7 +373,9 @@ class WorkshopRefundService:
                     work_order=locked_wo,
                     work_order_payment=p,
                     amount=p_remaining,
-                    currency=p.currency.upper(),
+                    amount_minor=to_minor_units(p_remaining, target_curr) if is_valid_iso_currency_code(target_curr) else None,
+                    currency=target_curr,
+                    currency_minor_exponent=get_currency_exponent(target_curr) if is_valid_iso_currency_code(target_curr) else 2,
                     status=WorkshopRefundStatusChoices.PROCESSING,
                     gateway_provider=p_provider,
                     payment_reference=pay_ref,
@@ -585,7 +623,7 @@ class WorkshopRefundService:
         """
         with transaction.atomic():
             locked_refund = (
-                WorkshopRefund.objects.select_for_update()
+                WorkshopRefund.objects.select_for_update(of=('self',))
                 .select_related('booking', 'work_order', 'quotation', 'work_order_payment')
                 .get(id=refund_id)
             )
@@ -627,7 +665,7 @@ class WorkshopRefundService:
 
         with transaction.atomic():
             locked_refund = (
-                WorkshopRefund.objects.select_for_update()
+                WorkshopRefund.objects.select_for_update(of=('self',))
                 .select_related('booking', 'quotation', 'work_order_payment')
                 .get(id=refund_id)
             )

@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useCallback } from "react";
 import { api, ApiError, FinanceInsurancePartner } from "@/lib/api/client";
+import { formatFICountryName } from "@/lib/fi-currency";
 import { Building2, ShieldCheck, Globe, Save, RefreshCw } from "lucide-react";
 
 export default function PartnerProfileView() {
@@ -130,6 +131,12 @@ export default function PartnerProfileView() {
               <div className="font-bold text-slate-900">
                 Countries: {profile.supported_countries?.join(", ") || "—"}
               </div>
+              {profile.organisation_country && (
+                <div className="text-[11px] text-slate-600">
+                  Home Market: {formatFICountryName(profile.organisation_country)}
+                  {profile.organisation_currency ? ` (${profile.organisation_currency})` : ""}
+                </div>
+              )}
               <div className="text-[11px] text-slate-500">
                 Products: {profile.supported_products?.join(", ") || "—"}
               </div>

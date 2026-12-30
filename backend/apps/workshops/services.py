@@ -136,7 +136,7 @@ class BookingService:
     @classmethod
     def accept_booking(cls, booking: WorkshopBooking, actor: User, internal_notes: str = '') -> WorkshopBooking:
         with transaction.atomic():
-            booking = WorkshopBooking.objects.select_for_update().select_related('assigned_technician').get(id=booking.id)
+            booking = WorkshopBooking.objects.select_for_update(of=('self',)).select_related('assigned_technician').get(id=booking.id)
             previous_tech = booking.assigned_technician
             if booking.status not in (BookingStatusChoices.REQUESTED, BookingStatusChoices.UNDER_REVIEW):
                 raise DjangoValidationError(f"Cannot accept booking in current status: {booking.status}")
@@ -179,7 +179,7 @@ class BookingService:
             raise DjangoValidationError("A rejection reason is mandatory.")
 
         with transaction.atomic():
-            booking = WorkshopBooking.objects.select_for_update().select_related('assigned_technician').get(id=booking.id)
+            booking = WorkshopBooking.objects.select_for_update(of=('self',)).select_related('assigned_technician').get(id=booking.id)
             previous_tech = booking.assigned_technician
             if booking.status in (BookingStatusChoices.CONFIRMED, BookingStatusChoices.CANCELLED, BookingStatusChoices.REJECTED):
                 raise DjangoValidationError(f"Cannot reject booking in current status: {booking.status}")
@@ -234,7 +234,7 @@ class BookingService:
         with transaction.atomic():
             # Lock the workshop profile row to serialize concurrent scheduling
             workshop = WorkshopProfile.objects.select_for_update().get(id=booking.workshop_id)
-            booking = WorkshopBooking.objects.select_for_update().select_related('assigned_technician').get(id=booking.id)
+            booking = WorkshopBooking.objects.select_for_update(of=('self',)).select_related('assigned_technician').get(id=booking.id)
             previous_tech = booking.assigned_technician
 
             if booking.status in (BookingStatusChoices.CANCELLED, BookingStatusChoices.REJECTED):
@@ -411,7 +411,7 @@ class QuotationService:
                 .values_list('id', flat=True)
             )
             # Lock booking row to prevent concurrent version assignment races
-            booking = WorkshopBooking.objects.select_for_update().select_related('assigned_technician').get(id=booking.id)
+            booking = WorkshopBooking.objects.select_for_update(of=('self',)).select_related('assigned_technician').get(id=booking.id)
             previous_tech = booking.assigned_technician
 
             if requires_deposit is None and getattr(booking.workshop, 'requires_deposit', False):
@@ -536,6 +536,14 @@ class QuotationService:
                 raise DjangoValidationError(f"Only draft quotations can be issued (current: {quotation.status}).")
             if quotation.line_items.count() == 0:
                 raise DjangoValidationError("Cannot issue an empty quotation with no line items.")
+
+            # Enforce statutory tax compliance before issuing
+            tax_doc_type = (quotation.tax_breakdown or {}).get('document_type')
+            if tax_doc_type == 'BLOCKED':
+                review_reason = (quotation.tax_breakdown or {}).get('review_reason') or (
+                    "Tax invoicing is blocked pending workshop tax registration or place-of-supply verification."
+                )
+                raise DjangoValidationError(f"Cannot issue quotation with blocked tax status: {review_reason}")
 
             # Supersede any previously ISSUED quotation for this booking
             previous_ids = list(
@@ -739,6 +747,16 @@ class WorkOrderService:
         if quotation.booking.workshop_id != booking.workshop_id:
             raise DjangoValidationError("The quotation and booking must belong to the same workshop.")
 
+        from platform_core.regional import get_default_odometer_unit_for_country
+        from platform_core.regional.validators import normalize_country_code
+
+        workshop_country = normalize_country_code(getattr(booking.workshop, 'country', None))
+        default_odometer_unit = (
+            get_default_odometer_unit_for_country(workshop_country)
+            if workshop_country in ('IN', 'GB')
+            else 'mi'
+        )
+
         try:
             with transaction.atomic():
                 work_order = WorkOrder(
@@ -753,7 +771,7 @@ class WorkOrderService:
                     vehicle_registration_plate=booking.vehicle_registration_plate,
                     vehicle_vin=booking.vehicle_vin,
                     current_odometer=booking.current_odometer,
-                    odometer_unit=booking.odometer_unit or (booking.vehicle.odometer_unit if booking.vehicle_id else 'mi'),
+                    odometer_unit=booking.odometer_unit or (booking.vehicle.odometer_unit if booking.vehicle_id and booking.vehicle.odometer_unit else default_odometer_unit),
                     lead_technician=booking.assigned_technician,
                     assigned_by=actor if booking.assigned_technician else None,
                     assigned_at=timezone.now() if booking.assigned_technician else None,
@@ -874,7 +892,7 @@ class WorkOrderService:
         """
         with transaction.atomic():
             work_order = (
-                WorkOrder.objects.select_for_update()
+                WorkOrder.objects.select_for_update(of=('self',))
                 .select_related('workshop', 'workshop__organisation', 'lead_technician', 'booking')
                 .get(id=work_order.id)
             )
@@ -1719,7 +1737,7 @@ class WorkOrderService:
 
         with transaction.atomic():
             locked_entry = (
-                WorkOrderLabourEntry.objects.select_for_update()
+                WorkOrderLabourEntry.objects.select_for_update(of=('self',))
                 .select_related('work_order', 'work_order__workshop', 'task')
                 .get(id=entry.id)
             )
@@ -2101,6 +2119,12 @@ class ChangeOrderService:
                 raise DjangoValidationError("Cannot submit an empty change order with no line items.")
 
             change_order.recalculate_totals(commit=True)
+            tax_doc_type = (change_order.tax_breakdown or {}).get('document_type')
+            if tax_doc_type == 'BLOCKED':
+                review_reason = (change_order.tax_breakdown or {}).get('review_reason') or (
+                    "Tax invoicing is blocked pending workshop tax registration or place-of-supply verification."
+                )
+                raise DjangoValidationError(f"Cannot submit change order with blocked tax status: {review_reason}")
             return cls._submit_change_order_internal(change_order, actor)
 
     @classmethod

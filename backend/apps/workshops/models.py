@@ -11,6 +11,13 @@ from django.utils import timezone
 from django.utils.text import slugify
 
 from common.models import BaseUUIDModel
+from platform_core.regional.money import (
+    CurrencyDecimalNormalizationMixin,
+    get_currency_exponent,
+    is_valid_iso_currency_code,
+    quantize_for_currency,
+    to_minor_units,
+)
 from apps.organisations.models import Organisation, OrganisationTypeChoices
 
 
@@ -263,6 +270,26 @@ class WorkshopProfile(BaseUUIDModel):
     def __str__(self):
         return f"{self.display_name} ({self.organisation.slug})"
 
+    def __init__(self, *args, **kwargs):
+        self._init_complete = False
+        self._country_explicitly_set = 'country' in kwargs and kwargs.get('country') is not None
+        super().__init__(*args, **kwargs)
+        self._init_complete = True
+
+    def __setattr__(self, name, value):
+        if name == 'country' and getattr(self, '_init_complete', False):
+            self._country_explicitly_set = True
+        super().__setattr__(name, value)
+
+    def clean_fields(self, exclude=None):
+        was_explicit = getattr(self, '_country_explicitly_set', False)
+        self._init_complete = False
+        try:
+            super().clean_fields(exclude=exclude)
+        finally:
+            self._init_complete = True
+            self._country_explicitly_set = was_explicit
+
     @property
     def display_name(self) -> str:
         """Returns business trading name, falling back to canonical organisation name."""
@@ -270,6 +297,11 @@ class WorkshopProfile(BaseUUIDModel):
 
     def clean(self):
         super().clean()
+        from platform_core.regional.validators import normalize_country_code
+
+        explicit_country = getattr(self, '_country_explicitly_set', False)
+        normalized_country = normalize_country_code(self.country) if self.country else ''
+
         if self.organisation_id:
             org = self.organisation
             if org.type != OrganisationTypeChoices.WORKSHOP:
@@ -283,8 +315,37 @@ class WorkshopProfile(BaseUUIDModel):
                 raise ValidationError({
                     'currency': f"Workshop currency '{self.currency}' conflicts with organisation's regional currency '{expected_currency}'."
                 })
+            org_country = (org.country or '').strip().upper()
             if not self.country:
-                self.country = org.country
+                self.country = org_country
+            elif self._state.adding:
+                if not explicit_country:
+                    self.country = org_country
+                else:
+                    candidate_country = normalized_country or self.country.strip().upper()
+                    if candidate_country != org_country:
+                        raise ValidationError({
+                            'country': f"Workshop country '{self.country}' conflicts with organisation's authoritative country '{org_country}'."
+                        })
+                    self.country = candidate_country
+            else:
+                old_country = (
+                    WorkshopProfile.objects.filter(pk=self.pk)
+                    .values_list('country', flat=True)
+                    .first()
+                )
+                candidate_country = normalized_country or self.country.strip().upper()
+                country_changed = (
+                    old_country is not None
+                    and candidate_country != (old_country or '').strip().upper()
+                )
+                if country_changed and candidate_country != org_country:
+                    raise ValidationError({
+                        'country': f"Workshop country '{self.country}' conflicts with organisation's authoritative country '{org_country}'."
+                    })
+                self.country = candidate_country
+        elif normalized_country:
+            self.country = normalized_country
         if self.currency:
             self.currency = self.currency.strip().upper()
 
@@ -971,7 +1032,16 @@ class QuotationLineItemQuerySet(models.QuerySet):
             return super().bulk_create(objs, *args, **kwargs)
 
 
-class WorkshopQuotation(BaseUUIDModel):
+class WorkshopQuotation(CurrencyDecimalNormalizationMixin, BaseUUIDModel):
+    currency_amount_fields = (
+        'subtotal_labour',
+        'subtotal_parts',
+        'subtotal_other',
+        'discount_amount',
+        'tax_amount',
+        'total_amount',
+        'deposit_amount',
+    )
     """
     Official formal estimate/quote provided by workshop for a booking.
     Supports versioning, line items breakdown, configurable taxes, and customer response.
@@ -998,26 +1068,26 @@ class WorkshopQuotation(BaseUUIDModel):
 
     # Financial Breakdown (Strict Decimal arithmetic)
     subtotal_labour = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
     )
     subtotal_parts = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
     )
     subtotal_other = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
     )
     discount_amount = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
     )
@@ -1029,18 +1099,24 @@ class WorkshopQuotation(BaseUUIDModel):
         help_text="Configured or computed tax rate (e.g. 20.00 for 20% VAT, or 0.00 if exempt/unregistered).",
     )
     tax_amount = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
     )
     total_amount = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
     )
     currency = models.CharField(max_length=3, blank=True, default='')
+    currency_minor_exponent = models.PositiveSmallIntegerField(default=2)
+    country_code = models.CharField(max_length=2, blank=True, default='')
+    tax_scheme = models.CharField(max_length=20, blank=True, default='')
+    tax_amount_minor = models.BigIntegerField(null=True, blank=True)
+    total_amount_minor = models.BigIntegerField(null=True, blank=True)
+    deposit_amount_minor = models.BigIntegerField(null=True, blank=True)
     tax_breakdown = models.JSONField(
         default=dict,
         blank=True,
@@ -1060,8 +1136,8 @@ class WorkshopQuotation(BaseUUIDModel):
         help_text="Configured deposit percentage (e.g. 20.00 for 20%).",
     )
     deposit_amount = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
         help_text="Calculated or explicitly specified deposit amount.",
@@ -1217,9 +1293,34 @@ class WorkshopQuotation(BaseUUIDModel):
                 else:
                     other += item.line_total
 
-        self.subtotal_labour = labour.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        self.subtotal_parts = parts.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        self.subtotal_other = other.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        booking_obj = getattr(self, 'booking', None)
+        workshop_for_curr = getattr(booking_obj, 'workshop', None) if booking_obj else None
+        org_for_curr = getattr(workshop_for_curr, 'organisation', None) if workshop_for_curr else None
+        eff_country = (
+            (getattr(workshop_for_curr, 'country', '') or getattr(org_for_curr, 'country', '') or '').strip().upper()
+        )
+        eff_currency = (
+            (self.currency or getattr(workshop_for_curr, 'currency', '') or '').strip().upper()
+        )
+        from platform_core.regional.money import (
+            get_currency_exponent,
+            is_valid_iso_currency_code,
+            quantize_for_currency,
+            to_minor_units,
+        )
+        from platform_core.regional.specs import get_global_country_config
+
+        if not eff_currency and eff_country:
+            meta = get_global_country_config(eff_country)
+            eff_currency = meta.default_currency.value if meta else ''
+        if eff_currency and is_valid_iso_currency_code(eff_currency):
+            self.subtotal_labour = quantize_for_currency(labour, eff_currency)
+            self.subtotal_parts = quantize_for_currency(parts, eff_currency)
+            self.subtotal_other = quantize_for_currency(other, eff_currency)
+        else:
+            self.subtotal_labour = labour.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            self.subtotal_parts = parts.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            self.subtotal_other = other.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
 
         gross = self.subtotal_labour + self.subtotal_parts + self.subtotal_other
         net_subtotal = gross - self.discount_amount
@@ -1227,12 +1328,13 @@ class WorkshopQuotation(BaseUUIDModel):
             net_subtotal = Decimal('0.00')
 
         # Statutory Tax Engine Integration
-        booking_obj = getattr(self, 'booking', None)
         if self.pk and booking_obj and self.line_items.exists():
-            workshop = getattr(booking_obj, 'workshop', None)
-            org = getattr(workshop, 'organisation', None) if workshop else None
-            country_code = getattr(workshop, 'country', 'GB') or 'GB'
-            supplier_jur = getattr(org, 'jurisdiction', None) or ('GB-ENG' if country_code == 'GB' else 'IN-TG')
+            workshop = workshop_for_curr
+            org = org_for_curr
+            country_code = eff_country or 'GB'
+            spec_q = get_global_country_config(country_code)
+            default_jur = spec_q.default_jurisdiction if spec_q else ('GB-ENG' if country_code == 'GB' else 'IN-TG')
+            supplier_jur = getattr(org, 'jurisdiction', None) or default_jur
             supplier_tax_id = getattr(org, 'tax_id', '') or ''
 
             from platform_core.tax.choices import SupplierRegistrationState
@@ -1258,7 +1360,7 @@ class WorkshopQuotation(BaseUUIDModel):
                 supplier_tax_id=supplier_tax_id,
                 supplier_registration_state=supp_state,
                 can_collect_tax=getattr(workshop, 'can_collect_tax', False),
-                currency=self.currency or (workshop.currency if workshop else 'GBP'),
+                currency=eff_currency or (spec_q.default_currency.value if spec_q else 'GBP'),
                 transaction_date=self.created_at.strftime('%Y-%m-%d') if self.created_at else timezone.now().strftime('%Y-%m-%d'),
                 customer_jurisdiction=getattr(buyer_profile, 'state_province', None) or None,
                 customer_address_on_record=buyer_addr or None,
@@ -1289,8 +1391,11 @@ class WorkshopQuotation(BaseUUIDModel):
                 discount_amount=self.discount_amount,
             )
 
+            from platform_core.tax.choices import DocumentType
             self.tax_breakdown = tax_res.to_snapshot()
-            if not getattr(workshop, 'can_collect_tax', False):
+            self.country_code = country_code[:2]
+            self.tax_scheme = tax_res.tax_scheme.value
+            if not getattr(workshop, 'can_collect_tax', False) or tax_res.document_type == DocumentType.BLOCKED:
                 self.tax_amount = Decimal('0.00')
                 self.total_amount = net_subtotal
                 self.tax_rate_percent = Decimal('0.00')
@@ -1301,30 +1406,47 @@ class WorkshopQuotation(BaseUUIDModel):
         else:
             booking_obj = getattr(self, 'booking', None)
             workshop = getattr(booking_obj, 'workshop', None) if booking_obj else None
+            self.country_code = eff_country[:2] if eff_country else self.country_code
             if not getattr(workshop, 'can_collect_tax', False):
                 self.tax_amount = Decimal('0.00')
                 self.total_amount = net_subtotal
                 self.tax_rate_percent = Decimal('0.00')
             else:
                 tax_mult = (self.tax_rate_percent / Decimal('100.00'))
-                self.tax_amount = (net_subtotal * tax_mult).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-                self.total_amount = (net_subtotal + self.tax_amount).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                if eff_currency and is_valid_iso_currency_code(eff_currency):
+                    self.tax_amount = quantize_for_currency(net_subtotal * tax_mult, eff_currency)
+                    self.total_amount = quantize_for_currency(net_subtotal + self.tax_amount, eff_currency)
+                else:
+                    self.tax_amount = (net_subtotal * tax_mult).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                    self.total_amount = (net_subtotal + self.tax_amount).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
 
         # Deposit recalculation
         if self.requires_deposit:
             if self.deposit_percentage > Decimal('0.00'):
-                self.deposit_amount = (self.total_amount * (self.deposit_percentage / Decimal('100.00'))).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                dep_raw = self.total_amount * (self.deposit_percentage / Decimal('100.00'))
+                if eff_currency and is_valid_iso_currency_code(eff_currency):
+                    self.deposit_amount = quantize_for_currency(dep_raw, eff_currency)
+                else:
+                    self.deposit_amount = dep_raw.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
             elif self.deposit_amount > self.total_amount:
                 self.deposit_amount = self.total_amount
         else:
             self.deposit_amount = Decimal('0.00')
             self.deposit_percentage = Decimal('0.00')
 
+        if eff_currency and is_valid_iso_currency_code(eff_currency):
+            self.currency_minor_exponent = get_currency_exponent(eff_currency)
+            self.tax_amount_minor = to_minor_units(self.tax_amount, eff_currency)
+            self.total_amount_minor = to_minor_units(self.total_amount, eff_currency)
+            self.deposit_amount_minor = to_minor_units(self.deposit_amount, eff_currency)
+
         if commit:
             self.save(update_fields=[
                 'subtotal_labour', 'subtotal_parts', 'subtotal_other', 'tax_amount',
                 'total_amount', 'tax_rate_percent', 'tax_breakdown', 'requires_deposit',
-                'deposit_percentage', 'deposit_amount', 'deposit_status', 'updated_at'
+                'deposit_percentage', 'deposit_amount', 'deposit_status',
+                'currency_minor_exponent', 'country_code', 'tax_scheme',
+                'tax_amount_minor', 'total_amount_minor', 'deposit_amount_minor', 'updated_at'
             ])
 
     def save(self, *args, **kwargs):
@@ -1389,14 +1511,14 @@ class QuotationLineItem(BaseUUIDModel):
         validators=[MinValueValidator(Decimal('0.01'))],
     )
     unit_price = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
     )
     line_total = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
     )
@@ -1426,7 +1548,13 @@ class QuotationLineItem(BaseUUIDModel):
     def save(self, *args, **kwargs):
         # Auto-compute line_total if not manually provided or ensure consistency
         if self.quantity is not None and self.unit_price is not None:
-            self.line_total = (self.quantity * self.unit_price).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            raw_line = Decimal(str(self.quantity)) * Decimal(str(self.unit_price))
+            q_curr = getattr(self.quotation, 'currency', '') if self.quotation_id and getattr(self, 'quotation', None) else ''
+            self.line_total = (
+                quantize_for_currency(raw_line, q_curr)
+                if q_curr and is_valid_iso_currency_code(q_curr)
+                else raw_line.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            )
         # Populate part_number from catalogue_part if blank
         if self.catalogue_part_id and not self.part_number:
             self.part_number = self.catalogue_part.mpn
@@ -1609,6 +1737,12 @@ class WorkOrder(BaseUUIDModel):
             0,
         )
 
+    def _quantize_work_order_amount(self, value: Decimal) -> Decimal:
+        curr = getattr(self, 'currency', '') or ''
+        if curr and is_valid_iso_currency_code(curr):
+            return quantize_for_currency(value, curr)
+        return value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
     @property
     def authorized_total_amount(self) -> Decimal:
         base = self.quotation.total_amount if self.quotation else Decimal('0.00')
@@ -1616,14 +1750,15 @@ class WorkOrder(BaseUUIDModel):
             (co.additional_amount for co in self.change_orders.filter(status=ChangeOrderStatusChoices.APPROVED)),
             Decimal('0.00'),
         )
-        return (base + approved_additions).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        return self._quantize_work_order_amount(base + approved_additions)
 
     @property
     def approved_change_orders_amount(self) -> Decimal:
-        return sum(
+        total = sum(
             (co.additional_amount for co in self.change_orders.filter(status=ChangeOrderStatusChoices.APPROVED)),
             Decimal('0.00'),
-        ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        )
+        return self._quantize_work_order_amount(total)
 
     @property
     def has_pending_change_orders(self) -> bool:
@@ -1642,7 +1777,7 @@ class WorkOrder(BaseUUIDModel):
             status=WorkOrderPaymentStatusChoices.SUCCESS,
         ).aggregate(total=models.Sum('amount'))['total'] or Decimal('0.00')
         if wop_deposit > Decimal('0.00'):
-            return wop_deposit.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            return self._quantize_work_order_amount(wop_deposit)
         if self.quotation_id and self.quotation:
             if getattr(self.quotation, 'requires_deposit', False) and self.quotation.deposit_status == DepositStatusChoices.PAID:
                 return self.quotation.deposit_amount or Decimal('0.00')
@@ -1655,18 +1790,18 @@ class WorkOrder(BaseUUIDModel):
         ).exclude(
             payment_type=WorkOrderPaymentTypeChoices.DEPOSIT,
         ).aggregate(total=models.Sum('amount'))
-        return (res['total'] or Decimal('0.00')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        return self._quantize_work_order_amount(res['total'] or Decimal('0.00'))
 
     @property
     def total_amount_paid(self) -> Decimal:
-        return (self.verified_deposit_amount + self.verified_balance_paid_amount).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        return self._quantize_work_order_amount(self.verified_deposit_amount + self.verified_balance_paid_amount)
 
     @property
     def outstanding_balance(self) -> Decimal:
         diff = self.authorized_total_amount - self.total_amount_paid
         if diff < Decimal('0.00'):
             return Decimal('0.00')
-        return diff.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        return self._quantize_work_order_amount(diff)
 
     @property
     def is_fully_settled(self) -> bool:
@@ -1788,14 +1923,14 @@ class WorkOrderPartUsage(BaseUUIDModel):
         validators=[MinValueValidator(Decimal('0.01'))],
     )
     unit_cost = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
     )
     total_cost = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
     )
@@ -1841,7 +1976,13 @@ class WorkOrderPartUsage(BaseUUIDModel):
         ]
 
     def __str__(self):
-        return f"{self.part_name} x {self.quantity} (£{self.total_cost})"
+        curr = (
+            getattr(getattr(self.work_order, 'quotation', None), 'currency', None)
+            or getattr(getattr(self.work_order, 'workshop', None), 'currency', None)
+            or ''
+        )
+        prefix = f"{curr} " if curr else ""
+        return f"{self.part_name} x {self.quantity} ({prefix}{self.total_cost})"
 
     def clean(self):
         super().clean()
@@ -1855,7 +1996,13 @@ class WorkOrderPartUsage(BaseUUIDModel):
 
     def save(self, *args, **kwargs):
         if self.quantity is not None and self.unit_cost is not None:
-            self.total_cost = (self.quantity * self.unit_cost).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            raw_cost = Decimal(str(self.quantity)) * Decimal(str(self.unit_cost))
+            wo_curr = getattr(self.work_order, 'currency', '') if self.work_order_id and getattr(self, 'work_order', None) else ''
+            self.total_cost = (
+                quantize_for_currency(raw_cost, wo_curr)
+                if wo_curr and is_valid_iso_currency_code(wo_curr)
+                else raw_cost.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            )
         self.full_clean()
         super().save(*args, **kwargs)
 
@@ -1922,7 +2069,16 @@ class WorkOrderLabourEntry(BaseUUIDModel):
         self.full_clean()
         super().save(*args, **kwargs)
 
-class ChangeOrder(BaseUUIDModel):
+class ChangeOrder(CurrencyDecimalNormalizationMixin, BaseUUIDModel):
+    currency_amount_fields = (
+        'subtotal_labour',
+        'subtotal_parts',
+        'subtotal_other',
+        'discount_amount',
+        'tax_amount',
+        'additional_amount',
+        'revised_authorized_total',
+    )
     """
     Formal change order / additional repair authorization request raised during work order execution.
     Requires explicit buyer approval before additional repairs or parts are executed.
@@ -1957,26 +2113,26 @@ class ChangeOrder(BaseUUIDModel):
 
     # Financial breakdown of additional work
     subtotal_labour = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
     )
     subtotal_parts = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
     )
     subtotal_other = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
     )
     discount_amount = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
     )
@@ -1987,21 +2143,21 @@ class ChangeOrder(BaseUUIDModel):
         validators=[MinValueValidator(Decimal('0.00')), MaxValueValidator(Decimal('100.00'))],
     )
     tax_amount = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
     )
     additional_amount = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
         help_text="Net additional cost of this change order (net subtotal + tax).",
     )
     revised_authorized_total = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
         help_text="Cumulative authorized total for the work order if this change order is approved.",
@@ -2132,9 +2288,15 @@ class ChangeOrder(BaseUUIDModel):
                 else:
                     other += item.line_total
 
-        self.subtotal_labour = labour.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        self.subtotal_parts = parts.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        self.subtotal_other = other.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        eff_curr = (
+            (self.currency or '').strip().upper()
+            or (getattr(getattr(getattr(self, 'work_order', None), 'quotation', None), 'currency', '') or '').strip().upper()
+            or (getattr(getattr(getattr(self, 'work_order', None), 'workshop', None), 'currency', '') or '').strip().upper()
+        )
+        _q = (lambda d: quantize_for_currency(d, eff_curr)) if (eff_curr and is_valid_iso_currency_code(eff_curr)) else (lambda d: d.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+        self.subtotal_labour = _q(labour)
+        self.subtotal_parts = _q(parts)
+        self.subtotal_other = _q(other)
 
         gross = self.subtotal_labour + self.subtotal_parts + self.subtotal_other
         net_subtotal = gross - self.discount_amount
@@ -2174,7 +2336,11 @@ class ChangeOrder(BaseUUIDModel):
                 supplier_tax_id=supplier_tax_id,
                 supplier_registration_state=supp_state,
                 can_collect_tax=getattr(workshop, 'can_collect_tax', False),
-                currency=self.currency or (workshop.currency if workshop else 'GBP'),
+                currency=(
+                    self.currency
+                    or (workshop.currency if workshop and workshop.currency else None)
+                    or ('INR' if country_code == 'IN' else 'GBP')
+                ),
                 transaction_date=self.created_at.strftime('%Y-%m-%d') if self.created_at else timezone.now().strftime('%Y-%m-%d'),
                 customer_jurisdiction=getattr(buyer_profile, 'state_province', None) or None,
                 customer_address_on_record=buyer_addr or None,
@@ -2205,26 +2371,27 @@ class ChangeOrder(BaseUUIDModel):
                 discount_amount=self.discount_amount,
             )
 
+            from platform_core.tax.choices import DocumentType
             self.tax_breakdown = tax_res.to_snapshot()
-            if not getattr(workshop, 'can_collect_tax', False):
-                self.tax_amount = Decimal('0.00')
+            if not getattr(workshop, 'can_collect_tax', False) or tax_res.document_type == DocumentType.BLOCKED:
+                self.tax_amount = _q(Decimal('0.00'))
                 self.tax_rate_percent = Decimal('0.00')
-                self.additional_amount = net_subtotal
+                self.additional_amount = _q(net_subtotal)
             else:
-                self.tax_amount = tax_res.tax_amount
+                self.tax_amount = _q(tax_res.tax_amount)
                 self.tax_rate_percent = tax_res.effective_tax_rate
-                self.additional_amount = (net_subtotal + self.tax_amount).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                self.additional_amount = _q(net_subtotal + self.tax_amount)
         else:
             wo = getattr(self, 'work_order', None)
             workshop = getattr(wo, 'workshop', None) if wo else None
             if not getattr(workshop, 'can_collect_tax', False):
-                self.tax_amount = Decimal('0.00')
+                self.tax_amount = _q(Decimal('0.00'))
                 self.tax_rate_percent = Decimal('0.00')
-                self.additional_amount = net_subtotal
+                self.additional_amount = _q(net_subtotal)
             else:
                 tax_mult = (self.tax_rate_percent / Decimal('100.00'))
-                self.tax_amount = (net_subtotal * tax_mult).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-                self.additional_amount = (net_subtotal + self.tax_amount).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                self.tax_amount = _q(net_subtotal * tax_mult)
+                self.additional_amount = _q(net_subtotal + self.tax_amount)
 
         base_quote_total = Decimal('0.00')
         prior_approved = Decimal('0.00')
@@ -2235,7 +2402,7 @@ class ChangeOrder(BaseUUIDModel):
                 (co.additional_amount for co in wo.change_orders.filter(status=ChangeOrderStatusChoices.APPROVED).exclude(id=self.id)),
                 Decimal('0.00'),
             )
-        self.revised_authorized_total = (base_quote_total + prior_approved + self.additional_amount).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        self.revised_authorized_total = _q(base_quote_total + prior_approved + self.additional_amount)
 
         if commit:
             self.save(update_fields=[
@@ -2293,14 +2460,14 @@ class ChangeOrderLineItem(BaseUUIDModel):
         validators=[MinValueValidator(Decimal('0.01'))],
     )
     unit_price = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
     )
     line_total = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
+        max_digits=18,
+        decimal_places=3,
         default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00'))],
     )
@@ -2327,7 +2494,13 @@ class ChangeOrderLineItem(BaseUUIDModel):
         if self.quantity is not None and self.unit_price is not None:
             qty = Decimal(str(self.quantity))
             price = Decimal(str(self.unit_price))
-            self.line_total = (qty * price).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            raw_line = qty * price
+            co_curr = getattr(self.change_order, 'currency', '') if self.change_order_id and getattr(self, 'change_order', None) else ''
+            self.line_total = (
+                quantize_for_currency(raw_line, co_curr)
+                if co_curr and is_valid_iso_currency_code(co_curr)
+                else raw_line.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            )
         if self.catalogue_part_id and not self.part_number:
             self.part_number = self.catalogue_part.mpn
         if self.catalogue_part_id and not self.description:
@@ -2344,7 +2517,8 @@ class ChangeOrderLineItem(BaseUUIDModel):
         super().delete(*args, **kwargs)
 
 
-class WorkOrderPayment(BaseUUIDModel):
+class WorkOrderPayment(CurrencyDecimalNormalizationMixin, BaseUUIDModel):
+    currency_amount_fields = ('amount',)
     """
     Immutable ledger record of online and balance payments made towards a WorkOrder.
     Supports partial payments, full settlements, and multi-gateway reconciliation (Razorpay/Stripe).
@@ -2366,11 +2540,13 @@ class WorkOrderPayment(BaseUUIDModel):
         default=WorkOrderPaymentTypeChoices.BALANCE,
     )
     amount = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
-        validators=[MinValueValidator(Decimal('0.01'))],
+        max_digits=18,
+        decimal_places=3,
+        validators=[MinValueValidator(Decimal('0.00'))],
     )
+    amount_minor = models.BigIntegerField(null=True, blank=True)
     currency = models.CharField(max_length=10)
+    currency_minor_exponent = models.PositiveSmallIntegerField(default=2)
     provider = models.CharField(max_length=30, default='RAZORPAY')
     status = models.CharField(
         max_length=30,
@@ -2406,8 +2582,29 @@ class WorkOrderPayment(BaseUUIDModel):
     def __str__(self):
         return f"{self.payment_number} ({self.currency} {self.amount}) - {self.get_status_display()}"
 
+    def save(self, *args, **kwargs):
+        curr = (self.currency or '').strip().upper()
+        if curr and is_valid_iso_currency_code(curr):
+            self.currency_minor_exponent = get_currency_exponent(curr)
+            if self.amount is not None:
+                self.amount_minor = to_minor_units(self.amount, curr)
+            update_fields = kwargs.get('update_fields')
+            if update_fields is not None and any(f in update_fields for f in ('amount', 'currency')):
+                kwargs['update_fields'] = list(set(update_fields) | {'amount_minor', 'currency_minor_exponent'})
+        super().save(*args, **kwargs)
 
-class WorkOrderInvoice(BaseUUIDModel):
+
+class WorkOrderInvoice(CurrencyDecimalNormalizationMixin, BaseUUIDModel):
+    currency_amount_fields = (
+        'quotation_amount',
+        'approved_change_orders_amount',
+        'deposit_paid_amount',
+        'balance_paid_amount',
+        'total_paid_amount',
+        'tax_amount',
+        'total_authorized_amount',
+        'outstanding_balance',
+    )
     """
     Final official commercial/tax invoice issued for a WorkOrder upon settlement.
     Aggregates original accepted quotation, approved change orders, tax calculations,
@@ -2437,16 +2634,23 @@ class WorkOrderInvoice(BaseUUIDModel):
         help_text="Statutory document classification (e.g. TAX_INVOICE, COMMERCIAL_INVOICE, BILL_OF_SUPPLY).",
     )
     issued_at = models.DateTimeField(default=timezone.now)
-    quotation_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
-    approved_change_orders_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
-    deposit_paid_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
-    balance_paid_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
-    total_paid_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
-    tax_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    quotation_amount = models.DecimalField(max_digits=18, decimal_places=3, default=Decimal('0.00'))
+    approved_change_orders_amount = models.DecimalField(max_digits=18, decimal_places=3, default=Decimal('0.00'))
+    deposit_paid_amount = models.DecimalField(max_digits=18, decimal_places=3, default=Decimal('0.00'))
+    balance_paid_amount = models.DecimalField(max_digits=18, decimal_places=3, default=Decimal('0.00'))
+    total_paid_amount = models.DecimalField(max_digits=18, decimal_places=3, default=Decimal('0.00'))
+    tax_amount = models.DecimalField(max_digits=18, decimal_places=3, default=Decimal('0.00'))
     tax_rate_percent = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal('0.00'))
-    total_authorized_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
-    outstanding_balance = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    total_authorized_amount = models.DecimalField(max_digits=18, decimal_places=3, default=Decimal('0.00'))
+    outstanding_balance = models.DecimalField(max_digits=18, decimal_places=3, default=Decimal('0.00'))
     currency = models.CharField(max_length=10)
+    currency_minor_exponent = models.PositiveSmallIntegerField(default=2)
+    country_code = models.CharField(max_length=2, blank=True, default='')
+    tax_scheme = models.CharField(max_length=20, blank=True, default='')
+    total_authorized_minor = models.BigIntegerField(null=True, blank=True)
+    tax_amount_minor = models.BigIntegerField(null=True, blank=True)
+    total_paid_minor = models.BigIntegerField(null=True, blank=True)
+    outstanding_balance_minor = models.BigIntegerField(null=True, blank=True)
     is_fully_settled = models.BooleanField(default=False, db_index=True)
     invoice_data = models.JSONField(
         default=dict,
@@ -2456,7 +2660,10 @@ class WorkOrderInvoice(BaseUUIDModel):
 
     @property
     def subtotal_amount(self) -> Decimal:
-        return max(Decimal('0.00'), self.total_authorized_amount - self.tax_amount).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        raw_sub = max(Decimal('0.00'), self.total_authorized_amount - self.tax_amount)
+        if self.currency and is_valid_iso_currency_code(self.currency):
+            return quantize_for_currency(raw_sub, self.currency)
+        return raw_sub.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
 
     @property
     def total_amount(self) -> Decimal:
@@ -2474,6 +2681,8 @@ class WorkOrderInvoice(BaseUUIDModel):
         if self.work_order:
             for co in self.work_order.change_orders.filter(status=ChangeOrderStatusChoices.APPROVED):
                 disc += getattr(co, 'discount_amount', Decimal('0.00')) or Decimal('0.00')
+        if self.currency and is_valid_iso_currency_code(self.currency):
+            return quantize_for_currency(disc, self.currency)
         return disc.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
 
     class Meta:
@@ -2751,7 +2960,8 @@ class WorkshopMessage(BaseUUIDModel):
         return f"Msg {self.id} by {self.sender_id} [{self.sender_type}] in {self.conversation_id}"
 
 
-class WorkshopRefund(BaseUUIDModel):
+class WorkshopRefund(CurrencyDecimalNormalizationMixin, BaseUUIDModel):
+    currency_amount_fields = ('amount',)
     """
     Authoritative record of a workshop customer refund.
     Tied to a WorkshopBooking, and optionally a WorkOrder, WorkshopQuotation, or WorkOrderPayment.
@@ -2791,11 +3001,13 @@ class WorkshopRefund(BaseUUIDModel):
         help_text="System-generated unique refund reference (e.g. REF-WB-YYYYMMDD-XXXXXX).",
     )
     amount = models.DecimalField(
-        max_digits=12,
-        decimal_places=2,
-        validators=[MinValueValidator(Decimal('0.01'))],
+        max_digits=18,
+        decimal_places=3,
+        validators=[MinValueValidator(Decimal('0.00'))],
     )
+    amount_minor = models.BigIntegerField(null=True, blank=True)
     currency = models.CharField(max_length=10, default='GBP')
+    currency_minor_exponent = models.PositiveSmallIntegerField(default=2)
     status = models.CharField(
         max_length=30,
         choices=WorkshopRefundStatusChoices.choices,
@@ -2851,6 +3063,17 @@ class WorkshopRefund(BaseUUIDModel):
 
     def __str__(self):
         return f"{self.refund_number} ({self.currency} {self.amount}) - {self.get_status_display()}"
+
+    def save(self, *args, **kwargs):
+        curr = (self.currency or '').strip().upper()
+        if curr and is_valid_iso_currency_code(curr):
+            self.currency_minor_exponent = get_currency_exponent(curr)
+            if self.amount is not None:
+                self.amount_minor = to_minor_units(self.amount, curr)
+            update_fields = kwargs.get('update_fields')
+            if update_fields is not None and any(f in update_fields for f in ('amount', 'currency')):
+                kwargs['update_fields'] = list(set(update_fields) | {'amount_minor', 'currency_minor_exponent'})
+        super().save(*args, **kwargs)
 
 
 

@@ -375,7 +375,9 @@ export default function PlatformDashboardPage() {
               <WorkshopLandingView
                 initialTab={
                   activeItemData?.type === "workshop_record" &&
-                    (activeItemData.subtab === "bookings" || activeItemData.subtab === "work_orders")
+                    (activeItemData.subtab === "bookings" ||
+                      activeItemData.subtab === "work_orders" ||
+                      activeItemData.subtab === "settlements")
                     ? activeItemData.subtab
                     : undefined
                 }

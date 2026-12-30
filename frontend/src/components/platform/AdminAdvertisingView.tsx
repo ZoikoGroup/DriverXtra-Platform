@@ -3,11 +3,18 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import {
   api,
+  AdminCountryReadinessItem,
+  AdminRegionalReadinessResponse,
   AdvertisingCampaign,
   AdminAdvertisingOverview,
   CampaignStatus,
 } from "@/lib/api/client";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
+import {
+  formatAdminCountryName,
+  formatAdminMinorAmount,
+  getAdvertisingRevenueEntries,
+} from "@/lib/admin-currency";
 import {
   ShieldCheck,
   Megaphone,
@@ -32,6 +39,7 @@ export default function AdminAdvertisingView({
 } = {}) {
   const { user } = useAuth();
   const [overview, setOverview] = useState<AdminAdvertisingOverview | null>(null);
+  const [readiness, setReadiness] = useState<AdminRegionalReadinessResponse | null>(null);
   const [campaigns, setCampaigns] = useState<AdvertisingCampaign[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -60,15 +68,17 @@ export default function AdminAdvertisingView({
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [overviewData, campaignsData] = await Promise.all([
+      const [overviewData, campaignsData, readinessData] = await Promise.all([
         api.marketplace.adminGetAdvertisingOverview(),
         api.marketplace.adminListAdvertisingCampaigns({
           status: statusFilter === "ALL" ? undefined : statusFilter,
           search: searchQuery || undefined,
         }),
+        api.regions.getAdminReadiness().catch(() => null),
       ]);
       setOverview(overviewData);
       setCampaigns(campaignsData || []);
+      if (readinessData) setReadiness(readinessData);
     } catch (err: unknown) {
       console.error("Failed to load admin advertising data", err);
       setErrorMsg("Failed to load advertising administrative overview.");
@@ -168,9 +178,10 @@ export default function AdminAdvertisingView({
       setTerminateCampaign(null);
       setTerminationReason("");
       alert(
-        `Campaign terminated. Refund of ${(res.refund_amount_minor / 100).toFixed(2)} ${
+        `Campaign terminated. Refund of ${formatAdminMinorAmount(
+          res.refund_amount_minor,
           terminateCampaign.currency
-        } calculated.`
+        )} calculated.`
       );
       await fetchData();
     } catch (err: unknown) {
@@ -274,17 +285,76 @@ export default function AdminAdvertisingView({
       </div>
 
       {/* Overview Cards */}
+      {readiness && (
+        <div className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200 shadow-xs space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-xs font-black uppercase tracking-wider text-slate-800">
+                Advertising Market, Tax &amp; Payment Readiness
+              </h2>
+              <p className="text-[11px] text-slate-500">
+                {readiness.summary.advertising_ready_count} of {readiness.summary.total_countries} countries ready for advertising pricing, statutory tax, and gateway eligibility. Live charges:{" "}
+                <span className="font-bold text-slate-700">
+                  {readiness.summary.live_advertising_charges_enabled ? "Authorized" : "Held (Compliance/Signoff Required)"}
+                </span>
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {readiness.countries
+              .filter((c: AdminCountryReadinessItem) => c.advertising_ready || c.checkout_enabled)
+              .map((c: AdminCountryReadinessItem) => (
+                <div
+                  key={c.country_code}
+                  className="px-3 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50/70 text-[11px] font-bold text-emerald-900 flex items-center gap-2"
+                >
+                  <span>{c.name} ({c.country_code})</span>
+                  <span className="text-emerald-700 font-black">{c.currency}</span>
+                  <span className="text-[10px] font-semibold text-emerald-800">{c.tax_scheme}</span>
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/80 text-emerald-800 border border-emerald-200">
+                    {c.country_gate_status}
+                  </span>
+                </div>
+              ))}
+            <div className="px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-[11px] text-slate-600">
+              {readiness.countries.filter((c: AdminCountryReadinessItem) => !c.advertising_ready).length} dormant/blocked markets (missing provider readiness, merchant eligibility, tax schedule, or advertising pricing)
+            </div>
+          </div>
+        </div>
+      )}
+
       {overview && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
           <div className="p-4 sm:p-5 rounded-2xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
             <div className="flex items-center justify-between text-slate-400">
-              <span className="text-[11px] font-semibold uppercase tracking-wider">Total Ad Revenue</span>
+              <span className="text-[11px] font-semibold uppercase tracking-wider">Ad Revenue by Currency</span>
               <DollarSign className="w-4 h-4 text-emerald-400 shrink-0" />
             </div>
-            <p className="text-xl sm:text-2xl font-black text-emerald-400 mt-2 truncate">
-              £ {(overview.total_revenue_minor / 100).toFixed(2)}
-            </p>
-            <span className="text-[10px] text-slate-500 block truncate">Gross advertising billed</span>
+            {(() => {
+              const entries = getAdvertisingRevenueEntries(overview);
+              if (entries.length === 0) {
+                return (
+                  <p className="text-sm sm:text-base font-bold text-slate-400 mt-2">
+                    No paid revenue recorded
+                  </p>
+                );
+              }
+              return (
+                <div className="mt-2 space-y-1">
+                  {entries.map((entry) => (
+                    <div key={entry.currency} className="flex items-baseline justify-between gap-2">
+                      <span className="text-[11px] font-bold text-slate-400 uppercase">{entry.currency}</span>
+                      <span className="text-lg sm:text-xl font-black text-emerald-400 truncate">
+                        {entry.formatted}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
+            <span className="text-[10px] text-slate-500 block truncate mt-1">
+              Gross paid campaigns separated by currency
+            </span>
           </div>
 
           <div className="p-4 sm:p-5 rounded-2xl bg-slate-900 border border-slate-800 flex flex-col justify-between">
@@ -419,7 +489,7 @@ export default function AdminAdvertisingView({
 
                       <td className="py-3.5 px-4 text-slate-300">
                         <span className="font-semibold block text-white">
-                          {c.target_country === "GB" ? "United Kingdom" : "India"}
+                          {formatAdminCountryName(c.target_country)}
                         </span>
                         <span className="text-[11px] text-slate-400">
                           {c.tax_regime} ({c.tax_rate_percent}%)
@@ -429,7 +499,7 @@ export default function AdminAdvertisingView({
 
                       <td className="py-3.5 px-4">
                         <span className="font-bold text-white block">
-                          {c.currency} {(c.total_budget_minor / 100).toFixed(2)}
+                          {formatAdminMinorAmount(c.total_budget_minor, c.currency)}
                         </span>
                         <span className="text-[11px] text-slate-400">
                           {c.duration_days} Days ({c.package_code})
@@ -710,7 +780,7 @@ export default function AdminAdvertisingView({
                 <div className="flex justify-between text-slate-400">
                   <span>Net Advertising Base:</span>
                   <span className="text-white">
-                    {inspectCampaign.currency} {(inspectCampaign.net_amount_minor / 100).toFixed(2)}
+                    {formatAdminMinorAmount(inspectCampaign.net_amount_minor, inspectCampaign.currency)}
                   </span>
                 </div>
                 <div className="flex justify-between text-slate-400">
@@ -719,13 +789,13 @@ export default function AdminAdvertisingView({
                     {inspectCampaign.sac_code ? ` [SAC ${inspectCampaign.sac_code}]` : ""}
                   </span>
                   <span className="text-white">
-                    {inspectCampaign.currency} {(inspectCampaign.tax_amount_minor / 100).toFixed(2)}
+                    {formatAdminMinorAmount(inspectCampaign.tax_amount_minor, inspectCampaign.currency)}
                   </span>
                 </div>
                 <div className="flex justify-between pt-2 border-t border-slate-800 font-bold text-sm">
                   <span className="text-white">Gross Total:</span>
                   <span className="text-amber-400">
-                    {inspectCampaign.currency} {(inspectCampaign.total_budget_minor / 100).toFixed(2)}
+                    {formatAdminMinorAmount(inspectCampaign.total_budget_minor, inspectCampaign.currency)}
                   </span>
                 </div>
               </div>

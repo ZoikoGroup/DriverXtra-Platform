@@ -35,6 +35,8 @@ export interface WorkshopWorkOrder {
   status: WorkOrderStatus;
   initialAuthorizedPrice: number;
   finalPrice: number;
+  currency?: string;
+  odometerUnit?: string;
   notes: string;
   scheduledDate: string;
   changeOrders: ChangeOrderRecord[];

@@ -26,6 +26,12 @@ class FinanceInsurancePartnerSerializer(serializers.ModelSerializer):
     referral_count = serializers.SerializerMethodField()
     is_portal_accessible = serializers.BooleanField(read_only=True)
     organisation_name = serializers.CharField(source='organisation.name', read_only=True, default='')
+    organisation_country = serializers.CharField(source='organisation.country', read_only=True, allow_null=True)
+    organisation_currency = serializers.SerializerMethodField()
+
+    def get_organisation_currency(self, obj):
+        from platform_core.regional import resolve_organisation_currency
+        return resolve_organisation_currency(getattr(obj, 'organisation', None))
 
     class Meta:
         model = FinanceInsurancePartner
@@ -51,12 +57,23 @@ class FinanceInsurancePartnerSerializer(serializers.ModelSerializer):
             'rejection_reason',
             'organisation',
             'organisation_name',
+            'organisation_country',
+            'organisation_currency',
             'notes',
             'referral_count',
             'created_at',
             'updated_at',
         ]
-        read_only_fields = ['id', 'approved_at', 'is_portal_accessible', 'organisation_name', 'created_at', 'updated_at']
+        read_only_fields = [
+            'id',
+            'approved_at',
+            'is_portal_accessible',
+            'organisation_name',
+            'organisation_country',
+            'organisation_currency',
+            'created_at',
+            'updated_at',
+        ]
 
     def validate_supported_countries(self, value):
         if value is None:
@@ -93,8 +110,20 @@ class FinanceInsurancePartnerSerializer(serializers.ModelSerializer):
 class VehicleListingCompactSerializer(serializers.ModelSerializer):
     """Compact snapshot of a vehicle listing for enquiry displays."""
     make_name = serializers.CharField(source='make.name', read_only=True)
-    country = serializers.CharField(source='organisation.country', read_only=True, default='GB')
+    country = serializers.SerializerMethodField()
     primary_image_url = serializers.SerializerMethodField()
+
+    def get_country(self, obj) -> str:
+        org = getattr(obj, 'organisation', None)
+        org_country = (getattr(org, 'country', '') or '').strip().upper()
+        if org_country:
+            return org_country
+        curr = (getattr(obj, 'currency', '') or '').strip().upper()
+        if curr == 'INR':
+            return 'IN'
+        if curr == 'GBP':
+            return 'GB'
+        return ''
 
     class Meta:
         model = VehicleListing
@@ -194,10 +223,15 @@ class VehicleFinanceEnquiryBuyerSerializer(serializers.ModelSerializer):
     and unapproved/rejected partner quote drafts.
     """
     listing = VehicleListingCompactSerializer(read_only=True)
+    country = serializers.SerializerMethodField()
     partner_name = serializers.CharField(source='assigned_partner.name', read_only=True, default='')
     employment_status_display = serializers.CharField(source='get_employment_status_display', read_only=True)
     approved_quote = serializers.SerializerMethodField()
     partner_quote_details = serializers.SerializerMethodField()
+
+    def get_country(self, obj) -> str:
+        from apps.marketplace.finance_insurance_service import FinanceInsuranceService
+        return FinanceInsuranceService.resolve_enquiry_country(obj)
 
     class Meta:
         model = VehicleFinanceEnquiry
@@ -209,6 +243,7 @@ class VehicleFinanceEnquiryBuyerSerializer(serializers.ModelSerializer):
             'loan_tenure_months',
             'down_payment_amount',
             'currency',
+            'country',
             'employment_status',
             'employment_status_display',
             'annual_income_range',
@@ -267,6 +302,7 @@ class VehicleFinanceEnquiryBuyerSerializer(serializers.ModelSerializer):
 class VehicleFinanceEnquiryStaffSerializer(serializers.ModelSerializer):
     """Staff & Admin complete view of a finance enquiry with full activity logs and internal notes."""
     listing = VehicleListingCompactSerializer(read_only=True)
+    country = serializers.SerializerMethodField()
     buyer_email = serializers.CharField(source='buyer.email', read_only=True)
     buyer_name = serializers.CharField(source='buyer.get_full_name', read_only=True)
     assigned_partner = FinanceInsurancePartnerSerializer(read_only=True)
@@ -275,6 +311,10 @@ class VehicleFinanceEnquiryStaffSerializer(serializers.ModelSerializer):
     employment_status_display = serializers.CharField(source='get_employment_status_display', read_only=True)
     activities = EnquiryReferralActivitySerializer(many=True, read_only=True)
     quote_submissions = serializers.SerializerMethodField()
+
+    def get_country(self, obj) -> str:
+        from apps.marketplace.finance_insurance_service import FinanceInsuranceService
+        return FinanceInsuranceService.resolve_enquiry_country(obj)
 
     class Meta:
         model = VehicleFinanceEnquiry
@@ -289,6 +329,7 @@ class VehicleFinanceEnquiryStaffSerializer(serializers.ModelSerializer):
             'loan_tenure_months',
             'down_payment_amount',
             'currency',
+            'country',
             'employment_status',
             'employment_status_display',
             'annual_income_range',
@@ -413,9 +454,19 @@ class VehicleInsuranceEnquiryBuyerSerializer(serializers.ModelSerializer):
     and unapproved/rejected partner quote drafts.
     """
     listing = VehicleListingCompactSerializer(read_only=True)
+    currency = serializers.SerializerMethodField()
+    country = serializers.SerializerMethodField()
     partner_name = serializers.CharField(source='assigned_partner.name', read_only=True, default='')
     approved_quote = serializers.SerializerMethodField()
     partner_quote_details = serializers.SerializerMethodField()
+
+    def get_currency(self, obj) -> str:
+        from apps.marketplace.finance_insurance_service import FinanceInsuranceService
+        return FinanceInsuranceService.resolve_listing_authoritative_currency(getattr(obj, 'listing', None))
+
+    def get_country(self, obj) -> str:
+        from apps.marketplace.finance_insurance_service import FinanceInsuranceService
+        return FinanceInsuranceService.resolve_enquiry_country(obj)
 
     class Meta:
         model = VehicleInsuranceEnquiry
@@ -423,6 +474,8 @@ class VehicleInsuranceEnquiryBuyerSerializer(serializers.ModelSerializer):
             'id',
             'enquiry_number',
             'listing',
+            'currency',
+            'country',
             'insurance_type',
             'vehicle_usage',
             'estimated_annual_mileage',
@@ -482,7 +535,8 @@ class VehicleInsuranceEnquiryBuyerSerializer(serializers.ModelSerializer):
 class VehicleInsuranceEnquiryStaffSerializer(serializers.ModelSerializer):
     """Staff & Admin complete view of an insurance enquiry with full activity logs and internal notes."""
     listing = VehicleListingCompactSerializer(read_only=True)
-    currency = serializers.CharField(source='listing.currency', read_only=True, default='GBP')
+    currency = serializers.SerializerMethodField()
+    country = serializers.SerializerMethodField()
     buyer_email = serializers.CharField(source='buyer.email', read_only=True)
     buyer_name = serializers.CharField(source='buyer.get_full_name', read_only=True)
     assigned_partner = FinanceInsurancePartnerSerializer(read_only=True)
@@ -492,6 +546,14 @@ class VehicleInsuranceEnquiryStaffSerializer(serializers.ModelSerializer):
     vehicle_usage_display = serializers.CharField(source='get_vehicle_usage_display', read_only=True)
     activities = EnquiryReferralActivitySerializer(many=True, read_only=True)
     quote_submissions = serializers.SerializerMethodField()
+
+    def get_currency(self, obj) -> str:
+        from apps.marketplace.finance_insurance_service import FinanceInsuranceService
+        return FinanceInsuranceService.resolve_listing_authoritative_currency(getattr(obj, 'listing', None))
+
+    def get_country(self, obj) -> str:
+        from apps.marketplace.finance_insurance_service import FinanceInsuranceService
+        return FinanceInsuranceService.resolve_enquiry_country(obj)
 
     class Meta:
         model = VehicleInsuranceEnquiry
@@ -503,6 +565,7 @@ class VehicleInsuranceEnquiryStaffSerializer(serializers.ModelSerializer):
             'buyer_name',
             'listing',
             'currency',
+            'country',
             'insurance_type',
             'insurance_type_display',
             'vehicle_usage',

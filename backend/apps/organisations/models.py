@@ -45,10 +45,9 @@ class Organisation(BaseUUIDModel):
     )
     country = models.CharField(
         max_length=2,
-        choices=CountryCode.choices,
         default=CountryCode.GB,
         db_index=True,
-        help_text="Authoritative ISO 3166-1 alpha-2 country code (e.g. IN, GB).",
+        help_text="Authoritative ISO 3166-1 alpha-2 country code (e.g. IN, GB, US, DE).",
     )
     jurisdiction = models.CharField(
         max_length=50,
@@ -108,6 +107,45 @@ class Organisation(BaseUUIDModel):
 
         # 5. Validate jurisdiction strictly and reject country/jurisdiction mismatch
         self.jurisdiction = validate_jurisdiction(self.country, self.jurisdiction)
+
+        # 6. Prevent country changes that diverge from existing dependent records
+        if not self._state.adding and self.pk:
+            old_country = (
+                Organisation.objects.filter(pk=self.pk)
+                .values_list('country', flat=True)
+                .first()
+            )
+            if old_country and old_country.strip().upper() != self.country.strip().upper():
+                self.validate_country_change_compatibility(self.country, old_country=old_country)
+
+    def validate_country_change_compatibility(self, new_country: str, old_country: str | None = None):
+        """Rejects country updates when existing workshop or currency-scoped records would diverge."""
+        from apps.workshops.models import WorkshopProfile
+        from apps.marketplace.models import VehicleListing, SparePartListing, AdvertisingCampaign
+
+        target_currency = get_country_spec(new_country).default_currency.value
+        old_label = (old_country or self.country or '').strip().upper()
+        new_label = (new_country or '').strip().upper()
+
+        if WorkshopProfile.objects.filter(organisation_id=self.pk).exists():
+            raise ValidationError({
+                'country': (
+                    f"Cannot change organisation country from '{old_label}' to '{new_label}' "
+                    "while a WorkshopProfile exists for this organisation."
+                )
+            })
+
+        if (
+            VehicleListing.objects.filter(organisation_id=self.pk).exclude(currency=target_currency).exists()
+            or SparePartListing.objects.filter(organisation_id=self.pk).exclude(currency=target_currency).exists()
+            or AdvertisingCampaign.objects.filter(organisation_id=self.pk).exclude(currency=target_currency).exists()
+        ):
+            raise ValidationError({
+                'country': (
+                    f"Cannot change organisation country from '{old_label}' to '{new_label}' "
+                    f"while existing inventory or campaign records use a currency other than '{target_currency}'."
+                )
+            })
 
     def save(self, *args, **kwargs):
         if not self.slug:

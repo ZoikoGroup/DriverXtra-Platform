@@ -2,6 +2,10 @@
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
+  formatSellerCountryName,
+  resolveSellerRegionContext,
+} from "@/lib/seller-currency";
+import {
   api,
   BulkUploadJob,
   BulkUploadRowError,
@@ -133,13 +137,21 @@ export default function BulkUploadModal({
   }, []);
 
   // ---------------------------------------------------------------------------
+  const selectedOrgRegion = resolveSellerRegionContext({
+    explicitOrgId: selectedOrgId || null,
+    organisations: userOrgs,
+  });
+
   // Template Download Handlers
   // ---------------------------------------------------------------------------
 
   const handleDownloadTemplate = async (type: "vehicles" | "spare_parts") => {
     setTemplateDownloading(type);
     try {
-      const blob = await api.marketplace.downloadBulkUploadTemplate(type);
+      const blob = await api.marketplace.downloadBulkUploadTemplate(type, {
+        organisation_id: selectedOrgId || undefined,
+        country: selectedOrgRegion.countryCode || undefined,
+      });
       downloadBlob(blob, `${type}_upload_template.csv`);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to download CSV template.";
@@ -692,7 +704,9 @@ export default function BulkUploadModal({
                         )}
                       </div>
                       <span className="text-xs font-black text-slate-900 mt-1">Vehicles</span>
-                      <span className="text-[10px] text-slate-500">VIN, Make, Model, MOT</span>
+                      <span className="text-[10px] text-slate-500">
+                        VIN, Make, Model{selectedOrgRegion.odometerUnit ? ` · ${selectedOrgRegion.odometerUnit}` : ""}
+                      </span>
                     </button>
 
                     <button
@@ -711,7 +725,13 @@ export default function BulkUploadModal({
                         )}
                       </div>
                       <span className="text-xs font-black text-slate-900 mt-1">Spare Parts</span>
-                      <span className="text-[10px] text-slate-500">MPN, Brand, HSN, GST</span>
+                      <span className="text-[10px] text-slate-500">
+                        {selectedOrgRegion.countryCode === "GB"
+                          ? "MPN, Brand, UK VAT & Pricing"
+                          : selectedOrgRegion.countryCode === "IN"
+                          ? "MPN, Brand, HSN, GST"
+                          : "MPN, Brand, Category & Tax"}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -777,7 +797,7 @@ export default function BulkUploadModal({
                       <option value="">Personal Seller Inventory (No Organisation)</option>
                       {userOrgs.map((org) => (
                         <option key={org.id} value={org.id}>
-                          {org.name} ({org.user_role || "ADMIN"})
+                          {org.name} ({org.country ? `${formatSellerCountryName(org.country)} · ` : ""}{org.user_role || "ADMIN"})
                         </option>
                       ))}
                     </select>

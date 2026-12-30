@@ -31,6 +31,7 @@ from .models_data import (
 )
 from .regimes.india_gst import IndiaGSTRegime
 from .regimes.uk_vat import UKVATRegime
+from .regimes.configured import ConfiguredCountryTaxRegime
 from .regimes.base import quantize_currency
 
 
@@ -46,12 +47,25 @@ class TaxEngineService:
     def get_regime(cls, country_code: str):
         """Resolves statutory regime strategy for sovereign country code."""
         code_clean = (country_code or "").strip().upper()
-        if code_clean not in cls._regimes:
-            raise TaxEngineError(
-                f"Unsupported country '{country_code}' for indirect tax calculation. "
-                f"DriverXtra supports India ('IN') and United Kingdom ('GB')."
+        if code_clean in cls._regimes:
+            return cls._regimes[code_clean]
+
+        from platform_core.regional.specs import (
+            get_country_gate_status,
+            is_country_gate_enabled,
+        )
+
+        gate_ok, _ = is_country_gate_enabled(code_clean)
+        if gate_ok:
+            return ConfiguredCountryTaxRegime(
+                code_clean,
+                gate_info=get_country_gate_status(code_clean),
             )
-        return cls._regimes[code_clean]
+
+        raise TaxEngineError(
+            f"Unsupported country '{country_code}' for indirect tax calculation. "
+            f"Country must be baseline-supported or enabled via CountryGate."
+        )
 
     @classmethod
     def calculate_transaction_tax(

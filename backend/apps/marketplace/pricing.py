@@ -10,7 +10,10 @@ from platform_core.tax.choices import SupplierRegistrationState
 from platform_core.tax.supplier_resolver import resolve_marketplace_supplier_tax_context
 from platform_core.regional.specs import (
     get_country_spec,
+    get_supported_country_codes,
+    is_supported_country,
 )
+from platform_core.regional.money import quantize_for_currency
 from platform_core.regional.validators import normalize_country_code, validate_country_code
 
 
@@ -23,9 +26,7 @@ class PriceCalculationError(Exception):
         self.listing_name = listing_name
 
 
-# Marketplace destination support is its own market decision. Keep its existing country
-# scope explicit, while sourcing each destination's default currency from regional facts.
-# Adding a country to the regional registry alone must not activate marketplace checkout.
+# Baseline markets (kept as attribute for compatibility); runtime resolution queries active CountryGates.
 _MARKETPLACE_DESTINATION_COUNTRIES = ("IN", "GB")
 SUPPORTED_DESTINATION_CURRENCIES: Dict[str, str] = {
     country_code: get_country_spec(country_code).default_currency.value
@@ -33,11 +34,18 @@ SUPPORTED_DESTINATION_CURRENCIES: Dict[str, str] = {
 }
 
 
+def get_supported_destination_currencies() -> Dict[str, str]:
+    """Returns active destination country -> ISO currency map dynamically (baseline IN/GB + ENABLED CountryGates)."""
+    return {
+        country_code: get_country_spec(country_code).default_currency.value
+        for country_code in get_supported_country_codes()
+    }
+
+
 def normalize_destination_country(country_str: Optional[str]) -> Tuple[str, str]:
     """
     Normalizes a destination country string to (country_code, canonical_name).
-    Uses the regional registry for canonical country aliases and names. A destination
-    must be explicit; missing input is never interpreted as a default market.
+    Uses the regional registry + CountryGate status. Missing input is never interpreted as a default market.
     Raises PriceCalculationError if destination country is missing or unsupported.
     """
     if not isinstance(country_str, str) or not country_str.strip():
@@ -47,14 +55,18 @@ def normalize_destination_country(country_str: Optional[str]) -> Tuple[str, str]
     try:
         country_code = validate_country_code(normalized)
     except DjangoValidationError as exc:
+        active_labels = ', '.join(
+            f"{get_country_spec(code).name} ({curr})"
+            for code, curr in get_supported_destination_currencies().items()
+        )
         raise PriceCalculationError(
-            f"Delivery to '{country_str}' is not supported. DriverXtra currently supports delivery to India (INR) and the United Kingdom (GBP)."
+            f"Delivery to '{country_str}' is not supported. Active checkout markets: {active_labels}."
         ) from exc
 
-    # Regional support describes country facts; it does not itself activate marketplace.
-    if country_code not in SUPPORTED_DESTINATION_CURRENCIES:
+    active_currencies = get_supported_destination_currencies()
+    if country_code not in active_currencies or not is_supported_country(country_code):
         raise PriceCalculationError(
-            f"Delivery to '{country_str}' is not supported. DriverXtra currently supports delivery to India (INR) and the United Kingdom (GBP)."
+            f"Delivery to '{country_str}' is not supported for checkout in this market."
         )
 
     spec = get_country_spec(country_code)
@@ -62,13 +74,9 @@ def normalize_destination_country(country_str: Optional[str]) -> Tuple[str, str]
 
 
 def get_required_currency_for_country(country_str: Optional[str]) -> str:
-    """
-    Returns the required checkout currency strictly determined by destination country:
-    - India -> 'INR'
-    - United Kingdom -> 'GBP'
-    """
+    """Returns the required checkout currency strictly determined by active destination country."""
     country_code, _ = normalize_destination_country(country_str)
-    return SUPPORTED_DESTINATION_CURRENCIES[country_code]
+    return get_supported_destination_currencies()[country_code]
 
 
 def get_configured_exchange_rate(from_currency: str, to_currency: str) -> Optional[Decimal]:
@@ -138,7 +146,7 @@ def resolve_authoritative_unit_price(
 
     # 1. Native currency match: use stored listing price
     if listing_currency == target_currency:
-        return quantize_currency(base_price), listing_currency, False
+        return quantize_for_currency(base_price, target_currency), listing_currency, False
 
     # 2. Stored country-specific / currency-specific price override
     country_prices = getattr(listing, 'country_prices', None)
@@ -146,7 +154,7 @@ def resolve_authoritative_unit_price(
         # Check by target currency code (e.g. "INR" or "GBP")
         if target_currency in country_prices and country_prices[target_currency] is not None:
             try:
-                stored_override = quantize_currency(Decimal(str(country_prices[target_currency])))
+                stored_override = quantize_for_currency(Decimal(str(country_prices[target_currency])), target_currency)
                 if stored_override > Decimal('0.00'):
                     return stored_override, target_currency, False
             except Exception:
@@ -157,7 +165,7 @@ def resolve_authoritative_unit_price(
                 code, name = normalize_destination_country(destination_country)
                 for k in (code, name, code.lower(), name.lower()):
                     if k in country_prices and country_prices[k] is not None:
-                        stored_override = quantize_currency(Decimal(str(country_prices[k])))
+                        stored_override = quantize_for_currency(Decimal(str(country_prices[k])), target_currency)
                         if stored_override > Decimal('0.00'):
                             return stored_override, target_currency, False
             except Exception:
@@ -172,8 +180,8 @@ def resolve_authoritative_unit_price(
             listing_name=getattr(listing, 'name', ''),
         )
 
-    # Convert using Decimal arithmetic and quantize to minor currency units (paise/pence)
-    converted = quantize_currency(base_price * rate)
+    # Convert using Decimal arithmetic and quantize to target currency minor units
+    converted = quantize_for_currency(base_price * rate, target_currency)
     if converted <= Decimal('0.00'):
         raise PriceCalculationError(
             f"Item '{getattr(listing, 'name', 'Spare Part')}' cannot be safely converted to {target_currency}.",
@@ -199,7 +207,18 @@ def calculate_item_tax_breakdown(
     Derives supplier registration status and indirect tax collection authorization
     from verified platform records rather than hardcoded defaults or settings.
     """
-    line_taxable = quantize_currency(unit_price * quantity)
+    from platform_core.regional.specs import get_global_country_config
+
+    try:
+        spec = get_global_country_config(country_code)
+        line_currency = spec.default_currency.value if spec else None
+        line_taxable = (
+            quantize_for_currency(unit_price * quantity, line_currency)
+            if line_currency
+            else quantize_currency(unit_price * quantity)
+        )
+    except Exception:
+        line_taxable = quantize_currency(unit_price * quantity)
     effective_pos = place_of_supply or shipping_state or shipping_city
 
     context = resolve_marketplace_supplier_tax_context(
@@ -236,3 +255,212 @@ def calculate_item_tax_breakdown(
         "context": context,
         "result": result,
     }
+
+
+def calculate_listing_presentment_summary(
+    price: Any,
+    source_currency: Optional[str],
+    presentment_country: str,
+    *,
+    country_prices: Optional[Dict[str, Any]] = None,
+    cross_border_purchasable: bool = False,
+) -> Dict[str, Any]:
+    """Computes non-mutating buyer-local presentment pricing for any listing or service
+    (vehicles, spare parts, workshop services) using approved platform exchange rates
+    or explicit country_prices overrides. Preserves original seller price & currency.
+    Uses in-memory country registry metadata (O(1), zero DB queries per item).
+    """
+    from platform_core.regional.specs import get_global_country_config
+
+    norm_country = normalize_country_code(presentment_country)
+    spec = get_global_country_config(norm_country)
+    if spec is None:
+        raise PriceCalculationError(f"Unsupported presentment country '{presentment_country}'.")
+    target_currency = spec.default_currency.value
+    src_curr = (source_currency or '').strip().upper()
+
+    if price is None or not src_curr:
+        return {
+            "presentment_country": norm_country,
+            "presentment_currency": target_currency,
+            "presentment_price": None,
+            "presentment_is_converted": False,
+            "presentment_source_currency": src_curr or None,
+            "presentment_source_price": None,
+            "exchange_rate": None,
+            "cross_border_purchasable": False,
+        }
+
+    base_price = Decimal(str(price))
+    source_price_q = quantize_for_currency(base_price, src_curr)
+    if base_price <= Decimal('0.00'):
+        return {
+            "presentment_country": norm_country,
+            "presentment_currency": target_currency,
+            "presentment_price": str(quantize_for_currency(base_price, target_currency)) if src_curr == target_currency else None,
+            "presentment_is_converted": False,
+            "presentment_source_currency": src_curr,
+            "presentment_source_price": str(source_price_q),
+            "exchange_rate": "1.00" if src_curr == target_currency else None,
+            "cross_border_purchasable": cross_border_purchasable and src_curr == target_currency,
+        }
+
+    if src_curr == target_currency:
+        return {
+            "presentment_country": norm_country,
+            "presentment_currency": target_currency,
+            "presentment_price": str(quantize_for_currency(base_price, target_currency)),
+            "presentment_is_converted": False,
+            "presentment_source_currency": src_curr,
+            "presentment_source_price": str(source_price_q),
+            "exchange_rate": "1.00",
+            "cross_border_purchasable": cross_border_purchasable,
+        }
+
+    if isinstance(country_prices, dict) and country_prices:
+        for key in (target_currency, norm_country, norm_country.lower()):
+            if key in country_prices and country_prices[key] is not None:
+                try:
+                    override_val = quantize_for_currency(Decimal(str(country_prices[key])), target_currency)
+                    if override_val > Decimal('0.00'):
+                        return {
+                            "presentment_country": norm_country,
+                            "presentment_currency": target_currency,
+                            "presentment_price": str(override_val),
+                            "presentment_is_converted": False,
+                            "presentment_source_currency": src_curr,
+                            "presentment_source_price": str(source_price_q),
+                            "exchange_rate": None,
+                            "cross_border_purchasable": cross_border_purchasable,
+                        }
+                except Exception:
+                    pass
+
+    rate = get_configured_exchange_rate(src_curr, target_currency)
+    if rate is None:
+        return {
+            "presentment_country": norm_country,
+            "presentment_currency": target_currency,
+            "presentment_price": None,
+            "presentment_is_converted": False,
+            "presentment_source_currency": src_curr,
+            "presentment_source_price": str(source_price_q),
+            "exchange_rate": None,
+            "cross_border_purchasable": False,
+        }
+
+    converted = quantize_for_currency(base_price * rate, target_currency)
+    if converted <= Decimal('0.00'):
+        return {
+            "presentment_country": norm_country,
+            "presentment_currency": target_currency,
+            "presentment_price": None,
+            "presentment_is_converted": False,
+            "presentment_source_currency": src_curr,
+            "presentment_source_price": str(source_price_q),
+            "exchange_rate": None,
+            "cross_border_purchasable": False,
+        }
+
+    return {
+        "presentment_country": norm_country,
+        "presentment_currency": target_currency,
+        "presentment_price": str(converted),
+        "presentment_is_converted": True,
+        "presentment_source_currency": src_curr,
+        "presentment_source_price": str(source_price_q),
+        "exchange_rate": str(rate),
+        "cross_border_purchasable": cross_border_purchasable,
+    }
+
+
+def calculate_part_presentment_summary(
+    listing: Any,
+    presentment_country: str,
+    *,
+    base_tax_breakdown: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Computes non-mutating buyer-local presentment pricing for a spare part listing
+    using approved cross-border pricing/conversion logic (country_prices + CURRENCY_EXCHANGE_RATES).
+    Uses in-memory country registry metadata (O(1), zero DB queries per item) once the caller
+    has validated presentment_country against CountryGate.
+    """
+    from platform_core.regional.specs import get_global_country_config
+
+    norm_country = normalize_country_code(presentment_country)
+    spec = get_global_country_config(norm_country)
+    if spec is None:
+        raise PriceCalculationError(f"Unsupported presentment country '{presentment_country}'.")
+    target_currency = spec.default_currency.value
+    tax_scheme = spec.tax_config.tax_scheme.value
+    listing_currency = (getattr(listing, 'currency', '') or '').strip().upper()
+    raw_price = Decimal(str(getattr(listing, 'price', '0.00')))
+    source_price_q = (
+        quantize_for_currency(raw_price, listing_currency)
+        if listing_currency
+        else raw_price
+    )
+
+    if listing_currency == target_currency:
+        tb = base_tax_breakdown if base_tax_breakdown is not None else getattr(listing, 'tax_breakdown', {})
+        base_price = quantize_for_currency(raw_price, target_currency)
+        tax_amt = Decimal(str(tb.get('gst_amount', '0.00'))) if isinstance(tb, dict) else Decimal('0.00')
+        total_amt = Decimal(str(tb.get('total_price', base_price))) if isinstance(tb, dict) else base_price
+        rate = Decimal(str(tb.get('gst_rate', '0.00'))) if isinstance(tb, dict) else Decimal('0.00')
+        return {
+            "presentment_country": norm_country,
+            "presentment_currency": target_currency,
+            "presentment_price": str(base_price),
+            "presentment_total_price": str(quantize_for_currency(total_amt, target_currency)),
+            "presentment_tax_amount": str(quantize_for_currency(tax_amt, target_currency)),
+            "presentment_tax_scheme": str((tb.get('tax_scheme') if isinstance(tb, dict) else None) or tax_scheme),
+            "presentment_tax_rate": str(rate),
+            "presentment_is_converted": False,
+            "presentment_source_currency": listing_currency,
+            "presentment_source_price": str(source_price_q),
+            "exchange_rate": "1.00",
+            "cross_border_purchasable": True,
+        }
+
+    try:
+        unit_price, source_currency, is_converted = resolve_authoritative_unit_price(
+            listing=listing,
+            destination_currency=target_currency,
+            destination_country=norm_country,
+        )
+        fx_rate = get_configured_exchange_rate(source_currency, target_currency) if is_converted else None
+        calc = calculate_item_tax_breakdown(
+            unit_price=unit_price,
+            quantity=1,
+            listing=listing,
+            country_code=norm_country,
+        )
+        return {
+            "presentment_country": norm_country,
+            "presentment_currency": target_currency,
+            "presentment_price": str(quantize_for_currency(unit_price, target_currency)),
+            "presentment_total_price": str(quantize_for_currency(Decimal(str(calc['total_amount'])), target_currency)),
+            "presentment_tax_amount": str(quantize_for_currency(Decimal(str(calc['tax_amount'])), target_currency)),
+            "presentment_tax_scheme": tax_scheme,
+            "presentment_tax_rate": str(calc['gst_rate']),
+            "presentment_is_converted": bool(is_converted),
+            "presentment_source_currency": source_currency,
+            "presentment_source_price": str(source_price_q),
+            "exchange_rate": str(fx_rate) if fx_rate is not None else None,
+            "cross_border_purchasable": True,
+        }
+    except PriceCalculationError:
+        return {
+            "presentment_country": norm_country,
+            "presentment_currency": target_currency,
+            "presentment_price": None,
+            "presentment_total_price": None,
+            "presentment_tax_amount": None,
+            "presentment_tax_scheme": tax_scheme,
+            "presentment_tax_rate": None,
+            "presentment_is_converted": False,
+            "presentment_source_currency": listing_currency or None,
+            "presentment_source_price": str(source_price_q) if listing_currency else None,
+            "exchange_rate": None,
+            "cross_border_purchasable": False,
+        }

@@ -147,6 +147,47 @@ class CommercialSku(ApprovalFieldsMixin, BaseUUIDModel):
 # Country / market activation gates (§9, §22, §21 commercial_policy)
 # ---------------------------------------------------------------------------
 
+class CountryGateQuerySet(models.QuerySet):
+    """QuerySet enforcing CountryGate readiness invariants across bulk and update ORM operations."""
+
+    _SENSITIVE_FIELDS = frozenset({
+        'status',
+        'country_code',
+        'vertical',
+        'capability',
+        'allowed_currencies',
+        'tax_schedule_reference',
+    })
+
+    def update(self, **kwargs):
+        target_status = kwargs.get('status')
+        mutates_sensitive = bool(self._SENSITIVE_FIELDS.intersection(kwargs.keys()))
+        if target_status == GateStatusChoices.ENABLED or mutates_sensitive:
+            for gate in self.all():
+                for field_name, value in kwargs.items():
+                    setattr(gate, field_name, value)
+                if gate.status == GateStatusChoices.ENABLED:
+                    gate.clean()
+        return super().update(**kwargs)
+
+    def bulk_create(self, objs, *args, **kwargs):
+        objs_list = list(objs)
+        for gate in objs_list:
+            gate.country_code = (gate.country_code or '').strip().upper()
+            gate.clean()
+        return super().bulk_create(objs_list, *args, **kwargs)
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        objs_list = list(objs)
+        fields_set = set(fields or ())
+        mutates_sensitive = bool(self._SENSITIVE_FIELDS.intersection(fields_set))
+        for gate in objs_list:
+            gate.country_code = (gate.country_code or '').strip().upper()
+            if gate.status == GateStatusChoices.ENABLED or mutates_sensitive:
+                gate.clean()
+        return super().bulk_update(objs_list, fields, batch_size=batch_size)
+
+
 class CountryGate(BaseUUIDModel):
     country_code = models.CharField(max_length=2, help_text="ISO 3166-1 alpha-2 country code.")
     vertical = models.CharField(max_length=30, choices=VerticalChoices.choices)
@@ -166,6 +207,8 @@ class CountryGate(BaseUUIDModel):
         settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='+', null=True, blank=True,
     )
 
+    objects = CountryGateQuerySet.as_manager()
+
     class Meta:
         verbose_name = 'Country Gate'
         verbose_name_plural = 'Country Gates'
@@ -184,6 +227,34 @@ class CountryGate(BaseUUIDModel):
     @property
     def is_regulated(self) -> bool:
         return self.vertical in REGULATED_VERTICALS or self.capability in REGULATED_CAPABILITIES
+
+    def clean(self):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from .services.gates import evaluate_country_gate_readiness
+
+        super().clean()
+        self.country_code = (self.country_code or '').strip().upper()
+        if self.status == GateStatusChoices.ENABLED:
+            if self.is_regulated:
+                raise DjangoValidationError(
+                    {'status': 'Regulated finance/insurance gates cannot be enabled in R1.'}
+                )
+            readiness = evaluate_country_gate_readiness(
+                self.country_code,
+                vertical=self.vertical,
+                capability=self.capability,
+                allowed_currencies=self.allowed_currencies,
+                tax_schedule_reference=self.tax_schedule_reference,
+                require_gate_fields=True,
+            )
+            if not readiness['can_enable']:
+                _, msg = readiness['failures'][0]
+                raise DjangoValidationError({'status': msg})
+
+    def save(self, *args, **kwargs):
+        self.country_code = (self.country_code or '').strip().upper()
+        self.clean()
+        super().save(*args, **kwargs)
 
 
 class CountryGateTransition(AppendOnlyModel):

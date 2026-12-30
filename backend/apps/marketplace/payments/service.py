@@ -43,15 +43,23 @@ class PaymentService:
 
     @classmethod
     def get_provider_for_currency_and_country(cls, currency: str, country: Optional[str] = None):
-        """Resolves the payment provider based on currency and country string."""
+        """Resolves the payment provider dynamically from global regional configuration."""
+        from platform_core.regional.specs import get_global_country_config
+
         country_code = cls.normalize_country_code(country)
-        if currency == 'INR' or country_code == 'IN':
+        curr_clean = (currency or '').strip().upper()
+        if country_code:
+            spec = get_global_country_config(country_code)
+            if spec and spec.payment_config.primary_provider_name == 'RAZORPAY' and (
+                not curr_clean or curr_clean == 'INR'
+            ):
+                return RazorpayPaymentProvider()
+            if country_code == 'IN':
+                return RazorpayPaymentProvider()
+            return StripePaymentProvider()
+        if curr_clean == 'INR':
             return RazorpayPaymentProvider()
-        elif currency == 'GBP' or country_code == 'GB':
-            return StripePaymentProvider()
-        else:
-            # Default to Stripe for international currency
-            return StripePaymentProvider()
+        return StripePaymentProvider()
 
     @classmethod
     def get_provider_for_order(cls, order: Order):
@@ -260,11 +268,49 @@ class PaymentService:
     REASON_MARKET_NOT_ENABLED = 'MARKET_NOT_ENABLED'
     REASON_CURRENCY_NOT_SUPPORTED = 'CURRENCY_NOT_SUPPORTED'
     REASON_PROVIDER_NOT_CONFIGURED = 'PROVIDER_NOT_CONFIGURED'
+    REASON_PROVIDER_NOT_ELIGIBLE = 'PROVIDER_NOT_ELIGIBLE'
     REASON_COD_NOT_ELIGIBLE = 'COD_NOT_ELIGIBLE'
 
     @staticmethod
     def _is_blank(value: Optional[str]) -> bool:
         return not (value or '').strip()
+
+    @classmethod
+    def check_country_payment_eligibility(
+        cls,
+        country: Optional[str],
+        currency: Optional[str],
+        provider: Any,
+    ) -> Optional[Tuple[str, str]]:
+        """
+        Enforces live-mode provider readiness and merchant settlement eligibility for a market.
+        In permitted test mode (`provider.test_mode == True`), CountryGate ENABLED markets can be exercised
+        by automated tests; in live mode (`provider.test_mode == False`), both `spec.provider_ready` and
+        merchant settlement eligibility must be verified True.
+        """
+        if getattr(provider, 'test_mode', False):
+            return None
+
+        from platform_core.regional.specs import get_global_country_config
+
+        country_code = cls.normalize_country_code(country)
+        spec = get_global_country_config(country_code) if country_code else None
+        if not spec or not spec.provider_ready:
+            market_label = spec.name if spec else (country or 'this market')
+            return (
+                cls.REASON_PROVIDER_NOT_ELIGIBLE,
+                f"Payment provider '{provider.provider_name}' is not verified for live charges in {market_label}.",
+            )
+
+        payment_summary = spec.payment_config.get_payment_summary()
+        merchant_eligible = bool(payment_summary.get('merchant_eligible', spec.provider_ready))
+        if not merchant_eligible:
+            req_curr = (currency or spec.default_currency.value).strip().upper()
+            return (
+                cls.REASON_PROVIDER_NOT_ELIGIBLE,
+                f"Merchant settlement is not yet approved for {spec.name} ({req_curr}).",
+            )
+        return None
 
     @classmethod
     def _market_unavailability(cls, country: Optional[str], currency: Optional[str]) -> Optional[Tuple[str, str]]:
@@ -278,14 +324,25 @@ class PaymentService:
         from apps.marketplace.pricing import (
             PriceCalculationError,
             normalize_destination_country,
-            SUPPORTED_DESTINATION_CURRENCIES,
+            get_supported_destination_currencies,
         )
+        from platform_core.regional.specs import is_country_gate_enabled
+
         try:
             country_code, canonical_country = normalize_destination_country(country)
         except PriceCalculationError as exc:
             return cls.REASON_MARKET_NOT_ENABLED, str(exc)
 
-        required_currency = SUPPORTED_DESTINATION_CURRENCIES[country_code]
+        gate_ok, gate_reason = is_country_gate_enabled(
+            country_code,
+            vertical='PARTS',
+            capability='BINDING_QUOTE',
+        )
+        if not gate_ok:
+            return cls.REASON_MARKET_NOT_ENABLED, gate_reason or f"Delivery to '{canonical_country}' is not enabled."
+
+        supported_dest_currencies = get_supported_destination_currencies()
+        required_currency = supported_dest_currencies[country_code]
         requested = (currency or '').strip().upper()
         if requested != required_currency:
             return (
@@ -327,11 +384,15 @@ class PaymentService:
         if market:
             return result(False, *market)
 
+        eligibility = cls.check_country_payment_eligibility(country, requested, provider)
+        if eligibility:
+            return result(False, *eligibility)
+
         if not provider.is_ready:
             if provider.provider_name == 'RAZORPAY':
-                reason = "Online payment via Razorpay is currently not configured on this server."
+                reason = "Online payment via Razorpay is currently not configured securely on this server."
             else:
-                reason = "Online card payment is currently not configured on this server."
+                reason = "Online card payment is currently not configured securely on this server."
             return result(False, cls.REASON_PROVIDER_NOT_CONFIGURED, reason)
 
         return result(True, None, None)
@@ -370,15 +431,25 @@ class PaymentService:
                 "methods_info": methods_info,
             })
         else:
+            from platform_core.regional.specs import get_global_country_config
+
+            country_conf = get_global_country_config(country)
+            resolved_curr = currency or (country_conf.default_currency.value if country_conf else '')
+            caps = (
+                online_provider.get_account_capabilities(country, resolved_curr)
+                if hasattr(online_provider, 'get_account_capabilities')
+                else {}
+            )
             methods.append({
                 "code": PaymentMethodChoices.ONLINE,
                 "provider": "STRIPE",
                 "name": "Card Payment (Stripe / Apple Pay / Google Pay)",
-                "currency": "GBP",
+                "currency": resolved_curr,
                 "is_available": online["is_available"],
                 "reason": online["reason"],
                 "reason_code": online["reason_code"],
-                "description": "Secure card checkout via Stripe supporting UK debit/credit cards and digital wallets.",
+                "description": "Secure card checkout via Stripe supporting local debit/credit cards and digital wallets.",
+                "methods_info": caps,
             })
 
         # 2. Cash on Delivery (COD): existing COD rules unchanged; additionally unavailable when the
@@ -473,6 +544,23 @@ class PaymentService:
                 "currency": order.currency,
                 "message": "Order is placed with Cash on Delivery. Payment will be collected upon delivery.",
             }
+
+        if not cls._is_blank(order.shipping_country):
+            availability = cls.get_online_payment_availability(
+                country=order.shipping_country,
+                currency=order.currency,
+            )
+            if not availability["is_available"]:
+                err_msg = (
+                    availability["reason"]
+                    or f"Online payment is unavailable for {order.shipping_country} ({order.currency})."
+                )
+                if availability.get("reason_code") in (
+                    cls.REASON_PROVIDER_NOT_CONFIGURED,
+                    cls.REASON_PROVIDER_NOT_ELIGIBLE,
+                ):
+                    raise RuntimeError(err_msg)
+                raise ValueError(err_msg)
 
         provider = cls.get_provider_for_order(order)
         session_data = provider.create_payment_session(
@@ -888,6 +976,19 @@ class PaymentService:
                     unmatched_reason=dispute_unmatched_reason,
                 )
 
+            # Process Async Processing Event (SEPA / AU BECS / PayNow delayed confirmation)
+            if event_type == 'payment_intent.processing':
+                webhook_record.processed = True
+                webhook_record.processed_at = timezone.now()
+                webhook_record.save(update_fields=['processed', 'processed_at'])
+                return True, 200, {
+                    "status": "processing",
+                    "message": "Payment is processing asynchronously; awaiting settlement confirmation.",
+                    "order_number": locked_order.order_number if locked_order else None,
+                    "event_id": event_id,
+                    "settled": False,
+                }
+
             # Process Success Event
             if event_type in (
                 'payment_intent.succeeded',
@@ -895,7 +996,31 @@ class PaymentService:
                 'payment.captured',
                 'payment.authorized',
                 'checkout.session.completed',
+                'checkout.session.async_payment_succeeded',
             ):
+                if p_name == 'STRIPE' and event_type in (
+                    'checkout.session.completed',
+                    'checkout.session.async_payment_succeeded',
+                ):
+                    data_obj = payload.get('data', {}).get('object', {}) or {}
+                    checkout_payment_status = str(data_obj.get('payment_status') or '').strip().lower()
+                    if checkout_payment_status != 'paid':
+                        logger.warning(
+                            "Ignoring unpaid Stripe %s webhook %s (payment_status=%r).",
+                            event_type,
+                            event_id,
+                            data_obj.get('payment_status'),
+                        )
+                        webhook_record.processed = True
+                        webhook_record.processed_at = timezone.now()
+                        webhook_record.save(update_fields=['processed', 'processed_at'])
+                        return True, 200, {
+                            "status": "ignored",
+                            "message": f"Checkout session payment_status is '{data_obj.get('payment_status')}', awaiting 'paid'.",
+                            "event_id": event_id,
+                            "order_number": locked_order.order_number if locked_order else None,
+                        }
+
                 # Guard against reviving or settling already cancelled orders
                 if locked_order and (
                     locked_order.status == OrderStatusChoices.CANCELLED
@@ -985,7 +1110,9 @@ class PaymentService:
                     wb_amount_paise = payment_entity.get('amount')
                     wb_currency = payment_entity.get('currency')
                     if wb_amount_paise is not None:
-                        expected_paise = int(round(locked_order.total_amount * 100))
+                        from platform_core.regional.money import to_minor_units
+
+                        expected_paise = to_minor_units(locked_order.total_amount, locked_order.currency)
                         if wb_amount_paise != expected_paise:
                             logger.error(
                                 "Razorpay webhook amount mismatch for %s: expected %s, got %s",
@@ -1009,7 +1136,9 @@ class PaymentService:
                     wb_amount_pence = data_obj.get('amount_total') if data_obj.get('amount_total') is not None else data_obj.get('amount')
                     wb_currency = data_obj.get('currency')
                     if wb_amount_pence is not None:
-                        expected_pence = int(round(Decimal(str(locked_order.total_amount)) * 100))
+                        from platform_core.regional.money import to_stripe_presentment_amount
+
+                        expected_pence = to_stripe_presentment_amount(locked_order.total_amount, locked_order.currency)
                         if wb_amount_pence != expected_pence:
                             logger.error(
                                 "Stripe webhook amount mismatch for %s: expected %s, got %s",
@@ -1035,22 +1164,34 @@ class PaymentService:
                         locked_order.status = OrderStatusChoices.CONFIRMED
 
                     # Record transaction identifiers
-                    stripe_pi = None
-                    stripe_cs = None
+                    provider_txn_id = event_id
+                    provider_ord_id = locked_order.payment_reference or ''
                     if p_name == 'STRIPE':
-                        data_obj = payload.get('data', {}).get('object', {})
+                        data_obj = payload.get('data', {}).get('object', {}) or {}
                         stripe_pi = data_obj.get('payment_intent') or (data_obj.get('id') if str(data_obj.get('id', '')).startswith('pi_') else None)
                         stripe_cs = data_obj.get('id') if str(data_obj.get('id', '')).startswith('cs_') else None
                         if stripe_pi and (not locked_order.payment_reference or locked_order.payment_reference.startswith('cs_')):
                             locked_order.payment_reference = stripe_pi
+                        provider_txn_id = stripe_pi or event_id
+                        provider_ord_id = stripe_cs or locked_order.payment_reference or ''
+                    elif p_name == 'RAZORPAY':
+                        payload_data = payload.get('payload', {}) or {}
+                        payment_entity = payload_data.get('payment', {}).get('entity', {}) or {}
+                        order_entity = payload_data.get('order', {}).get('entity', {}) or {}
+                        rzp_payment_id = payment_entity.get('id') or None
+                        rzp_order_id = payment_entity.get('order_id') or order_entity.get('id') or None
+                        if rzp_payment_id and (not locked_order.payment_reference or locked_order.payment_reference.startswith('order_')):
+                            locked_order.payment_reference = rzp_payment_id
+                        provider_txn_id = rzp_payment_id or event_id
+                        provider_ord_id = rzp_order_id or locked_order.payment_reference or ''
 
                     locked_order.save(update_fields=['payment_status', 'paid_at', 'status', 'payment_reference', 'updated_at'])
 
-                    # Avoid duplicate SUCCESS transactions if one already exists for this event_id
+                    # Avoid duplicate SUCCESS transactions if one already exists for this provider transaction
                     existing_success = PaymentTransaction.objects.filter(
                         order=locked_order,
                         status=PaymentTransaction.StatusChoices.SUCCESS,
-                        provider_transaction_id=stripe_pi or event_id,
+                        provider_transaction_id=provider_txn_id,
                     ).first()
                     if not existing_success:
                         PaymentTransaction.objects.create(
@@ -1060,8 +1201,8 @@ class PaymentService:
                             amount=locked_order.total_amount,
                             currency=locked_order.currency,
                             status=PaymentTransaction.StatusChoices.SUCCESS,
-                            provider_transaction_id=stripe_pi or event_id,
-                            provider_order_id=stripe_cs or locked_order.payment_reference or '',
+                            provider_transaction_id=provider_txn_id,
+                            provider_order_id=provider_ord_id,
                             raw_response=payload,
                         )
                     settled_this_request = True
@@ -1071,6 +1212,7 @@ class PaymentService:
                 'payment_intent.payment_failed',
                 'payment.failed',
                 'charge.failed',
+                'checkout.session.async_payment_failed',
             ):
                 if locked_order and locked_order.payment_status != PaymentStatusChoices.PAID and locked_order.status != OrderStatusChoices.CANCELLED:
                     locked_order.payment_status = PaymentStatusChoices.FAILED
@@ -1086,6 +1228,20 @@ class PaymentService:
                         provider_transaction_id=event_id,
                         provider_order_id=locked_order.payment_reference,
                         raw_response=payload,
+                    )
+                    record_audit_entry(
+                        event_type="marketplace.order.payment_failed",
+                        action="marketplace:order.payment_failed",
+                        resource_type="Order",
+                        resource_id=str(locked_order.id),
+                        actor_id=locked_order.buyer_id,
+                        metadata={
+                            "order_number": locked_order.order_number,
+                            "provider": p_name,
+                            "event_type": event_type,
+                            "webhook_event_id": event_id,
+                            "reason": f"Gateway webhook reported {event_type}.",
+                        },
                     )
 
             # Process Cancellation / Expiration Event
@@ -1528,4 +1684,71 @@ class PaymentService:
             "order_number": order.order_number,
             "cod_collection_status": order.cod_collection_status,
             "payment_status": order.payment_status,
+        }
+
+    @classmethod
+    def get_payment_readiness_report(cls) -> Dict[str, Any]:
+        """
+        Builds a read-only, non-secret production-readiness diagnostic report for payment gateways,
+        webhook secrets, proxy geolocation trust, and registered CountryGate markets.
+        """
+        from platform_core.regional.specs import (
+            GLOBAL_COUNTRY_CATALOG,
+            is_supported_country,
+        )
+
+        razorpay = RazorpayPaymentProvider()
+        stripe = StripePaymentProvider()
+
+        def _provider_status(prov: Any) -> Dict[str, Any]:
+            return {
+                "provider": prov.provider_name,
+                "test_mode": bool(getattr(prov, "test_mode", False)),
+                "is_configured": bool(getattr(prov, "is_configured", False)),
+                "has_valid_webhook_secret": bool(getattr(prov, "has_valid_webhook_secret", False)),
+                "is_ready": bool(getattr(prov, "is_ready", False)),
+            }
+
+        countries = []
+        for code, spec in GLOBAL_COUNTRY_CATALOG.items():
+            p_summary = spec.payment_config.get_payment_summary()
+            provider_name = p_summary.get("primary_provider")
+            provider_obj = razorpay if provider_name == "RAZORPAY" else stripe
+            merchant_eligible = bool(p_summary.get("merchant_eligible", spec.provider_ready))
+            checkout_enabled = is_supported_country(code)
+            countries.append({
+                "country_code": code,
+                "name": spec.name,
+                "currency": spec.default_currency.value,
+                "primary_provider": provider_name,
+                "checkout_enabled": checkout_enabled,
+                "provider_ready": bool(spec.provider_ready),
+                "merchant_eligible": merchant_eligible,
+                "tax_ready": bool(spec.tax_ready),
+                "live_checkout_ready": bool(
+                    checkout_enabled
+                    and spec.provider_ready
+                    and merchant_eligible
+                    and spec.tax_ready
+                    and provider_obj.is_ready
+                ),
+            })
+
+        return {
+            "debug": bool(getattr(settings, "DEBUG", False)),
+            "payment_test_mode_setting": bool(getattr(settings, "PAYMENT_TEST_MODE", False)),
+            "live_advertising_charges_enabled": bool(getattr(settings, "LIVE_ADVERTISING_CHARGES_ENABLED", False)),
+            "geoip": {
+                "trust_cdn_headers": bool(getattr(settings, "GEOIP_TRUST_CDN_HEADERS", False)),
+                "trusted_proxy_ips_configured": bool(getattr(settings, "TRUSTED_PROXY_IPS", None)),
+                "trusted_proxy_cidrs_configured": bool(getattr(settings, "TRUSTED_PROXY_CIDRS", None)),
+                "geoip_db_configured": bool(getattr(settings, "GEOIP_PATH", None)),
+            },
+            "providers": {
+                "RAZORPAY": _provider_status(razorpay),
+                "STRIPE": _provider_status(stripe),
+            },
+            "total_registered_countries": len(countries),
+            "enabled_countries": [c["country_code"] for c in countries if c["checkout_enabled"]],
+            "countries": countries,
         }

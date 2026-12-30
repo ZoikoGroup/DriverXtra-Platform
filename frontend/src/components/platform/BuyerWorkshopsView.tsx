@@ -12,7 +12,6 @@ import {
   PlatformWorkshopReview,
   WorkshopReputationSummary,
   WorkOrderSettlementDetail,
-  WorkOrderSettlementSessionResponse,
   WorkOrderInvoice,
   WorkshopBookingCancellationResponse,
 } from "@/lib/api/client";
@@ -38,7 +37,20 @@ import {
   Loader2,
 } from "lucide-react";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
+import { useMarket } from "@/context/MarketContext";
 import { resolveBuyerBookingDeepLink } from "@/lib/notification-navigation";
+import { formatCurrencyAmount, getCurrencyDecimalPlaces } from "@/lib/currencies";
+import { parseMajorToMinor } from "@/lib/money";
+import {
+  formatBuyerCountryName,
+  formatBuyerMonetaryAmount,
+  getEffectiveListingPresentmentDisplay,
+  getTaxRegimeDisplay,
+} from "@/lib/buyer-currency";
+import {
+  isValidStripeCheckoutUrl,
+  resolvePaymentProvider,
+} from "@/lib/payment-helpers";
 import { WorkshopChatModal } from "./WorkshopChatModal";
 
 export type WorkshopDepositUIState =
@@ -153,6 +165,8 @@ export default function BuyerWorkshopsView({
   initialOpenChat,
 }: BuyerWorkshopsViewProps = {}) {
   const { user } = useAuth();
+  const { preferredCountry, selectedConfig } = useMarket();
+  const [marketScope, setMarketScope] = useState<"all" | "local">("all");
   const [activeTab, setActiveTab] = useState<"browse" | "my_bookings">(
     initialTab || (initialBookingId || initialWorkOrderId || initialQuotationId || initialChangeOrderId ? "my_bookings" : "browse"),
   );
@@ -241,7 +255,6 @@ export default function BuyerWorkshopsView({
   const [settlementModalOpen, setSettlementModalOpen] = useState(false);
   const [targetBookingForSettlement, setTargetBookingForSettlement] = useState<WorkshopBooking | null>(null);
   const [settlementDetail, setSettlementDetail] = useState<WorkOrderSettlementDetail | null>(null);
-  const [settlementSession, setSettlementSession] = useState<WorkOrderSettlementSessionResponse | null>(null);
   const [settlementUIState, setSettlementUIState] = useState<WorkshopDepositUIState>("required");
   const [settlementError, setSettlementError] = useState<string | null>(null);
   const [settlementSuccess, setSettlementSuccess] = useState<string | null>(null);
@@ -378,7 +391,7 @@ export default function BuyerWorkshopsView({
           : undefined;
       const cancelUrl =
         typeof window !== "undefined"
-          ? `${window.location.origin}/platform?tab=workshops_browse&deposit_cancelled=true`
+          ? `${window.location.origin}/platform?tab=workshops_browse&deposit_cancelled=true&deposit_quote_id=${quote.id}`
           : undefined;
 
       const session = await api.workshops.createDepositSession(quote.id, {
@@ -387,10 +400,19 @@ export default function BuyerWorkshopsView({
       });
       setDepositSession(session);
 
-      const provider = (
-        session.payment_session?.provider ||
-        (quote.currency === "GBP" ? "STRIPE" : "RAZORPAY")
-      ).toUpperCase();
+      const resolvedProvider = resolvePaymentProvider(
+        session.payment_session?.provider || quote.deposit_provider,
+        session.currency || quote.currency
+      );
+      if (!resolvedProvider.provider) {
+        setDepositUIState("failed");
+        setDepositError(
+          resolvedProvider.error ||
+          "Unable to determine a valid payment gateway for this deposit."
+        );
+        return;
+      }
+      const provider = resolvedProvider.provider;
 
       if (provider === "RAZORPAY") {
         const loaded = await loadRazorpayScript();
@@ -401,15 +423,16 @@ export default function BuyerWorkshopsView({
         }
 
         const RazorpayClass = window.Razorpay;
+        const depCurr = session.currency || quote.currency || "";
+        const depFallbackMinor =
+          parseMajorToMinor(quote.deposit_amount || "0", getCurrencyDecimalPlaces(depCurr)) ?? 0;
         const options: RazorpayOptions = {
           key:
             session.payment_session.key_id ||
             process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID ||
             "rzp_test_placeholder_key",
-          amount:
-            session.payment_session.amount_minor ||
-            Math.round(parseFloat(quote.deposit_amount || "0") * 100),
-          currency: session.currency || quote.currency || "INR",
+          amount: session.payment_session.amount_minor || depFallbackMinor,
+          currency: depCurr,
           name: "DriverXtra Platform",
           description: `Quotation Deposit #${quote.quotation_number} (${bk.workshop_name})`,
           order_id: session.payment_session.provider_order_id,
@@ -468,9 +491,13 @@ export default function BuyerWorkshopsView({
         });
         rzp.open();
       } else if (provider === "STRIPE") {
-        if (session.payment_session?.checkout_url) {
+        const checkoutUrl = session.payment_session?.checkout_url;
+        if (isValidStripeCheckoutUrl(checkoutUrl)) {
           setDepositUIState("processing");
-          window.location.assign(session.payment_session.checkout_url);
+          window.location.assign(String(checkoutUrl).trim());
+        } else {
+          setDepositUIState("failed");
+          setDepositError("Unable to obtain a valid Stripe Hosted Checkout URL. Please retry or contact support.");
         }
       }
     } catch (err: unknown) {
@@ -488,30 +515,32 @@ export default function BuyerWorkshopsView({
 
     try {
       const pSession = depositSession.payment_session;
-      const provider = (
-        pSession.provider ||
-        (targetQuotationForDeposit.currency === "GBP" ? "STRIPE" : "RAZORPAY")
-      ).toUpperCase();
+      const resolvedProvider = resolvePaymentProvider(
+        pSession.provider || targetQuotationForDeposit.deposit_provider,
+        depositSession.currency || targetQuotationForDeposit.currency
+      );
+      if (!resolvedProvider.provider) {
+        setDepositUIState("failed");
+        setDepositError(
+          resolvedProvider.error ||
+          "Unable to determine a valid payment gateway for this deposit."
+        );
+        return;
+      }
+      const provider = resolvedProvider.provider;
 
       if (provider === "STRIPE") {
-        const verifyPayload = {
-          payment_intent_id: pSession.provider_order_id,
-          stripe_payment_intent_id: pSession.provider_order_id,
-          client_secret: pSession.client_secret,
-          amount: targetQuotationForDeposit.deposit_amount,
-          currency: targetQuotationForDeposit.currency,
-        };
-
-        const res = await api.workshops.verifyDeposit(targetQuotationForDeposit.id, verifyPayload);
-        if (res.status === "success" || res.quotation?.deposit_status === "PAID") {
-          setDepositUIState("paid_and_verified");
-          setDepositSuccess("Stripe deposit confirmed & verified! Your quotation is accepted and booking is confirmed.");
-          setActionSuccessMessage("Deposit paid successfully! Your workshop booking is confirmed.");
-          await fetchMyBookings();
-        } else {
-          setDepositUIState("failed");
-          setDepositError(res.message || "Stripe deposit verification failed.");
+        const checkoutUrl = pSession.checkout_url;
+        if (isValidStripeCheckoutUrl(checkoutUrl)) {
+          window.location.assign(String(checkoutUrl).trim());
+          return;
         }
+        if (targetBookingForDeposit && targetQuotationForDeposit) {
+          await openDepositModal(targetBookingForDeposit, targetQuotationForDeposit);
+          return;
+        }
+        setDepositUIState("failed");
+        setDepositError("Stripe Hosted Checkout URL is unavailable. Please retry initiating your deposit.");
       } else {
         const loaded = await loadRazorpayScript();
         if (!loaded || !window.Razorpay) {
@@ -520,9 +549,17 @@ export default function BuyerWorkshopsView({
           return;
         }
         const RazorpayClass = window.Razorpay;
+        const retDepCurr = pSession.currency || targetQuotationForDeposit.currency || "";
+        const retDepMinor =
+          pSession.amount_minor ||
+          (parseMajorToMinor(
+            targetQuotationForDeposit.deposit_amount || "0",
+            getCurrencyDecimalPlaces(retDepCurr)
+          ) ??
+            0);
         const options: RazorpayOptions = {
           key: pSession.key_id || process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID || "rzp_test_placeholder_key",
-          amount: pSession.amount_minor || Math.round(parseFloat(targetQuotationForDeposit.deposit_amount || "0") * 100),
+          amount: retDepMinor,
           currency: targetQuotationForDeposit.currency,
           name: "DriverXtra Platform",
           description: `Quotation Deposit #${targetQuotationForDeposit.quotation_number}`,
@@ -595,7 +632,6 @@ export default function BuyerWorkshopsView({
     setSettlementUIState("required");
     setSettlementError(null);
     setSettlementSuccess(null);
-    setSettlementSession(null);
     setLoadingSettlement(true);
 
     try {
@@ -641,20 +677,30 @@ export default function BuyerWorkshopsView({
           : undefined;
       const cancelUrl =
         typeof window !== "undefined"
-          ? `${window.location.origin}/platform?tab=workshops_browse&settle_cancelled=true`
+          ? `${window.location.origin}/platform?tab=workshops_browse&settle_cancelled=true&settle_work_order_id=${workOrderId}`
           : undefined;
 
+      const preCurrency = settlementDetail.currency || "";
+      const preDecimals = getCurrencyDecimalPlaces(preCurrency);
       const session = await api.workshops.createWorkOrderSettlementSession(workOrderId, {
-        amount: payAmount.toFixed(2),
+        amount: payAmount.toFixed(preDecimals),
         return_url: returnUrl,
         cancel_url: cancelUrl,
       });
-      setSettlementSession(session);
 
-      const provider = (
-        session.payment_session?.provider ||
-        (settlementDetail.currency === "GBP" ? "STRIPE" : "RAZORPAY")
-      ).toUpperCase();
+      const resolvedProvider = resolvePaymentProvider(
+        session.payment_session?.provider,
+        session.currency || settlementDetail.currency
+      );
+      if (!resolvedProvider.provider) {
+        setSettlementUIState("failed");
+        setSettlementError(
+          resolvedProvider.error ||
+          "Unable to determine a valid payment gateway for this settlement."
+        );
+        return;
+      }
+      const provider = resolvedProvider.provider;
 
       if (provider === "RAZORPAY") {
         const loaded = await loadRazorpayScript();
@@ -665,14 +711,17 @@ export default function BuyerWorkshopsView({
         }
 
         const RazorpayClass = window.Razorpay;
+        const rzpCurrency = session.currency || settlementDetail.currency || "";
+        const rzpMinor =
+          session.payment_session.amount_minor ||
+          (parseMajorToMinor(String(payAmount), getCurrencyDecimalPlaces(rzpCurrency)) ?? 0);
         const options: RazorpayOptions = {
           key:
             session.payment_session.key_id ||
             process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID ||
             "rzp_test_placeholder_key",
-          amount:
-            session.payment_session.amount_minor || Math.round(payAmount * 100),
-          currency: session.currency || settlementDetail.currency || "INR",
+          amount: rzpMinor,
+          currency: rzpCurrency,
           name: "DriverXtra Platform",
           description: `Work Order Balance #${settlementDetail.work_order_number} (${settlementDetail.workshop_name})`,
           order_id: session.payment_session.provider_order_id,
@@ -689,19 +738,21 @@ export default function BuyerWorkshopsView({
           handler: async function (response: RazorpaySuccessResponse) {
             setSettlementUIState("processing");
             try {
+              const settlementCurr = session.currency || settlementDetail.currency || "";
+              const decimals = getCurrencyDecimalPlaces(settlementCurr);
               const verifyRes = await api.workshops.verifyWorkOrderSettlement(workOrderId, {
                 payment_number: session.payment_number,
                 razorpay_order_id: response.razorpay_order_id,
                 razorpay_payment_id: response.razorpay_payment_id,
                 razorpay_signature: response.razorpay_signature,
-                amount: payAmount.toFixed(2),
+                amount: payAmount.toFixed(decimals),
                 currency: settlementDetail.currency,
               });
 
               if (verifyRes.status === "verified" || verifyRes.status === "success" || verifyRes.verified === true || verifyRes.payment?.status === "VERIFIED" || verifyRes.payment?.status === "SUCCESS") {
                 setSettlementUIState("paid_and_verified");
                 setSettlementSuccess(
-                  `Payment of ${settlementDetail.currency} ${payAmount.toFixed(2)} verified successfully!`
+                  `Payment of ${formatBuyerMonetaryAmount(payAmount, settlementDetail.currency)} verified successfully!`
                 );
                 setActionSuccessMessage("Workshop balance payment processed successfully!");
                 await fetchMyBookings();
@@ -732,62 +783,17 @@ export default function BuyerWorkshopsView({
         rzp.open();
       } else if (provider === "STRIPE") {
         const checkoutUrl = session.payment_session?.checkout_url || session.checkout_url;
-        if (checkoutUrl) {
+        if (isValidStripeCheckoutUrl(checkoutUrl)) {
           setSettlementUIState("processing");
-          window.location.assign(checkoutUrl);
+          window.location.assign(String(checkoutUrl).trim());
         } else {
           setSettlementUIState("failed");
-          setSettlementError("Unable to obtain Stripe Checkout URL from payment gateway.");
+          setSettlementError("Unable to obtain a valid Stripe Hosted Checkout URL from payment gateway.");
         }
       }
     } catch (err: unknown) {
       setSettlementUIState("failed");
       setSettlementError(err instanceof Error ? err.message : "Failed to initiate settlement payment session.");
-    }
-  };
-
-  const handleConfirmStripeSettlementPayment = async () => {
-    if (
-      !targetBookingForSettlement ||
-      !targetBookingForSettlement.work_order_id ||
-      !settlementSession ||
-      !settlementDetail
-    )
-      return;
-    if (settlementUIState === "processing") return;
-
-    setSettlementUIState("processing");
-    setSettlementError(null);
-
-    const workOrderId = targetBookingForSettlement.work_order_id;
-    const pSession = settlementSession.payment_session;
-
-    try {
-      const verifyPayload = {
-        payment_number: settlementSession.payment_number,
-        payment_intent_id: pSession.provider_order_id,
-        stripe_payment_intent_id: pSession.provider_order_id,
-        client_secret: pSession.client_secret,
-        amount: settlementSession.amount,
-        currency: settlementSession.currency,
-        preferred_provider: "stripe",
-      };
-
-      const res = await api.workshops.verifyWorkOrderSettlement(workOrderId, verifyPayload);
-      if (res.status === "verified" || res.status === "success" || res.verified === true || res.payment?.status === "VERIFIED" || res.payment?.status === "SUCCESS") {
-        setSettlementUIState("paid_and_verified");
-        setSettlementSuccess(
-          `Stripe balance payment of ${settlementDetail.currency} ${settlementSession.amount} verified!`
-        );
-        setActionSuccessMessage("Workshop balance payment confirmed!");
-        await fetchMyBookings();
-      } else {
-        setSettlementUIState("failed");
-        setSettlementError("Stripe settlement verification failed.");
-      }
-    } catch (err: unknown) {
-      setSettlementUIState("failed");
-      setSettlementError(err instanceof Error ? err.message : "Stripe settlement verification failed.");
     }
   };
 
@@ -840,8 +846,10 @@ export default function BuyerWorkshopsView({
     if (depositCancelled === "true") {
       cleanWorkshopStripeUrl();
       queueMicrotask(() => {
+        setActiveTab("my_bookings");
         setDepositUIState("cancelled");
         setDepositError("Stripe checkout was cancelled. You can retry payment whenever you are ready.");
+        setDepositModalOpen(true);
       });
       return;
     }
@@ -849,13 +857,25 @@ export default function BuyerWorkshopsView({
     if (settleCancelled === "true") {
       cleanWorkshopStripeUrl();
       queueMicrotask(() => {
+        setActiveTab("my_bookings");
         setSettlementUIState("cancelled");
         setSettlementError("Stripe balance payment checkout was cancelled. You can retry whenever you are ready.");
+        setSettlementModalOpen(true);
       });
       return;
     }
 
     if (settleWorkOrderId) {
+      if (!sessionId && !paymentIntent) {
+        cleanWorkshopStripeUrl();
+        queueMicrotask(() => {
+          setActiveTab("my_bookings");
+          setSettlementUIState("failed");
+          setSettlementError("Stripe return is missing a valid session identifier. Please retry balance payment.");
+          setSettlementModalOpen(true);
+        });
+        return;
+      }
       const dedupeKey = `settle_${settleWorkOrderId}_${sessionId || paymentIntent || "default"}`;
       if (processedWorkshopPaymentsRef.current.has(dedupeKey)) return;
       processedWorkshopPaymentsRef.current.add(dedupeKey);
@@ -863,6 +883,7 @@ export default function BuyerWorkshopsView({
       cleanWorkshopStripeUrl();
 
       queueMicrotask(() => {
+        setActiveTab("my_bookings");
         setSettlementUIState("processing");
         setSettlementModalOpen(true);
       });
@@ -892,6 +913,16 @@ export default function BuyerWorkshopsView({
     }
 
     if (depositQuoteId) {
+      if (!sessionId && !paymentIntent) {
+        cleanWorkshopStripeUrl();
+        queueMicrotask(() => {
+          setActiveTab("my_bookings");
+          setDepositUIState("failed");
+          setDepositError("Stripe deposit return is missing a valid session identifier. Please retry deposit payment.");
+          setDepositModalOpen(true);
+        });
+        return;
+      }
       const dedupeKey = `deposit_${depositQuoteId}_${sessionId || paymentIntent || "default"}`;
       if (processedWorkshopPaymentsRef.current.has(dedupeKey)) return;
       processedWorkshopPaymentsRef.current.add(dedupeKey);
@@ -901,6 +932,7 @@ export default function BuyerWorkshopsView({
       // NEVER trust URL query parameters alone as confirmation!
       // Must query backend verification endpoint authoritatively.
       queueMicrotask(() => {
+        setActiveTab("my_bookings");
         setDepositUIState("processing");
         setDepositModalOpen(true);
       });
@@ -987,6 +1019,8 @@ export default function BuyerWorkshopsView({
         q: searchQuery || undefined,
         city: cityFilter || undefined,
         accepting_only: true,
+        ...(preferredCountry ? { presentment_country: preferredCountry } : {}),
+        ...(preferredCountry && marketScope === "local" ? { country: preferredCountry } : {}),
       })
       .then((res) => {
         if (!ignore) {
@@ -1001,7 +1035,7 @@ export default function BuyerWorkshopsView({
     return () => {
       ignore = true;
     };
-  }, [searchQuery, cityFilter]);
+  }, [searchQuery, cityFilter, preferredCountry, marketScope]);
 
   // Load vehicles
   useEffect(() => {
@@ -1254,7 +1288,10 @@ export default function BuyerWorkshopsView({
       setCancellationResult(res);
       setActionSuccessMessage(
         res.refund_status === "SUCCEEDED"
-          ? `Booking cancelled. Refund of ${res.currency || "GBP"} ${res.refunded_amount} issued successfully.`
+          ? `Booking cancelled. Refund of ${formatBuyerMonetaryAmount(
+            res.refunded_amount,
+            res.currency || targetBookingForCancel.currency
+          )} issued successfully.`
           : res.refund_status === "PROCESSING_UNKNOWN" || res.refund_status === "PROCESSING"
             ? `Booking cancelled. Refund is PROCESSING / awaiting gateway confirmation.`
             : `Booking cancelled successfully.`
@@ -1410,6 +1447,28 @@ export default function BuyerWorkshopsView({
                 className="w-full pl-10 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-400"
               />
             </div>
+            {selectedConfig && (
+              <div className="flex items-center gap-1 bg-slate-100 rounded-xl p-1 text-[11px] shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setMarketScope("all")}
+                  className={`px-2.5 py-1.5 rounded-lg font-bold transition-colors ${
+                    marketScope === "all" ? "bg-slate-950 text-white" : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  All Markets
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMarketScope("local")}
+                  className={`px-2.5 py-1.5 rounded-lg font-bold transition-colors ${
+                    marketScope === "local" ? "bg-slate-950 text-white" : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  {selectedConfig.flag} {selectedConfig.code} Only
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Workshop Cards Grid */}
@@ -1444,7 +1503,11 @@ export default function BuyerWorkshopsView({
                         </div>
                         <div className="flex items-center gap-1 text-[11px] text-slate-500 mt-0.5">
                           <MapPin className="w-3 h-3 text-slate-400" />
-                          <span>{ws.city || "UK"}, {ws.country}</span>
+                          <span>
+                            {[ws.city, formatBuyerCountryName(ws.country)]
+                              .filter((part) => part && part !== "—")
+                              .join(", ") || "Location N/A"}
+                          </span>
                         </div>
                       </div>
                       <div className="flex flex-col items-end gap-1.5">
@@ -1479,12 +1542,26 @@ export default function BuyerWorkshopsView({
                       </span>
                       {ws.services && ws.services.length > 0 ? (
                         <div className="space-y-1">
-                          {ws.services.slice(0, 3).map((srv) => (
-                            <div key={srv.id} className="flex items-center justify-between text-xs">
-                              <span className="text-slate-700 font-medium truncate max-w-[180px]">{srv.name}</span>
-                              <span className="text-slate-900 font-bold">{srv.currency} {srv.base_price}</span>
-                            </div>
-                          ))}
+                          {ws.services.slice(0, 3).map((srv) => {
+                            const sEff = getEffectiveListingPresentmentDisplay({
+                              price: srv.base_price,
+                              currency: srv.currency || ws.currency,
+                              presentment: srv.presentment,
+                            });
+                            return (
+                              <div key={srv.id} className="flex items-center justify-between text-xs gap-2">
+                                <span className="text-slate-700 font-medium truncate max-w-[170px]">{srv.name}</span>
+                                <span className="text-slate-900 font-bold text-right">
+                                  {sEff.primaryFormatted}
+                                  {sEff.isConvertedPresentment && sEff.sourceCurrency && (
+                                    <span className="ml-1 text-[10px] font-medium text-slate-500">
+                                      ({sEff.sourceFormatted})
+                                    </span>
+                                  )}
+                                </span>
+                              </div>
+                            );
+                          })}
                         </div>
                       ) : (
                         <span className="text-xs text-slate-400 italic">Price upon inspection / quotation</span>
@@ -1698,10 +1775,10 @@ export default function BuyerWorkshopsView({
                             <div className="text-right sm:border-l sm:border-amber-200 sm:pl-4 shrink-0">
                               <span className="text-[10px] text-slate-500 block uppercase font-bold">Additional Cost</span>
                               <span className="text-lg font-black text-purple-700">
-                                +{co.currency} {parseFloat(co.additional_amount).toFixed(2)}
+                                +{formatBuyerMonetaryAmount(co.additional_amount, co.currency)}
                               </span>
                               <span className="text-[10px] text-slate-500 block font-mono">
-                                Revised Total: {co.currency} {parseFloat(co.revised_authorized_total).toFixed(2)}
+                                Revised Total: {formatBuyerMonetaryAmount(co.revised_authorized_total, co.currency)}
                               </span>
                               <button
                                 type="button"
@@ -1742,7 +1819,9 @@ export default function BuyerWorkshopsView({
                                 </div>
                                 <div className="text-right">
                                   <span className="font-bold text-slate-900 font-mono">
-                                    {co.status === "APPROVED" ? `+${co.currency} ${co.additional_amount}` : "Declined"}
+                                    {co.status === "APPROVED"
+                                      ? `+${formatBuyerMonetaryAmount(co.additional_amount, co.currency || bk.currency)}`
+                                      : "Declined"}
                                   </span>
                                 </div>
                               </div>
@@ -1771,7 +1850,10 @@ export default function BuyerWorkshopsView({
                         <div className="text-right">
                           <span className="text-xs text-slate-400 block">Final Quoted Total</span>
                           <span className="text-xl font-black text-amber-400">
-                            {bk.active_quotation.currency} {bk.active_quotation.total_amount}
+                            {formatBuyerMonetaryAmount(
+                              bk.active_quotation.total_amount,
+                              bk.active_quotation.currency || bk.currency
+                            )}
                           </span>
                         </div>
                       </div>
@@ -1806,10 +1888,16 @@ export default function BuyerWorkshopsView({
                                 </td>
                                 <td className="py-2 text-center">{item.quantity}</td>
                                 <td className="py-2 text-right">
-                                  {bk.active_quotation?.currency} {item.unit_price}
+                                  {formatBuyerMonetaryAmount(
+                                    item.unit_price,
+                                    bk.active_quotation?.currency || bk.currency
+                                  )}
                                 </td>
                                 <td className="py-2 text-right font-bold text-white">
-                                  {bk.active_quotation?.currency} {item.line_total}
+                                  {formatBuyerMonetaryAmount(
+                                    item.line_total,
+                                    bk.active_quotation?.currency || bk.currency
+                                  )}
                                 </td>
                               </tr>
                             ))}
@@ -1838,13 +1926,19 @@ export default function BuyerWorkshopsView({
                           <div className="flex justify-between">
                             <span>Labour Subtotal:</span>
                             <span className="font-medium">
-                              {bk.active_quotation.currency} {bk.active_quotation.subtotal_labour}
+                              {formatBuyerMonetaryAmount(
+                                bk.active_quotation.subtotal_labour,
+                                bk.active_quotation.currency || bk.currency
+                              )}
                             </span>
                           </div>
                           <div className="flex justify-between">
                             <span>Parts Subtotal:</span>
                             <span className="font-medium">
-                              {bk.active_quotation.currency} {bk.active_quotation.subtotal_parts}
+                              {formatBuyerMonetaryAmount(
+                                bk.active_quotation.subtotal_parts,
+                                bk.active_quotation.currency || bk.currency
+                              )}
                             </span>
                           </div>
                           {parseFloat(bk.active_quotation.subtotal_other) > 0 && (
@@ -1864,15 +1958,29 @@ export default function BuyerWorkshopsView({
                             </div>
                           )}
                           <div className="flex justify-between">
-                            <span>VAT / Tax ({bk.active_quotation.tax_rate_percent}%):</span>
                             <span>
-                              {bk.active_quotation.currency} {bk.active_quotation.tax_amount}
+                              {
+                                getTaxRegimeDisplay(null, {
+                                  currency: bk.active_quotation.currency || bk.currency,
+                                  country: bk.workshop_country,
+                                }).label
+                              }{" "}
+                              ({bk.active_quotation.tax_rate_percent}%):
+                            </span>
+                            <span>
+                              {formatBuyerMonetaryAmount(
+                                bk.active_quotation.tax_amount,
+                                bk.active_quotation.currency || bk.currency
+                              )}
                             </span>
                           </div>
                           <div className="flex justify-between text-sm font-black text-amber-400 pt-1 border-t border-white/10">
                             <span>Total Quote:</span>
                             <span>
-                              {bk.active_quotation.currency} {bk.active_quotation.total_amount}
+                              {formatBuyerMonetaryAmount(
+                                bk.active_quotation.total_amount,
+                                bk.active_quotation.currency || bk.currency
+                              )}
                             </span>
                           </div>
 
@@ -1880,16 +1988,21 @@ export default function BuyerWorkshopsView({
                             <div className="mt-2 pt-2 border-t border-amber-400/20 bg-amber-400/10 rounded-lg p-2.5 space-y-1">
                               <div className="flex justify-between text-xs text-amber-300 font-bold">
                                 <span>Required Upfront Deposit ({bk.active_quotation.deposit_percentage}%):</span>
-                                <span>{bk.active_quotation.currency} {bk.active_quotation.deposit_amount}</span>
+                                <span>
+                                  {formatBuyerMonetaryAmount(
+                                    bk.active_quotation.deposit_amount,
+                                    bk.active_quotation.currency || bk.currency
+                                  )}
+                                </span>
                               </div>
                               <div className="flex justify-between text-xs text-slate-300">
                                 <span>Remaining Balance Due at Workshop:</span>
                                 <span>
-                                  {bk.active_quotation.currency}{" "}
-                                  {(
+                                  {formatBuyerMonetaryAmount(
                                     parseFloat(bk.active_quotation.total_amount) -
-                                    parseFloat(bk.active_quotation.deposit_amount || "0")
-                                  ).toFixed(2)}
+                                    parseFloat(bk.active_quotation.deposit_amount || "0"),
+                                    bk.active_quotation.currency || bk.currency
+                                  )}
                                 </span>
                               </div>
                               <div className="flex justify-between text-[11px] text-slate-400 pt-0.5">
@@ -1947,7 +2060,14 @@ export default function BuyerWorkshopsView({
                               ) : (
                                 <>
                                   <CreditCard className="w-4 h-4" />
-                                  <span>Pay Deposit ({bk.active_quotation.currency} {bk.active_quotation.deposit_amount}) &amp; Confirm</span>
+                                  <span>
+                                    Pay Deposit (
+                                    {formatBuyerMonetaryAmount(
+                                      bk.active_quotation.deposit_amount,
+                                      bk.active_quotation.currency || bk.currency
+                                    )}
+                                    ) &amp; Confirm
+                                  </span>
                                 </>
                               )}
                             </button>
@@ -1997,7 +2117,7 @@ export default function BuyerWorkshopsView({
                     const woNumber = bk.work_order_number || st?.work_order_number || bk.work_order?.work_order_number || (woId ? woId.slice(0, 8) : "WO-PENDING");
                     const woStatus = bk.work_order_status || st?.status || bk.work_order?.status || "IN_PROGRESS";
                     const stStatus = st?.settlement_status || bk.work_order?.settlement_status || "UNSETTLED";
-                    const currency = st?.currency || bk.active_quotation?.currency || "INR";
+                    const currency = st?.currency || bk.active_quotation?.currency || bk.currency || "";
                     const origQuote = st?.original_quotation_amount || bk.active_quotation?.total_amount || "0.00";
                     const approvedCO = st?.approved_change_orders_amount || bk.work_order?.approved_change_orders_amount || "0.00";
                     const authTotal = st?.authorized_total_amount || bk.work_order?.authorized_total_amount || origQuote;
@@ -2040,7 +2160,7 @@ export default function BuyerWorkshopsView({
                           <div className="text-right">
                             <span className="text-xs text-slate-400 block">Remaining Balance Due</span>
                             <span className={`text-xl font-black ${isFullySettled ? "text-emerald-400" : "text-amber-400"}`}>
-                              {currency} {parseFloat(outstandingBal).toFixed(2)}
+                              {formatBuyerMonetaryAmount(outstandingBal, currency)}
                             </span>
                           </div>
                         </div>
@@ -2049,19 +2169,19 @@ export default function BuyerWorkshopsView({
                         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-white/5 p-3.5 rounded-xl border border-white/10 text-xs">
                           <div>
                             <span className="text-slate-400 block text-[10px] uppercase font-bold">1. Original Quotation</span>
-                            <span className="font-bold text-white text-sm font-mono">{currency} {parseFloat(origQuote).toFixed(2)}</span>
+                            <span className="font-bold text-white text-sm font-mono">{formatBuyerMonetaryAmount(origQuote, currency)}</span>
                           </div>
                           <div>
                             <span className="text-slate-400 block text-[10px] uppercase font-bold">2. Approved Changes</span>
-                            <span className="font-bold text-amber-300 text-sm font-mono">+{currency} {parseFloat(approvedCO).toFixed(2)}</span>
+                            <span className="font-bold text-amber-300 text-sm font-mono">+{formatBuyerMonetaryAmount(approvedCO, currency)}</span>
                           </div>
                           <div>
                             <span className="text-slate-400 block text-[10px] uppercase font-bold">3. Total Authorized</span>
-                            <span className="font-bold text-white text-sm font-mono">{currency} {parseFloat(authTotal).toFixed(2)}</span>
+                            <span className="font-bold text-white text-sm font-mono">{formatBuyerMonetaryAmount(authTotal, currency)}</span>
                           </div>
                           <div>
                             <span className="text-slate-400 block text-[10px] uppercase font-bold">4. Total Paid to Date</span>
-                            <span className="font-bold text-emerald-400 text-sm font-mono">{currency} {parseFloat(totalPaid).toFixed(2)}</span>
+                            <span className="font-bold text-emerald-400 text-sm font-mono">{formatBuyerMonetaryAmount(totalPaid, currency)}</span>
                           </div>
                         </div>
 
@@ -2069,7 +2189,10 @@ export default function BuyerWorkshopsView({
                         <div className="space-y-1.5">
                           <div className="flex justify-between text-[11px] text-slate-300">
                             <span>Settlement Progress: {pctPaid}% settled</span>
-                            <span>Verified Deposit: {currency} {parseFloat(depositPaid).toFixed(2)} | Balance Paid: {currency} {parseFloat(balancePaid).toFixed(2)}</span>
+                            <span>
+                              Verified Deposit: {formatBuyerMonetaryAmount(depositPaid, currency)} | Balance Paid:{" "}
+                              {formatBuyerMonetaryAmount(balancePaid, currency)}
+                            </span>
                           </div>
                           <div className="w-full h-2 bg-white/10 rounded-full overflow-hidden">
                             <div
@@ -2110,7 +2233,7 @@ export default function BuyerWorkshopsView({
                                 className="inline-flex items-center gap-1.5 px-5 py-2 bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50 text-slate-950 font-black text-xs rounded-xl transition shadow-md"
                               >
                                 <CreditCard className="w-4 h-4" />
-                                <span>Pay Outstanding Balance ({currency} {parseFloat(outstandingBal).toFixed(2)})</span>
+                                <span>Pay Outstanding Balance ({formatBuyerMonetaryAmount(outstandingBal, currency)})</span>
                               </button>
                             )}
 
@@ -2299,6 +2422,11 @@ export default function BuyerWorkshopsView({
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-40 overflow-y-auto p-1">
                       {targetWorkshop.services.map((srv) => {
                         const checked = selectedServiceIds.includes(srv.id);
+                        const sEff = getEffectiveListingPresentmentDisplay({
+                          price: srv.base_price,
+                          currency: srv.currency || targetWorkshop.currency,
+                          presentment: srv.presentment,
+                        });
                         return (
                           <div
                             key={srv.id}
@@ -2309,8 +2437,13 @@ export default function BuyerWorkshopsView({
                               }`}
                           >
                             <span className="truncate pr-2">{srv.name}</span>
-                            <span className="text-slate-900 shrink-0 font-bold">
-                              {srv.currency} {srv.base_price}
+                            <span className="text-slate-900 shrink-0 font-bold text-right">
+                              {sEff.primaryFormatted}
+                              {sEff.isConvertedPresentment && (
+                                <span className="block text-[10px] font-medium text-slate-500">
+                                  Workshop bills {sEff.sourceFormatted}
+                                </span>
+                              )}
                             </span>
                           </div>
                         );
@@ -2449,13 +2582,13 @@ export default function BuyerWorkshopsView({
               <div className="flex justify-between">
                 <span className="text-slate-600">Additional Cost:</span>
                 <span className="font-bold text-slate-900">
-                  +{activeChangeOrderModal.currency} {parseFloat(activeChangeOrderModal.additional_amount).toFixed(2)}
+                  +{formatBuyerMonetaryAmount(activeChangeOrderModal.additional_amount, activeChangeOrderModal.currency)}
                 </span>
               </div>
               <div className="flex justify-between font-bold">
                 <span className="text-slate-900">Revised Authorized Total:</span>
                 <span className="text-purple-700">
-                  {activeChangeOrderModal.currency} {parseFloat(activeChangeOrderModal.revised_authorized_total).toFixed(2)}
+                  {formatBuyerMonetaryAmount(activeChangeOrderModal.revised_authorized_total, activeChangeOrderModal.currency)}
                 </span>
               </div>
             </div>
@@ -2982,498 +3115,610 @@ export default function BuyerWorkshopsView({
       )}
 
       {/* Deposit Payment Modal */}
-      {depositModalOpen && targetQuotationForDeposit && targetBookingForDeposit && (
-        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-lg w-full p-6 shadow-2xl border border-slate-100 space-y-5 animate-in fade-in zoom-in duration-200">
-            {/* Modal Header */}
-            <div className="flex items-center justify-between border-b border-slate-100 pb-4">
-              <div className="flex items-center gap-2.5">
-                <div className="w-10 h-10 rounded-xl bg-amber-500/10 flex items-center justify-center text-amber-600">
-                  <CreditCard className="w-5 h-5" />
-                </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h3 className="text-base font-black text-slate-900">
-                      Workshop Quotation Deposit
-                    </h3>
-                    {/* Explicit UI State Badges */}
-                    {depositUIState === "initiated" && (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200 flex items-center gap-1">
-                        <RefreshCw className="w-2.5 h-2.5 animate-spin" /> Payment initiated
-                      </span>
-                    )}
-                    {depositUIState === "processing" && (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200 flex items-center gap-1">
-                        <RefreshCw className="w-2.5 h-2.5 animate-spin" /> Processing
-                      </span>
-                    )}
-                    {depositUIState === "paid_and_verified" && (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1">
-                        <CheckCircle2 className="w-2.5 h-2.5" /> Paid and verified
-                      </span>
-                    )}
-                    {depositUIState === "failed" && (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200 flex items-center gap-1">
-                        <AlertCircle className="w-2.5 h-2.5" /> Payment failed
-                      </span>
-                    )}
-                    {depositUIState === "cancelled" && (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-300 flex items-center gap-1">
-                        <AlertTriangle className="w-2.5 h-2.5" /> Payment cancelled
-                      </span>
-                    )}
-                    {depositUIState === "required" && (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200 flex items-center gap-1">
-                        <Lock className="w-2.5 h-2.5" /> Payment required
-                      </span>
-                    )}
+      {depositModalOpen &&
+        ((targetQuotationForDeposit && targetBookingForDeposit) ||
+          depositUIState === "cancelled" ||
+          depositUIState === "processing" ||
+          depositUIState === "failed" ||
+          depositUIState === "paid_and_verified") && (
+          <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="bg-white rounded-3xl max-w-lg w-full p-6 shadow-2xl border border-slate-100 space-y-5 animate-in fade-in zoom-in duration-200">
+              {/* Modal Header */}
+              <div className="flex items-center justify-between border-b border-slate-100 pb-4">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-10 h-10 rounded-xl bg-amber-500/10 flex items-center justify-center text-amber-600">
+                    <CreditCard className="w-5 h-5" />
                   </div>
-                  <p className="text-xs text-slate-500">
-                    Booking: {targetBookingForDeposit.booking_number} • Quote: #{targetQuotationForDeposit.quotation_number}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  if (depositUIState !== "processing") {
-                    setDepositModalOpen(false);
-                    setDepositUIState("required");
-                    setDepositError(null);
-                    setDepositSuccess(null);
-                  }
-                }}
-                disabled={depositUIState === "processing"}
-                className="p-2 text-slate-400 hover:text-slate-600 rounded-xl hover:bg-slate-100 disabled:opacity-30 transition-colors"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            {/* Modal Body: State-specific renderings */}
-            {depositUIState === "paid_and_verified" ? (
-              <div className="py-6 text-center space-y-4">
-                <div className="w-14 h-14 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto">
-                  <CheckCircle2 className="w-8 h-8" />
-                </div>
-                <div>
-                  <h4 className="text-base font-black text-slate-900">Deposit Paid &amp; Verified!</h4>
-                  <p className="text-xs text-slate-600 max-w-sm mx-auto mt-1">
-                    {depositSuccess || `Your quotation has been accepted and your workshop appointment is confirmed. Work Order has been generated for ${targetBookingForDeposit.workshop_name}.`}
-                  </p>
-                </div>
-                <div className="p-3 bg-emerald-50 rounded-xl border border-emerald-200 max-w-xs mx-auto text-xs text-emerald-900 font-mono">
-                  Amount Paid: {targetQuotationForDeposit.currency} {targetQuotationForDeposit.deposit_amount}
-                </div>
-                <div className="pt-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDepositModalOpen(false);
-                      setDepositUIState("required");
-                    }}
-                    className="px-6 py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl"
-                  >
-                    Done • View Booking
-                  </button>
-                </div>
-              </div>
-            ) : depositUIState === "processing" ? (
-              <div className="py-10 text-center space-y-3">
-                <RefreshCw className="w-9 h-9 animate-spin mx-auto text-amber-500" />
-                <div>
-                  <h4 className="text-sm font-black text-slate-900">Processing &amp; Verifying Payment...</h4>
-                  <p className="text-xs text-slate-500 mt-1">
-                    Authoritatively validating cryptographic payment signature and confirming booking with the server.
-                  </p>
-                </div>
-                <p className="text-[11px] text-amber-700 bg-amber-50 rounded-lg p-2 max-w-sm mx-auto font-medium">
-                  Please do not close or reload this page while verification completes.
-                </p>
-              </div>
-            ) : depositUIState === "failed" ? (
-              <div className="space-y-4">
-                <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-start gap-2.5">
-                  <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
                   <div>
-                    <span className="font-bold block text-sm">Payment Verification Failed</span>
-                    <span className="mt-0.5 block">{depositError || "Payment could not be verified by the gateway or was declined."}</span>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-base font-black text-slate-900">
+                        Workshop Quotation Deposit
+                      </h3>
+                      {/* Explicit UI State Badges */}
+                      {depositUIState === "initiated" && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200 flex items-center gap-1">
+                          <RefreshCw className="w-2.5 h-2.5 animate-spin" /> Payment initiated
+                        </span>
+                      )}
+                      {depositUIState === "processing" && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200 flex items-center gap-1">
+                          <RefreshCw className="w-2.5 h-2.5 animate-spin" /> Processing
+                        </span>
+                      )}
+                      {depositUIState === "paid_and_verified" && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1">
+                          <CheckCircle2 className="w-2.5 h-2.5" /> Paid and verified
+                        </span>
+                      )}
+                      {depositUIState === "failed" && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200 flex items-center gap-1">
+                          <AlertCircle className="w-2.5 h-2.5" /> Payment failed
+                        </span>
+                      )}
+                      {depositUIState === "cancelled" && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-300 flex items-center gap-1">
+                          <AlertTriangle className="w-2.5 h-2.5" /> Payment cancelled
+                        </span>
+                      )}
+                      {depositUIState === "required" && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200 flex items-center gap-1">
+                          <Lock className="w-2.5 h-2.5" /> Payment required
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-500">
+                      {targetBookingForDeposit?.booking_number
+                        ? `Booking: ${targetBookingForDeposit.booking_number}`
+                        : "Workshop Booking"}
+                      {targetQuotationForDeposit?.quotation_number
+                        ? ` • Quote: #${targetQuotationForDeposit.quotation_number}`
+                        : ""}
+                    </p>
                   </div>
                 </div>
-                <div className="flex justify-end gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => {
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (depositUIState !== "processing") {
                       setDepositModalOpen(false);
                       setDepositUIState("required");
-                    }}
-                    className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl"
-                  >
-                    Close
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openDepositModal(targetBookingForDeposit, targetQuotationForDeposit)}
-                    className="px-5 py-2 bg-amber-500 hover:bg-amber-600 text-slate-950 font-black text-xs rounded-xl"
-                  >
-                    Retry Payment
-                  </button>
-                </div>
+                      setDepositError(null);
+                      setDepositSuccess(null);
+                    }
+                  }}
+                  disabled={depositUIState === "processing"}
+                  className="p-2 text-slate-400 hover:text-slate-600 rounded-xl hover:bg-slate-100 disabled:opacity-30 transition-colors"
+                >
+                  <X className="w-5 h-5" />
+                </button>
               </div>
-            ) : depositUIState === "cancelled" ? (
-              <div className="space-y-4">
-                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-slate-800 text-xs flex items-start gap-2.5">
-                  <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-                  <div>
-                    <span className="font-bold block text-sm">Payment Checkout Cancelled</span>
-                    <span className="mt-0.5 block">{depositError || "Checkout was cancelled or dismissed. Your quotation remains pending deposit and can be resumed at any time."}</span>
-                  </div>
-                </div>
-                <div className="flex justify-end gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDepositModalOpen(false);
-                      setDepositUIState("required");
-                    }}
-                    className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl"
-                  >
-                    Close
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openDepositModal(targetBookingForDeposit, targetQuotationForDeposit)}
-                    className="px-5 py-2 bg-amber-500 hover:bg-amber-600 text-slate-950 font-black text-xs rounded-xl"
-                  >
-                    Resume Payment
-                  </button>
-                </div>
-              </div>
-            ) : depositLoading ? (
-              <div className="py-12 text-center space-y-3">
-                <RefreshCw className="w-8 h-8 animate-spin mx-auto text-amber-500" />
-                <p className="text-sm font-bold text-slate-600">
-                  Connecting to secure payment gateway...
-                </p>
-                <p className="text-xs text-slate-400">
-                  Initializing order session and cryptographic token
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {/* Financial Breakdown Card */}
-                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-2.5">
-                  <div className="flex justify-between text-xs text-slate-600">
-                    <span>Workshop Partner:</span>
-                    <span className="font-bold text-slate-900">{targetBookingForDeposit.workshop_name}</span>
-                  </div>
-                  <div className="flex justify-between text-xs text-slate-600">
-                    <span>Total Service Quotation:</span>
-                    <span className="font-medium">
-                      {targetQuotationForDeposit.currency} {targetQuotationForDeposit.total_amount}
-                    </span>
-                  </div>
-                  <div className="flex justify-between text-xs text-amber-700 font-bold pt-1 border-t border-slate-200">
-                    <span>Required Upfront Deposit ({targetQuotationForDeposit.deposit_percentage}%):</span>
-                    <span className="text-sm font-black text-amber-600">
-                      {targetQuotationForDeposit.currency} {targetQuotationForDeposit.deposit_amount}
-                    </span>
-                  </div>
-                  <div className="flex justify-between text-xs text-slate-500">
-                    <span>Balance Due Upon Completion:</span>
-                    <span>
-                      {targetQuotationForDeposit.currency}{" "}
-                      {(
-                        parseFloat(targetQuotationForDeposit.total_amount) -
-                        parseFloat(targetQuotationForDeposit.deposit_amount || "0")
-                      ).toFixed(2)}
-                    </span>
-                  </div>
-                </div>
 
-                {/* Gateway Provider & Security Notice */}
-                <div className="p-3 bg-slate-100 rounded-xl space-y-1.5 text-xs text-slate-600">
-                  <div className="flex items-center justify-between">
-                    <span className="flex items-center gap-1.5 font-bold text-slate-800">
-                      <Lock className="w-3.5 h-3.5 text-emerald-600" />
-                      Payment Gateway:
-                    </span>
-                    <span className="font-mono text-[11px] font-bold text-slate-700 uppercase">
-                      {depositSession?.payment_session?.provider || targetQuotationForDeposit.deposit_provider || (targetQuotationForDeposit.currency === "GBP" ? "STRIPE" : "RAZORPAY")}
-                    </span>
+              {/* Modal Body: State-specific renderings */}
+              {depositUIState === "paid_and_verified" ? (
+                <div className="py-6 text-center space-y-4">
+                  <div className="w-14 h-14 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto">
+                    <CheckCircle2 className="w-8 h-8" />
                   </div>
-                  {depositSession?.payment_session?.provider_order_id && (
-                    <div className="text-[11px] font-mono text-slate-500 truncate">
-                      Gateway Order: {depositSession.payment_session.provider_order_id}
+                  <div>
+                    <h4 className="text-base font-black text-slate-900">Deposit Paid &amp; Verified!</h4>
+                    <p className="text-xs text-slate-600 max-w-sm mx-auto mt-1">
+                      {depositSuccess || `Your quotation has been accepted and your workshop appointment is confirmed.${targetBookingForDeposit?.workshop_name ? ` Work Order has been generated for ${targetBookingForDeposit.workshop_name}.` : ""}`}
+                    </p>
+                  </div>
+                  {targetQuotationForDeposit && (
+                    <div className="p-3 bg-emerald-50 rounded-xl border border-emerald-200 max-w-xs mx-auto text-xs text-emerald-900 font-mono">
+                      Amount Paid: {formatCurrencyAmount(targetQuotationForDeposit.deposit_amount ?? "0", targetQuotationForDeposit.currency)}
                     </div>
                   )}
-                  <div className="flex items-center gap-1.5 text-[11px] text-slate-500 pt-1 border-t border-slate-200">
-                    <Shield className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                    <span>Authoritative HMAC cryptographic signature verification guarantees anti-tamper security.</span>
-                  </div>
-                </div>
-
-                {/* Guidance notice */}
-                <p className="text-xs text-slate-500 text-center">
-                  {(depositSession?.payment_session?.provider || (targetQuotationForDeposit.currency === "GBP" ? "STRIPE" : "RAZORPAY")).toUpperCase() === "STRIPE"
-                    ? "Click below to confirm your deposit via Stripe UK test gateway."
-                    : "Click below to open the secure Razorpay Checkout window and complete your deposit."}
-                </p>
-
-                {/* Actions */}
-                <div className="flex justify-end items-center gap-2.5 pt-3 border-t border-slate-100">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDepositModalOpen(false);
-                      setDepositUIState("required");
-                    }}
-                    className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition-colors"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleConfirmDepositPayment}
-                    className="px-6 py-2.5 bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50 text-slate-950 font-black text-xs rounded-xl transition-all shadow-md flex items-center gap-2"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>
-                      Confirm &amp; Pay Deposit ({targetQuotationForDeposit.currency}{" "}
-                      {targetQuotationForDeposit.deposit_amount})
-                    </span>
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-      {/* ========================================================================= */}
-      {/* MODAL: WORK ORDER FINAL BALANCE SETTLEMENT PAYMENT */}
-      {/* ========================================================================= */}
-      {settlementModalOpen && targetBookingForSettlement && (
-        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-3xl max-w-xl w-full p-6 shadow-2xl border border-slate-200 space-y-5 my-8">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-              <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center font-black">
-                  <CreditCard className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-base font-black text-slate-950">Workshop Final Balance Payment</h3>
-                  <p className="text-xs text-slate-500">
-                    Work Order #{settlementDetail?.work_order_number || targetBookingForSettlement.work_order_number || "Settlement"}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setSettlementModalOpen(false);
-                  setSettlementUIState("required");
-                }}
-                disabled={settlementUIState === "processing"}
-                className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100 transition"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            {loadingSettlement ? (
-              <div className="py-12 text-center space-y-3">
-                <RefreshCw className="w-8 h-8 text-emerald-500 animate-spin mx-auto" />
-                <p className="text-sm font-bold text-slate-700">Loading Authoritative Balance Calculation...</p>
-              </div>
-            ) : settlementUIState === "paid_and_verified" ? (
-              <div className="py-8 text-center space-y-4">
-                <div className="w-14 h-14 bg-emerald-100 text-emerald-700 rounded-full flex items-center justify-center mx-auto shadow-inner">
-                  <CheckCircle2 className="w-8 h-8" />
-                </div>
-                <div>
-                  <h4 className="text-lg font-black text-slate-950">Payment Verified Successfully!</h4>
-                  <p className="text-xs text-slate-600 max-w-md mx-auto mt-1">
-                    {settlementSuccess || "Your workshop work order payment has been verified by the payment gateway."}
-                  </p>
-                </div>
-                <div className="pt-2 flex justify-center gap-3">
-                  {targetBookingForSettlement.work_order_id && (
+                  <div className="pt-2">
                     <button
                       type="button"
                       onClick={() => {
-                        setSettlementModalOpen(false);
-                        openInvoiceModal(targetBookingForSettlement.work_order_id!);
+                        setDepositModalOpen(false);
+                        setDepositUIState("required");
                       }}
-                      className="px-5 py-2.5 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-xs rounded-xl transition flex items-center gap-2"
+                      className="px-6 py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl"
                     >
-                      <FileText className="w-4 h-4" />
-                      <span>View Final Invoice</span>
+                      Done • View Booking
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSettlementModalOpen(false);
-                      setSettlementUIState("required");
-                    }}
-                    className="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs rounded-xl transition"
-                  >
-                    Done
-                  </button>
+                  </div>
                 </div>
-              </div>
-            ) : settlementUIState === "processing" ? (
-              <div className="py-10 text-center space-y-4">
-                <RefreshCw className="w-10 h-10 text-emerald-500 animate-spin mx-auto" />
-                <div>
-                  <h4 className="text-base font-black text-slate-950">Verifying Settlement Payment</h4>
-                  <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
-                    Awaiting cryptographic signature verification from gateway. Please do not close this window.
+              ) : depositUIState === "processing" ? (
+                <div className="py-10 text-center space-y-3">
+                  <RefreshCw className="w-9 h-9 animate-spin mx-auto text-amber-500" />
+                  <div>
+                    <h4 className="text-sm font-black text-slate-900">Processing &amp; Verifying Payment...</h4>
+                    <p className="text-xs text-slate-500 mt-1">
+                      Authoritatively validating cryptographic payment signature and confirming booking with the server.
+                    </p>
+                  </div>
+                  <p className="text-[11px] text-amber-700 bg-amber-50 rounded-lg p-2 max-w-sm mx-auto font-medium">
+                    Please do not close or reload this page while verification completes.
                   </p>
                 </div>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {settlementError && (
-                  <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs flex items-start gap-2">
-                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                    <span>{settlementError}</span>
+              ) : depositUIState === "failed" ? (
+                <div className="space-y-4">
+                  <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-start gap-2.5">
+                    <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-bold block text-sm">Payment Verification Failed</span>
+                      <span className="mt-0.5 block">{depositError || "Payment could not be verified by the gateway or was declined."}</span>
+                    </div>
                   </div>
-                )}
-
-                {/* Financial Summary Card */}
-                {settlementDetail && (
+                  <div className="flex justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDepositModalOpen(false);
+                        setDepositUIState("required");
+                      }}
+                      className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl"
+                    >
+                      Close
+                    </button>
+                    {targetBookingForDeposit && targetQuotationForDeposit && (
+                      <button
+                        type="button"
+                        onClick={() => openDepositModal(targetBookingForDeposit, targetQuotationForDeposit)}
+                        className="px-5 py-2 bg-amber-500 hover:bg-amber-600 text-slate-950 font-black text-xs rounded-xl"
+                      >
+                        Retry Payment
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : depositUIState === "cancelled" ? (
+                <div className="space-y-4">
+                  <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-slate-800 text-xs flex items-start gap-2.5">
+                    <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-bold block text-sm">Payment Checkout Cancelled</span>
+                      <span className="mt-0.5 block">{depositError || "Checkout was cancelled or dismissed. Your quotation remains pending deposit and can be resumed at any time."}</span>
+                    </div>
+                  </div>
+                  <div className="flex justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDepositModalOpen(false);
+                        setDepositUIState("required");
+                      }}
+                      className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl"
+                    >
+                      Close
+                    </button>
+                    {targetBookingForDeposit && targetQuotationForDeposit && (
+                      <button
+                        type="button"
+                        onClick={() => openDepositModal(targetBookingForDeposit, targetQuotationForDeposit)}
+                        className="px-5 py-2 bg-amber-500 hover:bg-amber-600 text-slate-950 font-black text-xs rounded-xl"
+                      >
+                        Resume Payment
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : depositLoading ? (
+                <div className="py-12 text-center space-y-3">
+                  <RefreshCw className="w-8 h-8 animate-spin mx-auto text-amber-500" />
+                  <p className="text-sm font-bold text-slate-600">
+                    Connecting to secure payment gateway...
+                  </p>
+                  <p className="text-xs text-slate-400">
+                    Initializing order session and cryptographic token
+                  </p>
+                </div>
+              ) : targetBookingForDeposit && targetQuotationForDeposit ? (
+                <div className="space-y-4">
+                  {/* Financial Breakdown Card */}
                   <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-2.5">
                     <div className="flex justify-between text-xs text-slate-600">
                       <span>Workshop Partner:</span>
-                      <span className="font-bold text-slate-900">{settlementDetail.workshop_name}</span>
+                      <span className="font-bold text-slate-900">{targetBookingForDeposit.workshop_name}</span>
                     </div>
                     <div className="flex justify-between text-xs text-slate-600">
-                      <span>Original Quotation:</span>
-                      <span className="font-mono text-slate-800">{settlementDetail.currency} {settlementDetail.original_quotation_amount}</span>
-                    </div>
-                    {parseFloat(settlementDetail.approved_change_orders_amount) > 0 && (
-                      <div className="flex justify-between text-xs text-amber-700">
-                        <span>Approved Scope Changes:</span>
-                        <span className="font-mono font-bold">+{settlementDetail.currency} {settlementDetail.approved_change_orders_amount}</span>
-                      </div>
-                    )}
-                    <div className="flex justify-between text-xs text-slate-800 font-bold pt-1 border-t border-slate-200">
-                      <span>Total Authorized:</span>
-                      <span className="font-mono">{settlementDetail.currency} {settlementDetail.authorized_total_amount}</span>
-                    </div>
-                    <div className="flex justify-between text-xs text-emerald-700">
-                      <span>Verified Deposits Paid:</span>
-                      <span className="font-mono">-{settlementDetail.currency} {settlementDetail.verified_deposit_amount}</span>
-                    </div>
-                    {parseFloat(settlementDetail.verified_balance_paid_amount) > 0 && (
-                      <div className="flex justify-between text-xs text-emerald-700">
-                        <span>Previous Balance Payments:</span>
-                        <span className="font-mono">-{settlementDetail.currency} {settlementDetail.verified_balance_paid_amount}</span>
-                      </div>
-                    )}
-                    <div className="flex justify-between text-sm font-black text-slate-950 pt-1.5 border-t border-slate-300">
-                      <span>Outstanding Balance Due:</span>
-                      <span className="font-mono text-emerald-700">{settlementDetail.currency} {settlementDetail.outstanding_balance}</span>
-                    </div>
-                  </div>
-                )}
-
-                {/* Payment Amount Input */}
-                {settlementDetail && (
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-bold text-slate-700">
-                      Payment Amount ({settlementDetail.currency})
-                    </label>
-                    <div className="relative">
-                      <span className="absolute left-3 top-2.5 font-bold text-slate-400 text-xs">
-                        {settlementDetail.currency}
+                      <span>Total Service Quotation:</span>
+                      <span className="font-medium">
+                        {formatBuyerMonetaryAmount(
+                          targetQuotationForDeposit.total_amount,
+                          targetQuotationForDeposit.currency || targetBookingForDeposit.currency
+                        )}
                       </span>
-                      <input
-                        type="number"
-                        step="0.01"
-                        min="1"
-                        max={settlementDetail.outstanding_balance}
-                        value={settlementCustomAmount}
-                        onChange={(e) => setSettlementCustomAmount(e.target.value)}
-                        className="w-full pl-12 pr-4 py-2 border border-slate-200 rounded-xl text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                        placeholder={settlementDetail.outstanding_balance}
-                      />
                     </div>
-                    <p className="text-[11px] text-slate-500">
-                      You can pay the full remaining balance or make a partial settlement payment.
-                    </p>
+                    <div className="flex justify-between text-xs text-amber-700 font-bold pt-1 border-t border-slate-200">
+                      <span>Required Upfront Deposit ({targetQuotationForDeposit.deposit_percentage}%):</span>
+                      <span className="text-sm font-black text-amber-600">
+                        {formatBuyerMonetaryAmount(
+                          targetQuotationForDeposit.deposit_amount,
+                          targetQuotationForDeposit.currency || targetBookingForDeposit.currency
+                        )}
+                      </span>
+                    </div>
+                    <div className="flex justify-between text-xs text-slate-500">
+                      <span>Balance Due Upon Completion:</span>
+                      <span>
+                        {formatBuyerMonetaryAmount(
+                          parseFloat(targetQuotationForDeposit.total_amount) -
+                          parseFloat(targetQuotationForDeposit.deposit_amount || "0"),
+                          targetQuotationForDeposit.currency || targetBookingForDeposit.currency
+                        )}
+                      </span>
+                    </div>
                   </div>
-                )}
 
-                {/* Gateway Provider & Security Notice */}
-                {settlementDetail && (
+                  {/* Gateway Provider & Security Notice */}
                   <div className="p-3 bg-slate-100 rounded-xl space-y-1.5 text-xs text-slate-600">
                     <div className="flex items-center justify-between">
                       <span className="flex items-center gap-1.5 font-bold text-slate-800">
                         <Lock className="w-3.5 h-3.5 text-emerald-600" />
-                        Gateway:
+                        Payment Gateway:
                       </span>
                       <span className="font-mono text-[11px] font-bold text-slate-700 uppercase">
-                        {settlementDetail.currency === "GBP" ? "STRIPE UK (TEST GATEWAY)" : "RAZORPAY INDIA"}
+                        {resolvePaymentProvider(
+                          depositSession?.payment_session?.provider || targetQuotationForDeposit.deposit_provider,
+                          depositSession?.currency || targetQuotationForDeposit.currency
+                        ).provider || "UNAVAILABLE"}
                       </span>
                     </div>
+                    {depositSession?.payment_session?.provider_order_id && (
+                      <div className="text-[11px] font-mono text-slate-500 truncate">
+                        Gateway Order: {depositSession.payment_session.provider_order_id}
+                      </div>
+                    )}
                     <div className="flex items-center gap-1.5 text-[11px] text-slate-500 pt-1 border-t border-slate-200">
                       <Shield className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                      <span>Zero-overcharge guarantee: Any concurrent or excess payment is automatically reconciled and refunded.</span>
+                      <span>Authoritative HMAC cryptographic signature verification guarantees anti-tamper security.</span>
                     </div>
                   </div>
-                )}
 
-                {/* Actions */}
-                <div className="flex justify-end items-center gap-2.5 pt-3 border-t border-slate-100">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSettlementModalOpen(false);
-                      setSettlementUIState("required");
-                    }}
-                    className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition"
-                  >
-                    Cancel
-                  </button>
-                  {settlementSession?.payment_session?.provider?.toUpperCase() === "STRIPE" && (
+                  {/* Guidance notice */}
+                  <p className="text-xs text-slate-500 text-center">
+                    {(() => {
+                      const modalProvider = resolvePaymentProvider(
+                        depositSession?.payment_session?.provider || targetQuotationForDeposit?.deposit_provider,
+                        depositSession?.currency || targetQuotationForDeposit?.currency
+                      ).provider;
+                      if (modalProvider === "STRIPE") {
+                        return "Click below to continue to Stripe Hosted Checkout and complete your deposit.";
+                      }
+                      if (modalProvider === "RAZORPAY") {
+                        return "Click below to open the secure Razorpay Checkout window and complete your deposit.";
+                      }
+                      return "Payment gateway unavailable for this currency.";
+                    })()}
+                  </p>
+
+                  {/* Actions */}
+                  <div className="flex justify-end items-center gap-2.5 pt-3 border-t border-slate-100">
                     <button
                       type="button"
-                      onClick={handleConfirmStripeSettlementPayment}
+                      onClick={() => {
+                        setDepositModalOpen(false);
+                        setDepositUIState("required");
+                      }}
+                      className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition-colors"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleConfirmDepositPayment}
+                      className="px-6 py-2.5 bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50 text-slate-950 font-black text-xs rounded-xl transition-all shadow-md flex items-center gap-2"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>
+                        Confirm &amp; Pay Deposit (
+                        {formatBuyerMonetaryAmount(
+                          targetQuotationForDeposit.deposit_amount,
+                          targetQuotationForDeposit.currency || targetBookingForDeposit.currency
+                        )}
+                        )
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        )}
+      {/* ========================================================================= */}
+      {/* MODAL: WORK ORDER FINAL BALANCE SETTLEMENT PAYMENT */}
+      {/* ========================================================================= */}
+      {settlementModalOpen &&
+        (targetBookingForSettlement ||
+          settlementUIState === "cancelled" ||
+          settlementUIState === "processing" ||
+          settlementUIState === "failed" ||
+          settlementUIState === "paid_and_verified") && (
+          <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+            <div className="bg-white rounded-3xl max-w-xl w-full p-6 shadow-2xl border border-slate-200 space-y-5 my-8">
+              <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center font-black">
+                    <CreditCard className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-black text-slate-950">Workshop Final Balance Payment</h3>
+                    <p className="text-xs text-slate-500">
+                      Work Order #{settlementDetail?.work_order_number || targetBookingForSettlement?.work_order_number || "Settlement"}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettlementModalOpen(false);
+                    setSettlementUIState("required");
+                  }}
+                  disabled={settlementUIState === "processing"}
+                  className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100 transition"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {loadingSettlement ? (
+                <div className="py-12 text-center space-y-3">
+                  <RefreshCw className="w-8 h-8 text-emerald-500 animate-spin mx-auto" />
+                  <p className="text-sm font-bold text-slate-700">Loading Authoritative Balance Calculation...</p>
+                </div>
+              ) : settlementUIState === "paid_and_verified" ? (
+                <div className="py-8 text-center space-y-4">
+                  <div className="w-14 h-14 bg-emerald-100 text-emerald-700 rounded-full flex items-center justify-center mx-auto shadow-inner">
+                    <CheckCircle2 className="w-8 h-8" />
+                  </div>
+                  <div>
+                    <h4 className="text-lg font-black text-slate-950">Payment Verified Successfully!</h4>
+                    <p className="text-xs text-slate-600 max-w-md mx-auto mt-1">
+                      {settlementSuccess || "Your workshop work order payment has been verified by the payment gateway."}
+                    </p>
+                  </div>
+                  <div className="pt-2 flex justify-center gap-3">
+                    {targetBookingForSettlement?.work_order_id && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSettlementModalOpen(false);
+                          openInvoiceModal(targetBookingForSettlement.work_order_id!);
+                        }}
+                        className="px-5 py-2.5 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-xs rounded-xl transition flex items-center gap-2"
+                      >
+                        <FileText className="w-4 h-4" />
+                        <span>View Final Invoice</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSettlementModalOpen(false);
+                        setSettlementUIState("required");
+                      }}
+                      className="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs rounded-xl transition"
+                    >
+                      Done
+                    </button>
+                  </div>
+                </div>
+              ) : settlementUIState === "processing" ? (
+                <div className="py-10 text-center space-y-4">
+                  <RefreshCw className="w-10 h-10 text-emerald-500 animate-spin mx-auto" />
+                  <div>
+                    <h4 className="text-base font-black text-slate-950">Verifying Settlement Payment</h4>
+                    <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
+                      Awaiting cryptographic signature verification from gateway. Please do not close this window.
+                    </p>
+                  </div>
+                </div>
+              ) : settlementUIState === "cancelled" ? (
+                <div className="space-y-4">
+                  <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-slate-800 text-xs flex items-start gap-2.5">
+                    <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-bold block text-sm">Balance Payment Cancelled</span>
+                      <span className="mt-0.5 block">
+                        {settlementError ||
+                          "Stripe balance payment checkout was cancelled. You can retry payment from your booking at any time."}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSettlementModalOpen(false);
+                        setSettlementUIState("required");
+                      }}
+                      className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl"
+                    >
+                      Close
+                    </button>
+                    {targetBookingForSettlement && targetBookingForSettlement.work_order_id && (
+                      <button
+                        type="button"
+                        onClick={() => openSettlementModal(targetBookingForSettlement, targetBookingForSettlement.work_order_id!)}
+                        className="px-5 py-2 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-xs rounded-xl"
+                      >
+                        Resume Payment
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {settlementError && (
+                    <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                      <span>{settlementError}</span>
+                    </div>
+                  )}
+
+                  {/* Financial Summary Card */}
+                  {settlementDetail && (
+                    <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-2.5">
+                      <div className="flex justify-between text-xs text-slate-600">
+                        <span>Workshop Partner:</span>
+                        <span className="font-bold text-slate-900">{settlementDetail.workshop_name}</span>
+                      </div>
+                      <div className="flex justify-between text-xs text-slate-600">
+                        <span>Original Quotation:</span>
+                        <span className="font-mono text-slate-800">
+                          {formatBuyerMonetaryAmount(
+                            settlementDetail.original_quotation_amount,
+                            settlementDetail.currency
+                          )}
+                        </span>
+                      </div>
+                      {parseFloat(settlementDetail.approved_change_orders_amount) > 0 && (
+                        <div className="flex justify-between text-xs text-amber-700">
+                          <span>Approved Scope Changes:</span>
+                          <span className="font-mono font-bold">
+                            +{formatBuyerMonetaryAmount(
+                              settlementDetail.approved_change_orders_amount,
+                              settlementDetail.currency
+                            )}
+                          </span>
+                        </div>
+                      )}
+                      <div className="flex justify-between text-xs text-slate-800 font-bold pt-1 border-t border-slate-200">
+                        <span>Total Authorized:</span>
+                        <span className="font-mono">
+                          {formatBuyerMonetaryAmount(
+                            settlementDetail.authorized_total_amount,
+                            settlementDetail.currency
+                          )}
+                        </span>
+                      </div>
+                      <div className="flex justify-between text-xs text-emerald-700">
+                        <span>Verified Deposits Paid:</span>
+                        <span className="font-mono">
+                          -{formatBuyerMonetaryAmount(
+                            settlementDetail.deposit_paid_amount ?? settlementDetail.verified_deposit_amount,
+                            settlementDetail.currency
+                          )}
+                        </span>
+                      </div>
+                      {parseFloat(settlementDetail.balance_paid_amount ?? settlementDetail.verified_balance_paid_amount) > 0 && (
+                        <div className="flex justify-between text-xs text-emerald-700">
+                          <span>Previous Balance Payments:</span>
+                          <span className="font-mono">
+                            -{formatBuyerMonetaryAmount(
+                              settlementDetail.balance_paid_amount ?? settlementDetail.verified_balance_paid_amount,
+                              settlementDetail.currency
+                            )}
+                          </span>
+                        </div>
+                      )}
+                      <div className="flex justify-between text-sm font-black text-slate-950 pt-1.5 border-t border-slate-300">
+                        <span>Outstanding Balance Due:</span>
+                        <span className="font-mono text-emerald-700">
+                          {formatBuyerMonetaryAmount(
+                            settlementDetail.outstanding_balance,
+                            settlementDetail.currency
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Payment Amount Input */}
+                  {settlementDetail && (
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-bold text-slate-700">
+                        Payment Amount ({settlementDetail.currency})
+                      </label>
+                      <div className="relative">
+                        <span className="absolute left-3 top-2.5 font-bold text-slate-400 text-xs">
+                          {settlementDetail.currency}
+                        </span>
+                        <input
+                          type="number"
+                          step={(() => {
+                            const dec = getCurrencyDecimalPlaces(settlementDetail.currency);
+                            return dec === 0 ? "1" : dec === 3 ? "0.001" : "0.01";
+                          })()}
+                          min={(() => {
+                            const dec = getCurrencyDecimalPlaces(settlementDetail.currency);
+                            return dec === 0 ? "1" : dec === 3 ? "0.001" : "0.01";
+                          })()}
+                          max={settlementDetail.outstanding_balance}
+                          value={settlementCustomAmount}
+                          onChange={(e) => setSettlementCustomAmount(e.target.value)}
+                          className="w-full pl-12 pr-4 py-2 border border-slate-200 rounded-xl text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                          placeholder={settlementDetail.outstanding_balance}
+                        />
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        You can pay the full remaining balance or make a partial settlement payment.
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Gateway Provider & Security Notice */}
+                  {settlementDetail && (
+                    <div className="p-3 bg-slate-100 rounded-xl space-y-1.5 text-xs text-slate-600">
+                      <div className="flex items-center justify-between">
+                        <span className="flex items-center gap-1.5 font-bold text-slate-800">
+                          <Lock className="w-3.5 h-3.5 text-emerald-600" />
+                          Gateway:
+                        </span>
+                        <span className="font-mono text-[11px] font-bold text-slate-700 uppercase">
+                          {(() => {
+                            const p = resolvePaymentProvider(null, settlementDetail.currency).provider;
+                            if (p === "STRIPE") {
+                              return settlementDetail.currency
+                                ? `STRIPE (${settlementDetail.currency})`
+                                : "STRIPE";
+                            }
+                            if (p === "RAZORPAY") return "RAZORPAY";
+                            return "UNAVAILABLE";
+                          })()}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[11px] text-slate-500 pt-1 border-t border-slate-200">
+                        <Shield className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <span>Zero-overcharge guarantee: Any concurrent or excess payment is automatically reconciled and refunded.</span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Actions */}
+                  <div className="flex justify-end items-center gap-2.5 pt-3 border-t border-slate-100">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSettlementModalOpen(false);
+                        setSettlementUIState("required");
+                      }}
+                      className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleInitiateSettlementPayment}
                       disabled={settlementUIState === "initiated"}
-                      className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-black text-xs rounded-xl transition shadow-md flex items-center gap-2"
+                      className="px-6 py-2.5 bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50 text-slate-950 font-black text-xs rounded-xl transition shadow-md flex items-center gap-2"
                     >
                       {settlementUIState === "initiated" ? (
                         <Loader2 className="w-4 h-4 animate-spin" />
                       ) : (
                         <CheckCircle2 className="w-4 h-4" />
                       )}
-                      <span>Confirm Stripe Payment</span>
+                      <span>
+                        Pay Balance (
+                        {formatBuyerMonetaryAmount(
+                          settlementCustomAmount || settlementDetail?.outstanding_balance || "0.00",
+                          settlementDetail?.currency
+                        )}
+                        )
+                      </span>
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleInitiateSettlementPayment}
-                    disabled={settlementUIState === "initiated"}
-                    className="px-6 py-2.5 bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50 text-slate-950 font-black text-xs rounded-xl transition shadow-md flex items-center gap-2"
-                  >
-                    {settlementUIState === "initiated" ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <CheckCircle2 className="w-4 h-4" />
-                    )}
-                    <span>
-                      Pay Balance ({settlementDetail?.currency || "INR"}{" "}
-                      {settlementCustomAmount || settlementDetail?.outstanding_balance || "0.00"})
-                    </span>
-                  </button>
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
       {/* ========================================================================= */}
       {/* MODAL: WORK ORDER FINAL TAX INVOICE VIEWER */}
@@ -3557,7 +3802,8 @@ export default function BuyerWorkshopsView({
                     {currentInvoice.workshop_city && <p className="text-slate-600">{currentInvoice.workshop_city}</p>}
                     {currentInvoice.workshop_tax_number && (
                       <p className="font-mono text-slate-500 text-[11px]">
-                        VAT / Tax ID: {currentInvoice.workshop_tax_number}
+                        {getTaxRegimeDisplay(null, { currency: currentInvoice.currency }).label} Tax ID:{" "}
+                        {currentInvoice.workshop_tax_number}
                       </p>
                     )}
                     {currentInvoice.workshop_phone && <p className="text-slate-500">Tel: {currentInvoice.workshop_phone}</p>}
@@ -3636,8 +3882,13 @@ export default function BuyerWorkshopsView({
                       </div>
                     )}
                     <div className="flex justify-between">
-                      <span>Tax / VAT ({currentInvoice.tax_rate_percent}%):</span>
-                      <span className="font-mono">{currentInvoice.currency} {currentInvoice.tax_amount}</span>
+                      <span>
+                        {getTaxRegimeDisplay(null, { currency: currentInvoice.currency }).label} (
+                        {currentInvoice.tax_rate_percent}%):
+                      </span>
+                      <span className="font-mono">
+                        {formatBuyerMonetaryAmount(currentInvoice.tax_amount, currentInvoice.currency)}
+                      </span>
                     </div>
                     <div className="flex justify-between text-sm font-black text-slate-950 pt-1 border-t border-slate-200">
                       <span>Total Invoice Amount:</span>
@@ -3725,7 +3976,10 @@ export default function BuyerWorkshopsView({
                       <p>
                         Your booking has been cancelled. A refund of{" "}
                         <span className="font-mono font-bold">
-                          {cancellationResult.currency || "GBP"} {cancellationResult.refunded_amount}
+                          {formatBuyerMonetaryAmount(
+                            cancellationResult.refunded_amount,
+                            cancellationResult.currency
+                          )}
                         </span>{" "}
                         has been successfully processed to your original payment method.
                       </p>
@@ -3739,7 +3993,10 @@ export default function BuyerWorkshopsView({
                       <p>
                         Your booking has been cancelled. Your refund of{" "}
                         <span className="font-mono font-bold">
-                          {cancellationResult.currency || "GBP"} {cancellationResult.refundable_amount}
+                          {formatBuyerMonetaryAmount(
+                            cancellationResult.refundable_amount,
+                            cancellationResult.currency
+                          )}
                         </span>{" "}
                         is currently <span className="font-bold uppercase">{cancellationResult.refund_status}</span> awaiting gateway confirmation. It will be reconciled automatically.
                       </p>

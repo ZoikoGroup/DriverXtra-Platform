@@ -17,6 +17,10 @@ import {
 } from "@/lib/api/client";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
 import {
+  formatSellerMonetaryAmount,
+  getTaxRegimeDisplay,
+} from "@/lib/seller-currency";
+import {
   Package,
   Clock,
   CheckCircle2,
@@ -1284,16 +1288,16 @@ export default function SellerOrdersView({
                         </div>
                         {item.mpn && (
                           <div className="text-[10px] text-slate-400 font-mono mt-0.5">
-                            MPN: {item.mpn} · GST: {Number(item.gst_rate)}%
+                            MPN: {item.mpn} · {getTaxRegimeDisplay(null, { currency: order.currency, hsnCode: item.hsn_code, rate: item.gst_rate }).label}: {Number(item.gst_rate)}%
                           </div>
                         )}
                       </div>
                       <div className="text-right shrink-0">
                         <span className="text-slate-500 text-[11px] block">
-                          Qty: {item.quantity} × {order.currency} {Number(item.unit_price).toFixed(2)}
+                          Qty: {item.quantity} × {formatSellerMonetaryAmount(item.unit_price, order.currency)}
                         </span>
                         <span className="font-mono font-bold text-slate-900">
-                          {order.currency} {Number(item.total_amount).toFixed(2)}
+                          {formatSellerMonetaryAmount(item.total_amount, order.currency)}
                         </span>
                       </div>
                     </div>
@@ -1313,10 +1317,10 @@ export default function SellerOrdersView({
                 <div className="flex items-center gap-4">
                   <div className="text-right">
                     <span className="text-[10px] uppercase font-bold text-slate-400 block">
-                      Your Revenue (Incl. GST)
+                      Your Revenue (Incl. {getTaxRegimeDisplay(null, { currency: order.currency }).label})
                     </span>
                     <span className="font-mono font-black text-base text-slate-900">
-                      {order.currency} {Number(order.seller_total_amount).toFixed(2)}
+                      {formatSellerMonetaryAmount(order.seller_total_amount, order.currency)}
                     </span>
                   </div>
 
@@ -1598,7 +1602,19 @@ export default function SellerOrdersView({
                     <div className="text-xs">
                       <span className="text-[10px] uppercase font-bold text-slate-400 block">Calculated Refund Value</span>
                       <span className="font-mono font-black text-base text-slate-900">
-                        {ret.refund_amount ? `${Number(ret.refund_amount).toFixed(2)}` : "Pending Calculation"}
+                        {ret.refund_amount
+                          ? formatSellerMonetaryAmount(
+                              ret.refund_amount,
+                              ret.currency ||
+                                ret.order_currency ||
+                                orders.find(
+                                  (o) =>
+                                    o.id === (ret.order || ret.order_id) ||
+                                    o.order_number === ret.order_number
+                                )?.currency ||
+                                ""
+                            )
+                          : "Pending Calculation"}
                       </span>
                     </div>
 
@@ -1638,12 +1654,21 @@ export default function SellerOrdersView({
                               setDirectTxnRef("");
                               setDirectEvidenceUrl("");
                               setDirectNotes("");
+                              const resolvedCurrency =
+                                ret.currency ||
+                                ret.order_currency ||
+                                orders.find(
+                                  (o) =>
+                                    o.id === (ret.order || ret.order_id) ||
+                                    o.order_number === ret.order_number
+                                )?.currency ||
+                                "";
                               setDirectSettlementModal({
                                 returnReq: ret,
                                 orderId: ret.order || ret.order_id || ret.order_number,
                                 orderNumber: ret.order_number,
                                 amount: String(ret.refund_amount || "0.00"),
-                                currency: "INR",
+                                currency: resolvedCurrency,
                               });
                             }}
                             className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-all shadow-xs flex items-center gap-1.5"
@@ -1657,12 +1682,21 @@ export default function SellerOrdersView({
                               setPlatformRefundError(null);
                               setPlatformRefundReason(`Approved return ${ret.request_number}`);
                               setPlatformRefundNotes("");
+                              const resolvedCurrency =
+                                ret.currency ||
+                                ret.order_currency ||
+                                orders.find(
+                                  (o) =>
+                                    o.id === (ret.order || ret.order_id) ||
+                                    o.order_number === ret.order_number
+                                )?.currency ||
+                                "";
                               setPlatformRefundModal({
                                 returnReq: ret,
                                 orderId: ret.order || ret.order_id || ret.order_number,
                                 orderNumber: ret.order_number,
                                 amount: String(ret.refund_amount || "0.00"),
-                                currency: "INR",
+                                currency: resolvedCurrency,
                               });
                             }}
                             className="px-3.5 py-2 rounded-xl border border-slate-300 text-slate-800 bg-white hover:bg-slate-50 text-xs font-bold transition-colors flex items-center gap-1.5"
@@ -2149,16 +2183,31 @@ export default function SellerOrdersView({
                       </div>
 
                       <div className="p-2.5 bg-slate-50 rounded-xl text-[11px] text-slate-600 flex flex-wrap items-center justify-between gap-2">
-                        <span>Taxable: {selectedOrder.currency} {Number(item.taxable_amount).toFixed(2)}</span>
-                        <span>GST: {Number(item.gst_rate)}%</span>
-                        {Number(item.igst_amount) > 0 ? (
-                          <span>IGST: +{selectedOrder.currency} {Number(item.igst_amount).toFixed(2)}</span>
-                        ) : (
-                          <span>CGST: +{selectedOrder.currency} {Number(item.cgst_amount).toFixed(2)} | SGST: +{selectedOrder.currency} {Number(item.sgst_amount).toFixed(2)}</span>
-                        )}
-                        <span className="font-semibold text-slate-800">
-                          Tax Amount: {selectedOrder.currency} {Number(item.tax_amount).toFixed(2)}
-                        </span>
+                        {(() => {
+                          const itemTax = getTaxRegimeDisplay(null, {
+                            currency: selectedOrder.currency,
+                            hsnCode: item.hsn_code,
+                            rate: item.gst_rate,
+                          });
+                          return (
+                            <>
+                              <span>Taxable: {formatSellerMonetaryAmount(item.taxable_amount, selectedOrder.currency)}</span>
+                              <span>{itemTax.label}: {Number(item.gst_rate)}%</span>
+                              {itemTax.scheme === "GST" && (
+                                Number(item.igst_amount) > 0 ? (
+                                  <span>IGST: +{formatSellerMonetaryAmount(item.igst_amount, selectedOrder.currency)}</span>
+                                ) : (
+                                  <span>
+                                    CGST: +{formatSellerMonetaryAmount(item.cgst_amount, selectedOrder.currency)} | SGST: +{formatSellerMonetaryAmount(item.sgst_amount, selectedOrder.currency)}
+                                  </span>
+                                )
+                              )}
+                              <span className="font-semibold text-slate-800">
+                                {itemTax.label} Amount: {formatSellerMonetaryAmount(item.tax_amount, selectedOrder.currency)}
+                              </span>
+                            </>
+                          );
+                        })()}
                       </div>
                     </div>
                   ))}
@@ -2496,16 +2545,16 @@ export default function SellerOrdersView({
                     )}
 
                     <div className="flex justify-between text-amber-400 font-semibold pt-1 border-t border-slate-800">
-                      <span>Total Statutory GST:</span>
+                      <span>Total Statutory {getTaxRegimeDisplay(null, { currency: selectedOrder.currency }).label}:</span>
                       <span className="font-mono">
-                        +{selectedOrder.currency} {Number(selectedOrder.seller_total_tax_amount).toFixed(2)}
+                        +{formatSellerMonetaryAmount(selectedOrder.seller_total_tax_amount, selectedOrder.currency)}
                       </span>
                     </div>
 
                     <div className="flex justify-between items-baseline pt-2 border-t border-slate-800">
                       <span className="text-sm font-black text-white">Your Net Total:</span>
                       <span className="text-xl font-black text-amber-400 font-mono">
-                        {selectedOrder.currency} {Number(selectedOrder.seller_total_amount).toFixed(2)}
+                        {formatSellerMonetaryAmount(selectedOrder.seller_total_amount, selectedOrder.currency)}
                       </span>
                     </div>
                   </div>

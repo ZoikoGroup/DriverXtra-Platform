@@ -92,7 +92,7 @@ export default function AddressFormModal({
   onClose,
   onSuccess,
   editingAddress = null,
-  initialCountry = "India",
+  initialCountry = "",
   initialRecipientName = "",
   initialPhoneNumber = "",
   defaultIsDefault = false,
@@ -181,10 +181,10 @@ function AddressFormBody({
   const initialCanonicalCountry = (() => {
     if (editingAddress) {
       const conf = getCountryConfig(editingAddress.country || editingAddress.country_code);
-      return conf ? conf.name : editingAddress.country || "India";
+      return conf ? conf.name : editingAddress.country || "";
     }
-    const conf = getCountryConfig(initialCountry);
-    return conf ? conf.name : "India";
+    const conf = initialCountry ? getCountryConfig(initialCountry) : null;
+    return conf ? conf.name : "";
   })();
 
   const [label, setLabel] = useState<AddressLabelType>(editingAddress?.label || "HOME");
@@ -312,7 +312,7 @@ function AddressFormBody({
   };
 
   const selectedCountryConfig = getCountryConfig(country);
-  const countryCode = selectedCountryConfig?.code || "IN";
+  const countryCode = selectedCountryConfig?.code || "";
   const checkoutEligible = isCountryCheckoutSupported(country);
   const eligibilityMessage = getCheckoutEligibilityMessage(country);
 
@@ -444,6 +444,7 @@ function AddressFormBody({
               fieldErrors.country ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
             }`}
           >
+            <option value="">Select country...</option>
             {SUPPORTED_COUNTRIES.map((c) => (
               <option key={c.code} value={c.name}>
                 {c.flag} {c.name} ({c.currency})
@@ -516,7 +517,13 @@ function AddressFormBody({
               }}
               aria-invalid={Boolean(fieldErrors.phone_number)}
               aria-describedby={fieldErrors.phone_number ? `${baseId}-phone-err` : undefined}
-              placeholder={countryCode === "GB" ? "+44 7911 123456" : "+91 98765 43210"}
+              placeholder={
+                countryCode === "GB"
+                  ? "+44 7911 123456"
+                  : countryCode === "IN"
+                  ? "+91 98765 43210"
+                  : "Phone number with country code"
+              }
               className={`w-full min-h-[44px] px-3 py-2 bg-slate-50 rounded-xl border focus:outline-hidden focus:border-amber-500 text-slate-900 text-sm sm:text-xs ${
                 fieldErrors.phone_number ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
               }`}
@@ -601,7 +608,9 @@ function AddressFormBody({
               }}
               aria-invalid={Boolean(fieldErrors.city)}
               aria-describedby={fieldErrors.city ? `${baseId}-city-err` : undefined}
-              placeholder={countryCode === "GB" ? "London" : "Hyderabad"}
+              placeholder={
+                countryCode === "GB" ? "London" : countryCode === "IN" ? "Hyderabad" : "City / Town"
+              }
               className={`w-full min-h-[44px] px-3 py-2 bg-slate-50 rounded-xl border focus:outline-hidden focus:border-amber-500 text-slate-900 text-sm sm:text-xs ${
                 fieldErrors.city ? "border-rose-400 bg-rose-50/30" : "border-slate-200"
               }`}

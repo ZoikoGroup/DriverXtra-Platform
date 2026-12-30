@@ -125,7 +125,7 @@ class TestVehicleBulkUpload:
         assert "Missing mandatory CSV column(s): price" in finished_job.error_summary
         assert VehicleListing.objects.count() == 0
 
-    def test_invalid_price_and_year(self, seller_user, bmw_make, bmw_3series):
+    def test_invalid_price_and_year(self, seller_user, test_organisation, bmw_make, bmw_3series):
         csv_data = (
             "make,model,year,price,vin\n"
             "BMW,3 Series,1850,20000.00,VIN00001\n"  # Invalid year < 1900
@@ -136,6 +136,7 @@ class TestVehicleBulkUpload:
         uploaded = SimpleUploadedFile("invalid_vals.csv", csv_data, content_type="text/csv")
         job = BulkUploadJob.objects.create(
             seller=seller_user,
+            organisation=test_organisation,
             upload_type=BulkUploadTypeChoices.VEHICLES,
             filename="invalid_vals.csv",
             file=uploaded,
@@ -192,10 +193,11 @@ class TestVehicleBulkUpload:
         assert err2.error_code == 'INVALID_MODEL'
         assert "Camry" in err2.error_message
 
-    def test_duplicate_vin_intra_file_and_database(self, seller_user, bmw_make, bmw_3series):
+    def test_duplicate_vin_intra_file_and_database(self, seller_user, test_organisation, bmw_make, bmw_3series):
         # 1. Pre-existing database listing with VIN_EXISTING
         VehicleListing.objects.create(
             seller=seller_user,
+            organisation=test_organisation,
             title="Pre-existing car",
             make=bmw_make,
             model=bmw_3series,
@@ -216,6 +218,7 @@ class TestVehicleBulkUpload:
         uploaded = SimpleUploadedFile("dups.csv", csv_data, content_type="text/csv")
         job = BulkUploadJob.objects.create(
             seller=seller_user,
+            organisation=test_organisation,
             upload_type=BulkUploadTypeChoices.VEHICLES,
             filename="dups.csv",
             file=uploaded,
@@ -235,7 +238,7 @@ class TestVehicleBulkUpload:
         err_db = BulkUploadRowError.objects.get(job=job, row_number=3)
         assert err_db.error_code == 'DUPLICATE_VIN_DATABASE'
 
-    def test_duplicate_vin_skip_policy(self, seller_user, bmw_make, bmw_3series):
+    def test_duplicate_vin_skip_policy(self, seller_user, test_organisation, bmw_make, bmw_3series):
         csv_data = (
             "make,model,year,price,vin\n"
             "BMW,3 Series,2020,16000.00,VIN_SKIP\n"
@@ -245,6 +248,7 @@ class TestVehicleBulkUpload:
         uploaded = SimpleUploadedFile("skip.csv", csv_data, content_type="text/csv")
         job = BulkUploadJob.objects.create(
             seller=seller_user,
+            organisation=test_organisation,
             upload_type=BulkUploadTypeChoices.VEHICLES,
             filename="skip.csv",
             file=uploaded,
@@ -562,7 +566,7 @@ class TestSparePartBulkUpload:
 class TestCeleryWorkerReliabilityAndLocking:
     """Verifies Celery worker idempotency, database locking, and recovery behavior."""
 
-    def test_celery_task_execution_end_to_end(self, seller_user, bmw_make, bmw_3series):
+    def test_celery_task_execution_end_to_end(self, seller_user, test_organisation, bmw_make, bmw_3series):
         csv_data = (
             "make,model,year,price\n"
             "BMW,3 Series,2022,25000.00\n"
@@ -571,6 +575,7 @@ class TestCeleryWorkerReliabilityAndLocking:
         uploaded = SimpleUploadedFile("celery_cars.csv", csv_data, content_type="text/csv")
         job = BulkUploadJob.objects.create(
             seller=seller_user,
+            organisation=test_organisation,
             upload_type=BulkUploadTypeChoices.VEHICLES,
             filename="celery_cars.csv",
             file=uploaded,

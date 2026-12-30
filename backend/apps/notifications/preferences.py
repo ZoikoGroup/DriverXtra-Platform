@@ -64,6 +64,8 @@ CRITICAL_EVENT_TYPES = frozenset({
     "marketplace.order.late_webhook_refunded",
     "marketplace.refund.failed",
     "marketplace.refund.reconciled_failed",
+    "marketplace.refund.gateway_timeout",
+    "marketplace.refund.webhook_conflict",
     "marketplace.dispute.created",
     "marketplace.vehicle_order.payment_rejected",
     "marketplace.vehicle_order.payment_flagged",

@@ -32,6 +32,16 @@ class BasePaymentProvider(ABC):
         if clean_key.startswith(('rzp_test_', 'pk_test_')) or clean_secret.startswith(('rzp_test_', 'sk_test_')):
             return False
 
+        # Reject mismatched live/test credential pairs
+        if clean_key.startswith('rzp_live_') and clean_secret.startswith('rzp_test_'):
+            return False
+        if clean_key.startswith('pk_live_') and clean_secret.startswith('sk_test_'):
+            return False
+
+        # Require a non-placeholder webhook secret in live mode
+        if hasattr(self, 'has_valid_webhook_secret') and not self.has_valid_webhook_secret:
+            return False
+
         return True
 
     @abstractmethod

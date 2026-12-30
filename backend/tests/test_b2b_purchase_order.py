@@ -561,3 +561,79 @@ class TestPurchaseOrderRESTAPI:
 
         res = api_client.get(f'/api/v1/marketplace/b2b/purchase-orders/{po_id}/pdf/')
         assert res.status_code == status.HTTP_403_FORBIDDEN
+
+    def test_po_vehicle_listing_add_and_convert_to_order_uses_valid_enums(
+        self, dealer_creator, dealer_manager, dealer_org
+    ):
+        """Vehicle listings in POs must check ListingStatusChoices.APPROVED + VehicleListingAvailabilityChoices.AVAILABLE and transition to RESERVED."""
+        from apps.marketplace.models import (
+            VehicleMake,
+            VehicleModel,
+            VehicleListing,
+            ListingStatusChoices,
+            VehicleListingAvailabilityChoices,
+        )
+
+        make, _ = VehicleMake.objects.get_or_create(name="BMW")
+        model, _ = VehicleModel.objects.get_or_create(
+            make=make,
+            name="M4",
+            defaults={"year_start": 2020},
+        )
+        vehicle = VehicleListing.objects.create(
+            seller=dealer_manager,
+            organisation=dealer_org,
+            title="2024 BMW M4 Competition",
+            make=make,
+            model=model,
+            year=2024,
+            vin="WBSPO000000000001",
+            price=Decimal("78000.00"),
+            currency="GBP",
+            status=ListingStatusChoices.APPROVED,
+            availability_status=VehicleListingAvailabilityChoices.AVAILABLE,
+            is_active=True,
+        )
+
+        po = PurchaseOrderService.create_purchase_order(
+            user=dealer_creator,
+            organisation=dealer_org,
+        )
+        PurchaseOrderService.add_or_update_item(
+            po=po,
+            user=dealer_creator,
+            quantity=1,
+            vehicle_listing=vehicle,
+        )
+        po = PurchaseOrderService.submit_purchase_order(po, dealer_creator)
+        po = PurchaseOrderService.approve_purchase_order(po, dealer_manager)
+        order = PurchaseOrderService.convert_po_to_marketplace_order(
+            po=po,
+            user=dealer_manager,
+            shipping_details={
+                "name": "Apex Fleet",
+                "address_line1": "10 Fleet St",
+                "city": "London",
+                "postal_code": "EC4A 2AB",
+            },
+        )
+        assert order.total_amount == po.total_amount
+        assert order.total_amount > Decimal("0.00")
+        assert po.items.first().vehicle_listing_id == vehicle.id
+        vehicle.refresh_from_db()
+        assert vehicle.status == ListingStatusChoices.APPROVED
+        assert vehicle.availability_status == VehicleListingAvailabilityChoices.RESERVED
+
+        # Adding an already-RESERVED vehicle to another PO must fail validation cleanly (never AttributeError)
+        po2 = PurchaseOrderService.create_purchase_order(
+            user=dealer_creator,
+            organisation=dealer_org,
+        )
+        with pytest.raises(Exception) as exc:
+            PurchaseOrderService.add_or_update_item(
+                po=po2,
+                user=dealer_creator,
+                quantity=1,
+                vehicle_listing=vehicle,
+            )
+        assert "available inventory stock (0)" in str(exc.value).lower() or "not currently available" in str(exc.value).lower()

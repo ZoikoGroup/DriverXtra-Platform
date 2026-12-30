@@ -2,6 +2,11 @@
 
 import React, { useState, useEffect, useCallback } from "react";
 import { api, ApiError, PartnerQuoteSubmission } from "@/lib/api/client";
+import {
+  formatFICountryName,
+  formatFIMonetaryAmount,
+  getFIQuoteTaxNote,
+} from "@/lib/fi-currency";
 import { Receipt, RefreshCw, CheckCircle2, Clock, XCircle } from "lucide-react";
 
 export default function PartnerHistoryView() {
@@ -109,6 +114,11 @@ export default function PartnerHistoryView() {
                   <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-bold">
                     {q.enquiry_type} • v{q.version}
                   </span>
+                  {q.country && (
+                    <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[10px] font-bold">
+                      {formatFICountryName(q.country)} ({q.currency})
+                    </span>
+                  )}
                   {q.external_reference && (
                     <span className="text-[11px] font-mono text-slate-500">Ref: {q.external_reference}</span>
                   )}
@@ -129,8 +139,10 @@ export default function PartnerHistoryView() {
                 {q.enquiry_type === "FINANCE" ? (
                   <>
                     <div>
-                      <span className="text-slate-400 block">Loan Offer</span>
-                      <span className="font-bold text-slate-900">{q.currency} {q.offered_loan_amount}</span>
+                      <span className="text-slate-400 block">Indicative Loan Offer</span>
+                      <span className="font-bold text-slate-900">
+                        {formatFIMonetaryAmount(q.offered_loan_amount, q.currency)}
+                      </span>
                     </div>
                     <div>
                       <span className="text-slate-400 block">APR</span>
@@ -138,22 +150,36 @@ export default function PartnerHistoryView() {
                     </div>
                     <div>
                       <span className="text-slate-400 block">Monthly</span>
-                      <span className="font-bold text-slate-900">{q.currency} {q.monthly_instalment}</span>
+                      <span className="font-bold text-slate-900">
+                        {formatFIMonetaryAmount(q.monthly_instalment, q.currency)}
+                      </span>
                     </div>
                     <div>
                       <span className="text-slate-400 block">Term</span>
                       <span className="font-bold text-slate-900">{q.loan_term_months} months</span>
                     </div>
+                    {q.arrangement_fee && Number(q.arrangement_fee) > 0 && (
+                      <div>
+                        <span className="text-slate-400 block">Indicative Fee</span>
+                        <span className="font-bold text-slate-900">
+                          {formatFIMonetaryAmount(q.arrangement_fee, q.currency)}
+                        </span>
+                      </div>
+                    )}
                   </>
                 ) : (
                   <>
                     <div>
-                      <span className="text-slate-400 block">Annual Premium</span>
-                      <span className="font-bold text-slate-900">{q.currency} {q.annual_premium}</span>
+                      <span className="text-slate-400 block">Indicative Annual Premium</span>
+                      <span className="font-bold text-slate-900">
+                        {formatFIMonetaryAmount(q.annual_premium, q.currency)}
+                      </span>
                     </div>
                     <div>
                       <span className="text-slate-400 block">Excess</span>
-                      <span className="font-bold text-slate-900">{q.currency} {q.excess_amount}</span>
+                      <span className="font-bold text-slate-900">
+                        {formatFIMonetaryAmount(q.excess_amount, q.currency)}
+                      </span>
                     </div>
                     <div>
                       <span className="text-slate-400 block">Term</span>
@@ -165,6 +191,10 @@ export default function PartnerHistoryView() {
                     </div>
                   </>
                 )}
+              </div>
+
+              <div className="text-[11px] text-slate-500">
+                {getFIQuoteTaxNote(q.currency, q.country)}
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">

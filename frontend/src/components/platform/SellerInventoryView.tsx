@@ -25,6 +25,13 @@ import {
   VehicleEnquiryStatus,
 } from "@/lib/api/client";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
+import { getCurrencySymbol } from "@/lib/currencies";
+import {
+  formatSellerMonetaryAmount,
+  formatSellerOdometer,
+  getSellerPartPricingDisplay,
+  resolveSellerRegionContext,
+} from "@/lib/seller-currency";
 import ListingPhotoManager from "./ListingPhotoManager";
 import BulkUploadModal from "./BulkUploadModal";
 import CreateCampaignModal from "./CreateCampaignModal";
@@ -194,6 +201,16 @@ export default function SellerInventoryView({
     return true;
   };
 
+  const resolveRegionForOrg = (orgId?: string | null) =>
+    resolveSellerRegionContext({
+      explicitOrgId: orgId || null,
+      organisations: userOrgs.length > 0 ? userOrgs : user?.organisations,
+      userCountry: user?.jurisdiction,
+    });
+
+  const resolveSellerCurrency = (orgId?: string | null): string =>
+    resolveRegionForOrg(orgId).currency || "";
+
   // Feedback states
   const [actionLoading, setActionLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
@@ -225,8 +242,8 @@ export default function SellerInventoryView({
   const [vehDescription, setVehDescription] = useState("");
   const [vehPrimaryImageUrl, setVehPrimaryImageUrl] = useState("");
   const [vehImages, setVehImages] = useState<string[]>([]);
-  const [vehCity, setVehCity] = useState("London");
-  const [vehPostcode, setVehPostcode] = useState("SW1A 1AA");
+  const [vehCity, setVehCity] = useState("");
+  const [vehPostcode, setVehPostcode] = useState("");
   const [vehOrg, setVehOrg] = useState("");
 
   // New Part Form State
@@ -323,8 +340,8 @@ export default function SellerInventoryView({
     setVehDescription("");
     setVehPrimaryImageUrl("");
     setVehImages([]);
-    setVehCity("London");
-    setVehPostcode("SW1A 1AA");
+    setVehCity("");
+    setVehPostcode("");
     setVehModalError("");
   };
 
@@ -542,7 +559,7 @@ export default function SellerInventoryView({
     let ignore = false;
     const statusParam = statusFilter === "ALL" ? undefined : statusFilter;
     if (activeSection === "vehicles") {
-  api.marketplace.listMyVehicles(statusParam).then((data) => {
+      api.marketplace.listMyVehicles(statusParam).then((data) => {
         if (!ignore) {
           setVehicles(data);
           setVehiclesLoading(false);
@@ -554,7 +571,7 @@ export default function SellerInventoryView({
         }
       });
     } else if (activeSection === "parts") {
-  if (statusFilter === "LOW_STOCK") {
+      if (statusFilter === "LOW_STOCK") {
         api.marketplace.listLowStockParts().then((data) => {
           if (!ignore) {
             setParts(data);
@@ -580,13 +597,13 @@ export default function SellerInventoryView({
         });
       }
     } else if (activeSection === "applications") {
-  Promise.resolve().then(() => {
-    if (!ignore) {
-      loadMyApplications();
-      loadMyPhotoProposals();
-    }
-  });
-} else if (activeSection === "enquiries") {
+      Promise.resolve().then(() => {
+        if (!ignore) {
+          loadMyApplications();
+          loadMyPhotoProposals();
+        }
+      });
+    } else if (activeSection === "enquiries") {
       Promise.resolve().then(() => {
         if (!ignore) {
           setEnquiriesLoading(true);
@@ -694,9 +711,15 @@ export default function SellerInventoryView({
       setVehModalError("Please select a Vehicle Model.");
       return;
     }
+    const vehCurrency = resolveSellerCurrency(vehOrg);
+    if (!vehCurrency) {
+      setVehModalError("Unable to determine dealership currency. Please select an active organisation with a supported country (India or UK).");
+      return;
+    }
+    const vehSym = getCurrencySymbol(vehCurrency);
     const parsedPrice = parseFloat(vehPrice);
     if (isNaN(parsedPrice) || parsedPrice <= 0) {
-      setVehModalError("Asking price must be greater than £0.00.");
+      setVehModalError(`Asking price must be greater than ${vehSym ? `${vehSym}0.00` : "0.00"}.`);
       return;
     }
     const parsedYear = parseInt(vehYear, 10);
@@ -720,7 +743,7 @@ export default function SellerInventoryView({
         transmission: vehTrans,
         body_type: vehBody.trim(),
         price: parsedPrice,
-        currency: "GBP",
+        currency: vehCurrency,
         condition: vehCondition,
         description: vehDescription.trim(),
         primary_image_url: vehPrimaryImageUrl.trim(),
@@ -773,16 +796,24 @@ export default function SellerInventoryView({
       setPartModalError("Please select a Taxonomy Category.");
       return;
     }
+    const partRegion = resolveRegionForOrg(partOrg);
+    const partCurrency = partRegion.currency || "";
+    if (!partCurrency) {
+      setPartModalError("Unable to determine spare-part currency. Please select an active dealership organisation.");
+      return;
+    }
+    const partSym = partRegion.currencySymbol;
+    const isUkPart = partRegion.countryCode === "GB";
     const parsedPrice = parseFloat(partPrice);
     if (isNaN(parsedPrice) || parsedPrice <= 0) {
-      setPartModalError("Part price must be greater than £0.00.");
+      setPartModalError(`Part price must be greater than ${partSym ? `${partSym}0.00` : "0.00"}.`);
       return;
     }
     let parsedCompareAt: number | null = null;
     if (partCompareAtPrice.trim()) {
       parsedCompareAt = parseFloat(partCompareAtPrice);
       if (isNaN(parsedCompareAt) || parsedCompareAt <= 0) {
-        setPartModalError("Compare-at price must be greater than £0.00.");
+        setPartModalError(`Compare-at price must be greater than ${partSym ? `${partSym}0.00` : "0.00"}.`);
         return;
       }
       if (parsedCompareAt <= parsedPrice) {
@@ -811,9 +842,9 @@ export default function SellerInventoryView({
         catalogue_part: partCataloguePart || null,
         price: parsedPrice,
         compare_at_price: parsedCompareAt,
-        hsn_code: partHsnCode || undefined,
-        gst_rate: partGstRate ? parseFloat(partGstRate) : undefined,
-        currency: "GBP",
+        hsn_code: !isUkPart ? (partHsnCode || undefined) : undefined,
+        gst_rate: !isUkPart && partGstRate ? parseFloat(partGstRate) : undefined,
+        currency: partCurrency,
         stock_quantity: parsedStock,
         condition: partCondition,
         description: partDescription.trim(),
@@ -970,9 +1001,17 @@ export default function SellerInventoryView({
     setActionLoading(true);
     setPartModalError("");
 
+    const editPartCurrency = editingPart.currency || resolveSellerCurrency(editingPart.organisation);
+    if (!editPartCurrency) {
+      setPartModalError("Unable to determine listing currency for this spare part.");
+      setActionLoading(false);
+      return;
+    }
+    const editPartSym = getCurrencySymbol(editPartCurrency);
+    const isUkEditPart = editPartCurrency === "GBP" || editingPart.tax_breakdown?.tax_scheme === "VAT";
     const parsedPrice = parseFloat(editPartPrice);
     if (isNaN(parsedPrice) || parsedPrice <= 0) {
-      setPartModalError("Retail price must be greater than £0.00.");
+      setPartModalError(`Retail price must be greater than ${editPartSym ? `${editPartSym}0.00` : "0.00"}.`);
       setActionLoading(false);
       return;
     }
@@ -981,7 +1020,7 @@ export default function SellerInventoryView({
     if (editPartCompareAtPrice.trim()) {
       parsedCompareAt = parseFloat(editPartCompareAtPrice);
       if (isNaN(parsedCompareAt) || parsedCompareAt <= 0) {
-        setPartModalError("Compare-at price must be greater than £0.00.");
+        setPartModalError(`Compare-at price must be greater than ${editPartSym ? `${editPartSym}0.00` : "0.00"}.`);
         setActionLoading(false);
         return;
       }
@@ -1004,8 +1043,10 @@ export default function SellerInventoryView({
         updatePayload.catalogue_part = editPartCataloguePart || null;
         updatePayload.compatible_variants = editPartVariant ? [editPartVariant] : [];
         updatePayload.compatibility_notes = editPartCompatibilityNotes.trim();
-        updatePayload.hsn_code = editPartHsnCode || undefined;
-        updatePayload.gst_rate = editPartGstRate ? parseFloat(editPartGstRate) : undefined;
+        if (!isUkEditPart) {
+          updatePayload.hsn_code = editPartHsnCode || undefined;
+          updatePayload.gst_rate = editPartGstRate ? parseFloat(editPartGstRate) : undefined;
+        }
       }
 
       await api.marketplace.updatePart(editingPart.id, updatePayload);
@@ -1029,8 +1070,10 @@ export default function SellerInventoryView({
         editPartDescription !== (editingPart.description || "") ||
         editPartVariant !== initialVarId ||
         editPartCompatibilityNotes.trim() !== (editingPart.compatibility_notes || "").trim() ||
-        editPartHsnCode !== (editingPart.hsn_code || "") ||
-        parseFloat(editPartGstRate) !== Number(editingPart.gst_rate || 0);
+        (!isUkEditPart && (
+          editPartHsnCode !== (editingPart.hsn_code || "") ||
+          parseFloat(editPartGstRate) !== Number(editingPart.gst_rate || 0)
+        ));
       setSuccessMessage(
         editingPart.status === "APPROVED" && isMaterial
           ? "Spare part updated! Material fields were modified, so it has been returned to Pending Approval for review."
@@ -1332,11 +1375,10 @@ export default function SellerInventoryView({
               setActiveSection("vehicles");
               setStatusFilter("ALL");
             }}
-            className={`flex-1 sm:flex-initial flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-all ${
-              activeSection === "vehicles"
-                ? "bg-white text-slate-900 shadow-sm"
-                : "text-slate-500 hover:text-slate-900"
-            }`}
+            className={`flex-1 sm:flex-initial flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-all ${activeSection === "vehicles"
+              ? "bg-white text-slate-900 shadow-sm"
+              : "text-slate-500 hover:text-slate-900"
+              }`}
           >
             <Car className="w-3.5 h-3.5" />
             <span>My Vehicles</span>
@@ -1346,11 +1388,10 @@ export default function SellerInventoryView({
               setActiveSection("parts");
               setStatusFilter("ALL");
             }}
-            className={`flex-1 sm:flex-initial flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-all ${
-              activeSection === "parts"
-                ? "bg-white text-slate-900 shadow-sm"
-                : "text-slate-500 hover:text-slate-900"
-            }`}
+            className={`flex-1 sm:flex-initial flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-all ${activeSection === "parts"
+              ? "bg-white text-slate-900 shadow-sm"
+              : "text-slate-500 hover:text-slate-900"
+              }`}
           >
             <Wrench className="w-3.5 h-3.5" />
             <span>My Spare Parts</span>
@@ -1360,11 +1401,10 @@ export default function SellerInventoryView({
               setActiveSection("applications");
               setStatusFilter("ALL");
             }}
-            className={`flex-1 sm:flex-initial flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-all ${
-              activeSection === "applications"
-                ? "bg-white text-slate-900 shadow-sm"
-                : "text-slate-500 hover:text-slate-900"
-            }`}
+            className={`flex-1 sm:flex-initial flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-all ${activeSection === "applications"
+              ? "bg-white text-slate-900 shadow-sm"
+              : "text-slate-500 hover:text-slate-900"
+              }`}
           >
             <FilePlus className="w-3.5 h-3.5" />
             <span>Catalogue Submissions</span>
@@ -1374,11 +1414,10 @@ export default function SellerInventoryView({
               setActiveSection("enquiries");
               setEnquiryStatusFilter("ALL");
             }}
-            className={`flex-1 sm:flex-initial flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-all ${
-              activeSection === "enquiries"
-                ? "bg-white text-slate-900 shadow-sm"
-                : "text-slate-500 hover:text-slate-900"
-            }`}
+            className={`flex-1 sm:flex-initial flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-all ${activeSection === "enquiries"
+              ? "bg-white text-slate-900 shadow-sm"
+              : "text-slate-500 hover:text-slate-900"
+              }`}
           >
             <MessageSquare className="w-3.5 h-3.5 text-amber-500" />
             <span>Vehicle Enquiries</span>
@@ -1402,11 +1441,10 @@ export default function SellerInventoryView({
               <button
                 key={st.id}
                 onClick={() => setEnquiryStatusFilter(st.id)}
-                className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap transition-colors ${
-                  enquiryStatusFilter === st.id
-                    ? "bg-slate-900 text-white"
-                    : "bg-slate-50 text-slate-600 hover:bg-slate-100 border border-slate-200"
-                }`}
+                className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap transition-colors ${enquiryStatusFilter === st.id
+                  ? "bg-slate-900 text-white"
+                  : "bg-slate-50 text-slate-600 hover:bg-slate-100 border border-slate-200"
+                  }`}
               >
                 {st.label}
               </button>
@@ -1421,23 +1459,22 @@ export default function SellerInventoryView({
               <button
                 key={st}
                 onClick={() => setStatusFilter(st)}
-                className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap transition-colors ${
-                  statusFilter === st
-                    ? "bg-slate-900 text-white"
-                    : st === "LOW_STOCK"
+                className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap transition-colors ${statusFilter === st
+                  ? "bg-slate-900 text-white"
+                  : st === "LOW_STOCK"
                     ? "bg-amber-50 text-amber-700 hover:bg-amber-100 border border-amber-200"
                     : "bg-slate-50 text-slate-600 hover:bg-slate-100 border border-slate-200"
-                }`}
+                  }`}
               >
                 {st === "ALL"
                   ? "All Statuses"
                   : st === "LOW_STOCK"
-                  ? "⚠ Low Stock Only"
-                  : st === "PENDING_APPROVAL"
-                  ? "Pending"
-                  : st === "CHANGES_REQUESTED"
-                  ? "Action Req."
-                  : st.charAt(0) + st.slice(1).toLowerCase()}
+                    ? "⚠ Low Stock Only"
+                    : st === "PENDING_APPROVAL"
+                      ? "Pending"
+                      : st === "CHANGES_REQUESTED"
+                        ? "Action Req."
+                        : st.charAt(0) + st.slice(1).toLowerCase()}
               </button>
             ))}
           </div>
@@ -1502,7 +1539,7 @@ export default function SellerInventoryView({
                           <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-[10px]">
                             VIN: {v.masked_vin || "N/A"}
                           </span>
-                          <span>Mileage: {v.mileage.toLocaleString()} mi</span>
+                          <span>Mileage: {formatSellerOdometer(v.mileage, v.odometer_unit, v.country)}</span>
                           <span>Transmission: {v.transmission}</span>
                           {v.organisation_name && (
                             <span className="flex items-center gap-1 text-slate-700 font-medium">
@@ -1517,7 +1554,7 @@ export default function SellerInventoryView({
                     <div className="text-right sm:self-center flex flex-col items-end">
                       <span className="text-xs text-slate-400">Asking Price</span>
                       <span className="text-xl font-black text-slate-950">
-                        £{Number(v.price).toLocaleString()}
+                        {formatSellerMonetaryAmount(v.price, v.currency)}
                       </span>
                       <div className="mt-2">
                         {canManageListing(v) ? (
@@ -1672,75 +1709,85 @@ export default function SellerInventoryView({
                           <span className="text-[11px] font-bold text-slate-700 bg-slate-100 px-2 py-0.5 rounded-full">
                             {p.brand}
                           </span>
-                        {renderStatusBadge(p.status)}
-                        {/* Availability Badge (Phase 3 Part A) */}
-                        {p.availability === "OUT_OF_STOCK" || p.stock_quantity === 0 ? (
-                          <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 text-[10px] font-bold border border-rose-200 flex items-center gap-1">
-                            <XCircle className="w-3 h-3" />
-                            <span>Out of Stock</span>
-                          </span>
-                        ) : p.availability === "LOW_STOCK" || p.stock_quantity <= (p.low_stock_threshold ?? 3) ? (
-                          <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 text-[10px] font-bold border border-amber-200 flex items-center gap-1">
-                            <AlertTriangle className="w-3 h-3" />
-                            <span>Low Stock ({p.stock_quantity} left)</span>
-                          </span>
-                        ) : (
-                          <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold border border-emerald-200 flex items-center gap-1">
-                            <CheckCircle2 className="w-3 h-3" />
-                            <span>In Stock ({p.stock_quantity})</span>
-                          </span>
-                        )}
-                      </div>
-                      <h4 className="text-base font-black text-slate-950">{p.name}</h4>
-                      <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
-                        <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-[10px]">
-                          MPN: {p.mpn}
-                        </span>
-                        <span>Category: {p.category_name || "General"}</span>
-                        {p.catalogue_part_name && (
-                          <span className="text-amber-800 font-bold bg-amber-50 px-2 py-0.5 rounded text-[10px] border border-amber-200">
-                            Catalogue: {p.catalogue_part_name}
-                          </span>
-                        )}
-                        <span>Stock: <strong className="text-slate-900">{p.stock_quantity}</strong> units (Threshold: {p.low_stock_threshold ?? 3})</span>
-                        <span>Condition: {p.condition}</span>
-                        {p.organisation_name && (
-                          <span className="flex items-center gap-1 text-slate-700 font-medium">
-                            <Building2 className="w-3 h-3 text-slate-400" />
-                            <span>{p.organisation_name}</span>
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                    <div className="text-right sm:self-center flex flex-col items-end">
-                      <span className="text-xs text-slate-400">Retail Price (excl. GST)</span>
-                      <div className="flex items-baseline gap-1.5">
-                        {p.compare_at_price && Number(p.compare_at_price) > Number(p.price) && (
-                          <span className="text-xs text-slate-400 line-through">
-                            ₹{Number(p.compare_at_price).toFixed(2)}
-                          </span>
-                        )}
-                        <span className="text-xl font-black text-slate-950">
-                          ₹{Number(p.price).toFixed(2)}
-                        </span>
-                      </div>
-                      {p.gst_rate !== undefined && p.gst_rate !== null && (
-                        <div className="text-right text-[11px] text-slate-500 mt-0.5 space-y-0.5">
-                          <div>
-                            GST ({Number(p.gst_rate).toFixed(0)}%): <span className="font-semibold text-slate-700">₹{p.gst_amount ? Number(p.gst_amount).toFixed(2) : (Number(p.price) * Number(p.gst_rate) / 100).toFixed(2)}</span>
-                          </div>
-                          <div className="text-[11px] font-bold text-emerald-700">
-                            Total: ₹{p.total_price ? Number(p.total_price).toFixed(2) : (Number(p.price) * (1 + Number(p.gst_rate) / 100)).toFixed(2)}
-                          </div>
-                          {p.hsn_code && (
-                            <span className="inline-block px-1.5 py-0.5 rounded text-[9px] font-mono bg-slate-100 text-slate-600 border border-slate-200">
-                              HSN {p.hsn_code} {p.is_tax_verified ? "✓ Verified" : "⚠️ Needs Verification"}
+                          {renderStatusBadge(p.status)}
+                          {/* Availability Badge (Phase 3 Part A) */}
+                          {p.availability === "OUT_OF_STOCK" || p.stock_quantity === 0 ? (
+                            <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 text-[10px] font-bold border border-rose-200 flex items-center gap-1">
+                              <XCircle className="w-3 h-3" />
+                              <span>Out of Stock</span>
+                            </span>
+                          ) : p.availability === "LOW_STOCK" || p.stock_quantity <= (p.low_stock_threshold ?? 3) ? (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 text-[10px] font-bold border border-amber-200 flex items-center gap-1">
+                              <AlertTriangle className="w-3 h-3" />
+                              <span>Low Stock ({p.stock_quantity} left)</span>
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold border border-emerald-200 flex items-center gap-1">
+                              <CheckCircle2 className="w-3 h-3" />
+                              <span>In Stock ({p.stock_quantity})</span>
                             </span>
                           )}
                         </div>
-                      )}
+                        <h4 className="text-base font-black text-slate-950">{p.name}</h4>
+                        <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
+                          <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-[10px]">
+                            MPN: {p.mpn}
+                          </span>
+                          <span>Category: {p.category_name || "General"}</span>
+                          {p.catalogue_part_name && (
+                            <span className="text-amber-800 font-bold bg-amber-50 px-2 py-0.5 rounded text-[10px] border border-amber-200">
+                              Catalogue: {p.catalogue_part_name}
+                            </span>
+                          )}
+                          <span>Stock: <strong className="text-slate-900">{p.stock_quantity}</strong> units (Threshold: {p.low_stock_threshold ?? 3})</span>
+                          <span>Condition: {p.condition}</span>
+                          {p.organisation_name && (
+                            <span className="flex items-center gap-1 text-slate-700 font-medium">
+                              <Building2 className="w-3 h-3 text-slate-400" />
+                              <span>{p.organisation_name}</span>
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="text-right sm:self-center flex flex-col items-end">
+                      {(() => {
+                        const partPricing = getSellerPartPricingDisplay(p);
+                        return (
+                          <>
+                            <span className="text-xs text-slate-400">Retail Price (excl. Tax)</span>
+                            <div className="flex items-baseline gap-1.5">
+                              {partPricing.compareAtFormatted && (
+                                <span className="text-xs text-slate-400 line-through">
+                                  {partPricing.compareAtFormatted}
+                                </span>
+                              )}
+                              <span className="text-xl font-black text-slate-950">
+                                {partPricing.basePriceFormatted}
+                              </span>
+                            </div>
+                            {partPricing.hasBackendTax && (
+                              <div className="text-right text-[11px] text-slate-500 mt-0.5 space-y-0.5">
+                                <div>
+                                  {partPricing.taxInfo.label} ({partPricing.taxInfo.rateLabel}):{" "}
+                                  <span className="font-semibold text-slate-700">
+                                    {partPricing.taxAmountFormatted ?? partPricing.taxInfo.summary}
+                                  </span>
+                                </div>
+                                <div className="text-[11px] font-bold text-emerald-700">
+                                  Total: {partPricing.totalPriceFormatted}
+                                </div>
+                                {partPricing.isIndianGst && p.hsn_code && (
+                                  <span className="inline-block px-1.5 py-0.5 rounded text-[9px] font-mono bg-slate-100 text-slate-600 border border-slate-200">
+                                    HSN {p.hsn_code} {p.is_tax_verified ? "✓ Verified" : "⚠️ Needs Verification"}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </>
+                        );
+                      })()}
                       <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5">
                         {/* Adjust Stock Button (Phase 3 Part A) */}
                         {canManageListing(p) ? (
@@ -1789,8 +1836,16 @@ export default function SellerInventoryView({
                               setEditPartDescription(p.description || "");
                               setEditPartPrimaryImageUrl(p.primary_image_url || "");
                               setEditPartImages(Array.isArray(p.images) ? p.images : []);
-                              setEditPartHsnCode(p.hsn_code || "8708");
-                              setEditPartGstRate(p.gst_rate !== undefined && p.gst_rate !== null ? String(p.gst_rate) : "28.00");
+                              const isUkPartItem =
+                                p.currency === "GBP" || p.tax_breakdown?.tax_scheme === "VAT";
+                              setEditPartHsnCode(p.hsn_code || (isUkPartItem ? "" : "8708"));
+                              setEditPartGstRate(
+                                p.gst_rate !== undefined && p.gst_rate !== null
+                                  ? String(p.gst_rate)
+                                  : isUkPartItem
+                                    ? ""
+                                    : "28.00"
+                              );
 
                               let currentVarId = "";
                               if (Array.isArray(p.compatible_variants) && p.compatible_variants.length > 0) {
@@ -1861,24 +1916,23 @@ export default function SellerInventoryView({
                           {p.fitment_verification.map((v) => (
                             <span
                               key={v.variant_id}
-                              className={`px-2 py-0.5 rounded-lg text-[10px] font-medium border flex items-center gap-1 ${
-                                v.status === "VERIFIED"
-                                  ? "bg-emerald-50 text-emerald-900 border-emerald-200"
-                                  : v.status === "CONDITIONAL"
+                              className={`px-2 py-0.5 rounded-lg text-[10px] font-medium border flex items-center gap-1 ${v.status === "VERIFIED"
+                                ? "bg-emerald-50 text-emerald-900 border-emerald-200"
+                                : v.status === "CONDITIONAL"
                                   ? "bg-amber-50 text-amber-900 border-amber-200"
                                   : v.status === "CONFLICT"
-                                  ? "bg-rose-100 text-rose-900 border-rose-300 font-bold"
-                                  : "bg-sky-50 text-sky-900 border-sky-200"
-                              }`}
+                                    ? "bg-rose-100 text-rose-900 border-rose-300 font-bold"
+                                    : "bg-sky-50 text-sky-900 border-sky-200"
+                                }`}
                             >
                               <span>
                                 {v.status === "VERIFIED"
                                   ? "Verified:"
                                   : v.status === "CONDITIONAL"
-                                  ? "Conditional:"
-                                  : v.status === "CONFLICT"
-                                  ? "CONFLICT:"
-                                  : "Claimed:"}{" "}
+                                    ? "Conditional:"
+                                    : v.status === "CONFLICT"
+                                      ? "CONFLICT:"
+                                      : "Claimed:"}{" "}
                                 {v.display_name}
                               </span>
                               {v.qualifications && (
@@ -2333,11 +2387,10 @@ export default function SellerInventoryView({
                 return (
                   <div
                     key={enq.id}
-                    className={`bg-white rounded-3xl border transition-all p-5 space-y-4 ${
-                      isNew
-                        ? "border-amber-300 shadow-md ring-1 ring-amber-300/40"
-                        : "border-slate-200 shadow-sm hover:border-slate-300"
-                    }`}
+                    className={`bg-white rounded-3xl border transition-all p-5 space-y-4 ${isNew
+                      ? "border-amber-300 shadow-md ring-1 ring-amber-300/40"
+                      : "border-slate-200 shadow-sm hover:border-slate-300"
+                      }`}
                   >
                     {/* Top Row: Vehicle Summary + Status Badge */}
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
@@ -2362,13 +2415,13 @@ export default function SellerInventoryView({
                               {enq.listing_details?.title || "Vehicle Listing"}
                             </h4>
                             <span className="text-xs font-mono font-bold text-amber-600">
-                              £{Number(enq.listing_details?.price || 0).toLocaleString()}
+                              {formatSellerMonetaryAmount(enq.listing_details?.price, enq.listing_details?.currency)}
                             </span>
                           </div>
                           <div className="text-[11px] text-slate-500 flex items-center gap-2 mt-0.5">
                             <span>Year: {enq.listing_details?.year || "N/A"}</span>
                             <span>·</span>
-                            <span>Location: {enq.listing_details?.location_city || "UK"}</span>
+                            <span>Location: {enq.listing_details?.location_city || "Location N/A"}</span>
                             <span>·</span>
                             <span className="font-mono text-[10px]">Ref: #{enq.id.slice(0, 8)}</span>
                           </div>
@@ -2775,49 +2828,58 @@ export default function SellerInventoryView({
               </div>
 
               {/* Price, Year, Mileage, Condition */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                <div>
-                  <label className="block text-slate-700 font-bold mb-1">Asking Price (£) *</label>
-                  <input
-                    type="number"
-                    value={vehPrice}
-                    onChange={(e) => setVehPrice(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-amber-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-700 font-bold mb-1">Year *</label>
-                  <input
-                    type="number"
-                    value={vehYear}
-                    onChange={(e) => setVehYear(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-amber-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-700 font-bold mb-1">Mileage (mi)</label>
-                  <input
-                    type="number"
-                    value={vehMileage}
-                    onChange={(e) => setVehMileage(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-amber-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-700 font-bold mb-1">Condition</label>
-                  <select
-                    value={vehCondition}
-                    onChange={(e) => setVehCondition(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-amber-500"
-                  >
-                    <option value="NEW">Brand New</option>
-                    <option value="EXCELLENT">Excellent</option>
-                    <option value="VERY_GOOD">Very Good</option>
-                    <option value="GOOD">Good</option>
-                    <option value="FAIR">Fair</option>
-                  </select>
-                </div>
-              </div>
+              {(() => {
+                const vehRegion = resolveRegionForOrg(vehOrg);
+                return (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <div>
+                      <label className="block text-slate-700 font-bold mb-1">
+                        Asking Price{vehRegion.currencySymbol ? ` (${vehRegion.currencySymbol})` : ""} *
+                      </label>
+                      <input
+                        type="number"
+                        value={vehPrice}
+                        onChange={(e) => setVehPrice(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-700 font-bold mb-1">Year *</label>
+                      <input
+                        type="number"
+                        value={vehYear}
+                        onChange={(e) => setVehYear(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-700 font-bold mb-1">
+                        Mileage{vehRegion.odometerUnit ? ` (${vehRegion.odometerUnit})` : ""}
+                      </label>
+                      <input
+                        type="number"
+                        value={vehMileage}
+                        onChange={(e) => setVehMileage(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-700 font-bold mb-1">Condition</label>
+                      <select
+                        value={vehCondition}
+                        onChange={(e) => setVehCondition(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-amber-500"
+                      >
+                        <option value="NEW">Brand New</option>
+                        <option value="EXCELLENT">Excellent</option>
+                        <option value="VERY_GOOD">Very Good</option>
+                        <option value="GOOD">Good</option>
+                        <option value="FAIR">Fair</option>
+                      </select>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Technical Specifications */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -2908,26 +2970,33 @@ export default function SellerInventoryView({
               )}
 
               {/* Description & Image */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-slate-700 font-bold mb-1">Location City</label>
-                  <input
-                    type="text"
-                    value={vehCity}
-                    onChange={(e) => setVehCity(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-700 font-bold mb-1">Location Postcode</label>
-                  <input
-                    type="text"
-                    value={vehPostcode}
-                    onChange={(e) => setVehPostcode(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none"
-                  />
-                </div>
-              </div>
+              {(() => {
+                const vehRegion = resolveRegionForOrg(vehOrg);
+                return (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-slate-700 font-bold mb-1">Location City</label>
+                      <input
+                        type="text"
+                        placeholder={vehRegion.cityPlaceholder}
+                        value={vehCity}
+                        onChange={(e) => setVehCity(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-700 font-bold mb-1">{vehRegion.postcodeLabel}</label>
+                      <input
+                        type="text"
+                        placeholder={vehRegion.postcodePlaceholder}
+                        value={vehPostcode}
+                        onChange={(e) => setVehPostcode(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div>
                 <ListingPhotoManager
@@ -3094,159 +3163,201 @@ export default function SellerInventoryView({
               </div>
 
               {/* Price, Compare-At, Stock, Condition */}
-              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-                <div>
-                  <label className="block text-slate-700 font-bold mb-1">Price (£) *</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={partPrice}
-                    onChange={(e) => setPartPrice(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-amber-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-700 font-bold mb-1">Compare-At (£)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    placeholder="e.g. 149.99"
-                    value={partCompareAtPrice}
-                    onChange={(e) => setPartCompareAtPrice(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-amber-500"
-                  />
-                  {partCompareAtPrice && parseFloat(partCompareAtPrice) <= parseFloat(partPrice) && (
-                    <span className="text-[9px] text-amber-600 font-bold block mt-0.5">
-                      Must be &gt; £{partPrice}
-                    </span>
-                  )}
-                </div>
-                <div>
-                  <label className="block text-slate-700 font-bold mb-1">Stock Quantity</label>
-                  <input
-                    type="number"
-                    value={partStock}
-                    onChange={(e) => setPartStock(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-amber-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-700 font-bold mb-1">Condition</label>
-                  <select
-                    value={partCondition}
-                    onChange={(e) => setPartCondition(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-amber-500"
-                  >
-                    <option value="NEW">Brand New</option>
-                    <option value="REFURBISHED">Remanufactured</option>
-                    <option value="USED">Used / Tested</option>
-                  </select>
-                </div>
-              </div>
-
-              {/* Statutory GST & HSN Classification */}
-              <div className="p-4 bg-slate-900 text-white rounded-2xl border border-slate-800 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-xs font-bold text-amber-400">Statutory GST & HSN Classification</span>
-                    <span className="text-[10px] text-slate-400">(Indian CBIC Rules)</span>
-                  </div>
-                  {(() => {
-                    const selectedHsnObj = hsnOptions.find((h) => h.hsn_code === partHsnCode);
-                    return selectedHsnObj?.is_verified ? (
-                      <span className="px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-500/30 text-[9px] font-bold">
-                        ✓ Verified Schedule
-                      </span>
-                    ) : (
-                      <span className="px-2 py-0.5 rounded-full bg-amber-950 text-amber-400 border border-amber-500/30 text-[9px] font-bold">
-                        ⚠️ Requires Admin Verification
-                      </span>
-                    );
-                  })()}
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-slate-300 text-[11px] font-bold mb-1">
-                      HSN / Product Classification *
-                    </label>
-                    <select
-                      value={partHsnCode}
-                      onChange={(e) => {
-                        const newHsn = e.target.value;
-                        setPartHsnCode(newHsn);
-                        const match = hsnOptions.find((h) => h.hsn_code === newHsn);
-                        if (match) {
-                          setPartGstRate(match.standard_rate);
-                        }
-                      }}
-                      className="w-full px-3 py-2 bg-slate-800 border border-slate-700 text-white rounded-xl focus:outline-none focus:border-amber-500 text-xs"
-                    >
-                      {hsnOptions.length > 0 ? (
-                        hsnOptions.map((opt) => (
-                          <option key={opt.hsn_code} value={opt.hsn_code}>
-                            HSN {opt.hsn_code} — {opt.description} ({opt.standard_rate}%)
-                          </option>
-                        ))
-                      ) : (
-                        <>
-                          <option value="8708">HSN 8708 — Parts and accessories of motor vehicles (28%)</option>
-                          <option value="8421">HSN 8421 — Oil, air, fuel filters (18%)</option>
-                          <option value="8413">HSN 8413 — Fuel pumps, water pumps (18%)</option>
-                          <option value="8507">HSN 8507 — Electric accumulators & batteries (28%)</option>
-                          <option value="8409">HSN 8409 — Internal combustion engine parts (28%)</option>
-                          <option value="4011">HSN 4011 — Pneumatic tyres for motor vehicles (28%)</option>
-                        </>
+              {(() => {
+                const partRegion = resolveRegionForOrg(partOrg);
+                return (
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                    <div>
+                      <label className="block text-slate-700 font-bold mb-1">
+                        Price{partRegion.currencySymbol ? ` (${partRegion.currencySymbol})` : ""} *
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={partPrice}
+                        onChange={(e) => setPartPrice(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-700 font-bold mb-1">
+                        Compare-At{partRegion.currencySymbol ? ` (${partRegion.currencySymbol})` : ""}
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        placeholder="e.g. 149.99"
+                        value={partCompareAtPrice}
+                        onChange={(e) => setPartCompareAtPrice(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-amber-500"
+                      />
+                      {partCompareAtPrice && parseFloat(partCompareAtPrice) <= parseFloat(partPrice) && (
+                        <span className="text-[9px] text-amber-600 font-bold block mt-0.5">
+                          Must be &gt; {formatSellerMonetaryAmount(partPrice, partRegion.currency)}
+                        </span>
                       )}
-                    </select>
+                    </div>
+                    <div>
+                      <label className="block text-slate-700 font-bold mb-1">Stock Quantity</label>
+                      <input
+                        type="number"
+                        value={partStock}
+                        onChange={(e) => setPartStock(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-700 font-bold mb-1">Condition</label>
+                      <select
+                        value={partCondition}
+                        onChange={(e) => setPartCondition(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-amber-500"
+                      >
+                        <option value="NEW">Brand New</option>
+                        <option value="REFURBISHED">Remanufactured</option>
+                        <option value="USED">Used / Tested</option>
+                      </select>
+                    </div>
                   </div>
+                );
+              })()}
 
-                  <div>
-                    <label className="block text-slate-300 text-[11px] font-bold mb-1">
-                      Applicable GST Rate (%) *
-                    </label>
-                    <select
-                      value={partGstRate}
-                      onChange={(e) => setPartGstRate(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-800 border border-slate-700 text-white rounded-xl focus:outline-none focus:border-amber-500 text-xs font-mono"
-                    >
-                      {(() => {
-                        const selectedHsnObj = hsnOptions.find((h) => h.hsn_code === partHsnCode);
-                        const permitted: string[] = selectedHsnObj?.permitted_rates || selectedHsnObj?.allowed_rates || ["28.00", "18.00", "12.00", "5.00"];
-                        return permitted.map((r: string) => (
-                          <option key={r} value={r}>
-                            {r}% {r === selectedHsnObj?.standard_rate ? "(Statutory Standard)" : "(Concessional / Specific Variant)"}
-                          </option>
-                        ));
-                      })()}
-                    </select>
-                  </div>
-                </div>
-
-                {/* Live Tax Breakdown Calculation */}
-                {(() => {
-                  const pNum = parseFloat(partPrice) || 0;
-                  const rNum = parseFloat(partGstRate) || 0;
-                  const taxAmount = (pNum * rNum / 100);
-                  const grandTotal = pNum + taxAmount;
+              {/* Statutory Tax Classification (India CBIC GST+HSN vs UK VAT) */}
+              {(() => {
+                const partRegion = resolveRegionForOrg(partOrg);
+                if (partRegion.countryCode && partRegion.countryCode !== "IN") {
                   return (
-                    <div className="pt-2 border-t border-slate-800 grid grid-cols-3 gap-2 text-center text-xs">
-                      <div className="bg-slate-800/80 p-2 rounded-xl">
-                        <span className="text-[10px] text-slate-400 block">Part Price (excl.)</span>
-                        <span className="font-bold text-slate-200">₹{pNum.toFixed(2)}</span>
+                    <div className="p-4 bg-slate-900 text-white rounded-2xl border border-slate-800 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-amber-400">
+                          {partRegion.taxScheme} Classification ({partRegion.countryName})
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-500/30 text-[9px] font-bold">
+                          {partRegion.countryCode === "GB" ? "Calculated by UK Tax Engine" : "Calculated by Regional Tax Engine"}
+                        </span>
                       </div>
-                      <div className="bg-slate-800/80 p-2 rounded-xl">
-                        <span className="text-[10px] text-slate-400 block">GST ({rNum.toFixed(0)}%)</span>
-                        <span className="font-bold text-amber-400">+ ₹{taxAmount.toFixed(2)}</span>
-                      </div>
-                      <div className="bg-amber-500/10 border border-amber-500/30 p-2 rounded-xl">
-                        <span className="text-[10px] text-amber-300 block font-semibold">Total Price</span>
-                        <span className="font-black text-amber-400">₹{grandTotal.toFixed(2)}</span>
+                      <p className="text-[11px] text-slate-300 leading-relaxed">
+                        {partRegion.countryCode === "GB"
+                          ? "Indian HSN & GST rules do not apply to UK dealerships. Applicable UK VAT is computed automatically from your organisation's tax profile and category classification."
+                          : `Indian HSN & GST rules do not apply to ${partRegion.countryName || partRegion.countryCode} dealerships. Regional indirect tax is computed automatically by the backend tax engine from your organisation profile.`}
+                      </p>
+                      <div className="pt-1 flex items-center justify-between text-xs border-t border-slate-800">
+                        <span className="text-slate-400">Listing Base Price (excl. Tax)</span>
+                        <span className="font-bold text-white">
+                          {formatSellerMonetaryAmount(parseFloat(partPrice) || 0, partRegion.currency)}
+                        </span>
                       </div>
                     </div>
                   );
-                })()}
-              </div>
+                }
+                if (partRegion.countryCode !== "IN") {
+                  return (
+                    <div className="p-3 bg-slate-100 rounded-xl border border-slate-200 text-[11px] text-slate-600">
+                      Select a dealership organisation above to apply market-specific statutory tax classification.
+                    </div>
+                  );
+                }
+                const activeCurrency = partRegion.currency;
+                const pNum = parseFloat(partPrice) || 0;
+                const rNum = parseFloat(partGstRate) || 0;
+                const taxAmount = (pNum * rNum) / 100;
+                const grandTotal = pNum + taxAmount;
+                return (
+                  <div className="p-4 bg-slate-900 text-white rounded-2xl border border-slate-800 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-bold text-amber-400">Statutory GST & HSN Classification</span>
+                        <span className="text-[10px] text-slate-400">(Indian CBIC Rules)</span>
+                      </div>
+                      {(() => {
+                        const selectedHsnObj = hsnOptions.find((h) => h.hsn_code === partHsnCode);
+                        return selectedHsnObj?.is_verified ? (
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-500/30 text-[9px] font-bold">
+                            ✓ Verified Schedule
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-full bg-amber-950 text-amber-400 border border-amber-500/30 text-[9px] font-bold">
+                            ⚠️ Requires Admin Verification
+                          </span>
+                        );
+                      })()}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-slate-300 text-[11px] font-bold mb-1">
+                          HSN / Product Classification *
+                        </label>
+                        <select
+                          value={partHsnCode}
+                          onChange={(e) => {
+                            const newHsn = e.target.value;
+                            setPartHsnCode(newHsn);
+                            const match = hsnOptions.find((h) => h.hsn_code === newHsn);
+                            if (match) {
+                              setPartGstRate(match.standard_rate);
+                            }
+                          }}
+                          className="w-full px-3 py-2 bg-slate-800 border border-slate-700 text-white rounded-xl focus:outline-none focus:border-amber-500 text-xs"
+                        >
+                          {hsnOptions.length > 0 ? (
+                            hsnOptions.map((opt) => (
+                              <option key={opt.hsn_code} value={opt.hsn_code}>
+                                HSN {opt.hsn_code} — {opt.description} ({opt.standard_rate}%)
+                              </option>
+                            ))
+                          ) : (
+                            <>
+                              <option value="8708">HSN 8708 — Parts and accessories of motor vehicles (28%)</option>
+                              <option value="8421">HSN 8421 — Oil, air, fuel filters (18%)</option>
+                              <option value="8413">HSN 8413 — Fuel pumps, water pumps (18%)</option>
+                              <option value="8507">HSN 8507 — Electric accumulators & batteries (28%)</option>
+                              <option value="8409">HSN 8409 — Internal combustion engine parts (28%)</option>
+                              <option value="4011">HSN 4011 — Pneumatic tyres for motor vehicles (28%)</option>
+                            </>
+                          )}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-slate-300 text-[11px] font-bold mb-1">
+                          Applicable GST Rate (%) *
+                        </label>
+                        <select
+                          value={partGstRate}
+                          onChange={(e) => setPartGstRate(e.target.value)}
+                          className="w-full px-3 py-2 bg-slate-800 border border-slate-700 text-white rounded-xl focus:outline-none focus:border-amber-500 text-xs font-mono"
+                        >
+                          {(() => {
+                            const selectedHsnObj = hsnOptions.find((h) => h.hsn_code === partHsnCode);
+                            const permitted: string[] = selectedHsnObj?.permitted_rates || selectedHsnObj?.allowed_rates || ["28.00", "18.00", "12.00", "5.00"];
+                            return permitted.map((r: string) => (
+                              <option key={r} value={r}>
+                                {r}% {r === selectedHsnObj?.standard_rate ? "(Statutory Standard)" : "(Concessional / Specific Variant)"}
+                              </option>
+                            ));
+                          })()}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="pt-2 border-t border-slate-800 grid grid-cols-3 gap-2 text-center text-xs">
+                      <div className="bg-slate-800/80 p-2 rounded-xl">
+                        <span className="text-[10px] text-slate-400 block">Part Price (excl.)</span>
+                        <span className="font-bold text-slate-200">{formatSellerMonetaryAmount(pNum, activeCurrency)}</span>
+                      </div>
+                      <div className="bg-slate-800/80 p-2 rounded-xl">
+                        <span className="text-[10px] text-slate-400 block">GST ({rNum.toFixed(0)}%)</span>
+                        <span className="font-bold text-amber-400">+ {formatSellerMonetaryAmount(taxAmount, activeCurrency)}</span>
+                      </div>
+                      <div className="bg-amber-500/10 border border-amber-500/30 p-2 rounded-xl">
+                        <span className="text-[10px] text-amber-300 block font-semibold">Total Price</span>
+                        <span className="font-black text-amber-400">{formatSellerMonetaryAmount(grandTotal, activeCurrency)}</span>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div>
                 <label className="block text-slate-700 font-bold mb-1">OEM Cross References (Comma-separated)</label>
@@ -3402,25 +3513,42 @@ export default function SellerInventoryView({
             )}
 
             <div className="space-y-3 text-xs">
-              <div>
-                <label className="block text-slate-700 font-bold mb-1">Asking Price (£)</label>
-                <input
-                  type="number"
-                  value={editVehPrice}
-                  onChange={(e) => setEditVehPrice(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none"
-                />
-              </div>
+              {(() => {
+                const editVehCurr = editingVehicle.currency || resolveSellerCurrency(editingVehicle.organisation);
+                const editVehSym = editVehCurr ? getCurrencySymbol(editVehCurr) : "";
+                const editVehUnit =
+                  editingVehicle.odometer_unit ||
+                  (editingVehicle.country
+                    ? resolveSellerRegionContext({ explicitCountry: editingVehicle.country }).odometerUnit
+                    : resolveRegionForOrg(editingVehicle.organisation).odometerUnit);
+                return (
+                  <>
+                    <div>
+                      <label className="block text-slate-700 font-bold mb-1">
+                        Asking Price{editVehSym ? ` (${editVehSym})` : ""}
+                      </label>
+                      <input
+                        type="number"
+                        value={editVehPrice}
+                        onChange={(e) => setEditVehPrice(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none"
+                      />
+                    </div>
 
-              <div>
-                <label className="block text-slate-700 font-bold mb-1">Mileage</label>
-                <input
-                  type="number"
-                  value={editVehMileage}
-                  onChange={(e) => setEditVehMileage(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none"
-                />
-              </div>
+                    <div>
+                      <label className="block text-slate-700 font-bold mb-1">
+                        Mileage{editVehUnit ? ` (${editVehUnit})` : ""}
+                      </label>
+                      <input
+                        type="number"
+                        value={editVehMileage}
+                        onChange={(e) => setEditVehMileage(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none"
+                      />
+                    </div>
+                  </>
+                );
+              })()}
 
               <div>
                 <label className="block text-slate-700 font-bold mb-1">Description</label>
@@ -3566,142 +3694,171 @@ export default function SellerInventoryView({
               </div>
 
               {/* Price and Compare-At Price */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-slate-700 font-bold mb-1">Retail Price (£) *</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={editPartPrice}
-                    onChange={(e) => setEditPartPrice(e.target.value)}
-                    disabled={!canManageListing(editingPart)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none disabled:opacity-50 disabled:bg-slate-100"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-700 font-bold mb-1">Compare-At Price (£)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    placeholder="e.g. 149.99"
-                    value={editPartCompareAtPrice}
-                    onChange={(e) => setEditPartCompareAtPrice(e.target.value)}
-                    disabled={!canManageListing(editingPart)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none disabled:opacity-50 disabled:bg-slate-100"
-                  />
-                  {editPartCompareAtPrice && parseFloat(editPartCompareAtPrice) <= parseFloat(editPartPrice) && (
-                    <span className="text-[9px] text-amber-600 font-bold block mt-0.5">
-                      Must be strictly greater than retail price (£{editPartPrice}).
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              {/* Statutory GST & HSN Classification (Edit Mode) */}
-              <div className="p-4 bg-slate-900 text-white rounded-2xl border border-slate-800 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-xs font-bold text-amber-400">Statutory GST & HSN Classification</span>
-                    <span className="text-[10px] text-slate-400">(Indian CBIC Rules)</span>
-                  </div>
-                  {(() => {
-                    const selectedHsnObj = hsnOptions.find((h) => h.hsn_code === editPartHsnCode);
-                    return selectedHsnObj?.is_verified ? (
-                      <span className="px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-500/30 text-[9px] font-bold">
-                        ✓ Verified Schedule
-                      </span>
-                    ) : (
-                      <span className="px-2 py-0.5 rounded-full bg-amber-950 text-amber-400 border border-amber-500/30 text-[9px] font-bold">
-                        ⚠️ Requires Admin Verification
-                      </span>
-                    );
-                  })()}
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-slate-300 text-[11px] font-bold mb-1">
-                      HSN / Product Classification *
-                    </label>
-                    <select
-                      value={editPartHsnCode}
-                      onChange={(e) => {
-                        const newHsn = e.target.value;
-                        setEditPartHsnCode(newHsn);
-                        const match = hsnOptions.find((h) => h.hsn_code === newHsn);
-                        if (match) {
-                          setEditPartGstRate(match.standard_rate);
-                        }
-                      }}
-                      disabled={!canManageListing(editingPart)}
-                      className="w-full px-3 py-2 bg-slate-800 border border-slate-700 text-white rounded-xl focus:outline-none focus:border-amber-500 text-xs disabled:opacity-50"
-                    >
-                      {hsnOptions.length > 0 ? (
-                        hsnOptions.map((opt) => (
-                          <option key={opt.hsn_code} value={opt.hsn_code}>
-                            HSN {opt.hsn_code} — {opt.description} ({opt.standard_rate}%)
-                          </option>
-                        ))
-                      ) : (
-                        <>
-                          <option value="8708">HSN 8708 — Parts and accessories of motor vehicles (28%)</option>
-                          <option value="8421">HSN 8421 — Oil, air, fuel filters (18%)</option>
-                          <option value="8413">HSN 8413 — Fuel pumps, water pumps (18%)</option>
-                          <option value="8507">HSN 8507 — Electric accumulators & batteries (28%)</option>
-                          <option value="8409">HSN 8409 — Internal combustion engine parts (28%)</option>
-                          <option value="4011">HSN 4011 — Pneumatic tyres for motor vehicles (28%)</option>
-                        </>
-                      )}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-slate-300 text-[11px] font-bold mb-1">
-                      Applicable GST Rate (%) *
-                    </label>
-                    <select
-                      value={editPartGstRate}
-                      onChange={(e) => setEditPartGstRate(e.target.value)}
-                      disabled={!canManageListing(editingPart)}
-                      className="w-full px-3 py-2 bg-slate-800 border border-slate-700 text-white rounded-xl focus:outline-none focus:border-amber-500 text-xs font-mono disabled:opacity-50"
-                    >
-                      {(() => {
-                        const selectedHsnObj = hsnOptions.find((h) => h.hsn_code === editPartHsnCode);
-                        const permitted: string[] = selectedHsnObj?.permitted_rates || selectedHsnObj?.allowed_rates || ["28.00", "18.00", "12.00", "5.00"];
-                        return permitted.map((r: string) => (
-                          <option key={r} value={r}>
-                            {r}% {r === selectedHsnObj?.standard_rate ? "(Statutory Standard)" : "(Concessional / Specific Variant)"}
-                          </option>
-                        ));
-                      })()}
-                    </select>
-                  </div>
-                </div>
-
-                {/* Live Tax Breakdown Calculation */}
-                {(() => {
-                  const pNum = parseFloat(editPartPrice) || 0;
-                  const rNum = parseFloat(editPartGstRate) || 0;
-                  const taxAmount = (pNum * rNum / 100);
-                  const grandTotal = pNum + taxAmount;
-                  return (
-                    <div className="pt-2 border-t border-slate-800 grid grid-cols-3 gap-2 text-center text-xs">
-                      <div className="bg-slate-800/80 p-2 rounded-xl">
-                        <span className="text-[10px] text-slate-400 block">Part Price (excl.)</span>
-                        <span className="font-bold text-slate-200">₹{pNum.toFixed(2)}</span>
+              {(() => {
+                const editCurr = editingPart.currency || resolveSellerCurrency(editingPart.organisation);
+                const editSym = editCurr ? getCurrencySymbol(editCurr) : "";
+                const editPricing = getSellerPartPricingDisplay(editingPart);
+                const isNonIndiaTax = editCurr !== "INR" && (editPricing.taxInfo.scheme !== "GST" && Boolean(editCurr));
+                const isUkEdit = editCurr === "GBP" || editingPart.tax_breakdown?.tax_scheme === "VAT";
+                const pNum = parseFloat(editPartPrice) || 0;
+                const rNum = parseFloat(editPartGstRate) || 0;
+                const taxAmount = (pNum * rNum) / 100;
+                const grandTotal = pNum + taxAmount;
+                return (
+                  <>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-slate-700 font-bold mb-1">
+                          Retail Price{editSym ? ` (${editSym})` : ""} *
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          value={editPartPrice}
+                          onChange={(e) => setEditPartPrice(e.target.value)}
+                          disabled={!canManageListing(editingPart)}
+                          className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none disabled:opacity-50 disabled:bg-slate-100"
+                        />
                       </div>
-                      <div className="bg-slate-800/80 p-2 rounded-xl">
-                        <span className="text-[10px] text-slate-400 block">GST ({rNum.toFixed(0)}%)</span>
-                        <span className="font-bold text-amber-400">+ ₹{taxAmount.toFixed(2)}</span>
-                      </div>
-                      <div className="bg-amber-500/10 border border-amber-500/30 p-2 rounded-xl">
-                        <span className="text-[10px] text-amber-300 block font-semibold">Total Price</span>
-                        <span className="font-black text-amber-400">₹{grandTotal.toFixed(2)}</span>
+                      <div>
+                        <label className="block text-slate-700 font-bold mb-1">
+                          Compare-At Price{editSym ? ` (${editSym})` : ""}
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          placeholder="e.g. 149.99"
+                          value={editPartCompareAtPrice}
+                          onChange={(e) => setEditPartCompareAtPrice(e.target.value)}
+                          disabled={!canManageListing(editingPart)}
+                          className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none disabled:opacity-50 disabled:bg-slate-100"
+                        />
+                        {editPartCompareAtPrice && parseFloat(editPartCompareAtPrice) <= parseFloat(editPartPrice) && (
+                          <span className="text-[9px] text-amber-600 font-bold block mt-0.5">
+                            Must be strictly greater than retail price ({formatSellerMonetaryAmount(editPartPrice, editCurr)}).
+                          </span>
+                        )}
                       </div>
                     </div>
-                  );
-                })()}
-              </div>
+
+                    {isNonIndiaTax ? (
+                      <div className="p-4 bg-slate-900 text-white rounded-2xl border border-slate-800 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-bold text-amber-400">
+                            {isUkEdit ? "UK VAT Classification" : `${editPricing.taxInfo.label} Classification`}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-500/30 text-[9px] font-bold">
+                            {editPricing.taxInfo.rateLabel}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-300">
+                          {editPricing.taxInfo.summary}. Final tax breakdown is recalculated automatically by the backend tax engine upon saving.
+                        </p>
+                        <div className="pt-2 border-t border-slate-800 flex items-center justify-between text-xs">
+                          <span className="text-slate-400">Retail Price (excl. Tax)</span>
+                          <span className="font-bold text-white">{formatSellerMonetaryAmount(pNum, editCurr)}</span>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="p-4 bg-slate-900 text-white rounded-2xl border border-slate-800 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs font-bold text-amber-400">Statutory GST & HSN Classification</span>
+                            <span className="text-[10px] text-slate-400">(Indian CBIC Rules)</span>
+                          </div>
+                          {(() => {
+                            const selectedHsnObj = hsnOptions.find((h) => h.hsn_code === editPartHsnCode);
+                            return selectedHsnObj?.is_verified ? (
+                              <span className="px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-500/30 text-[9px] font-bold">
+                                ✓ Verified Schedule
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded-full bg-amber-950 text-amber-400 border border-amber-500/30 text-[9px] font-bold">
+                                ⚠️ Requires Admin Verification
+                              </span>
+                            );
+                          })()}
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-slate-300 text-[11px] font-bold mb-1">
+                              HSN / Product Classification *
+                            </label>
+                            <select
+                              value={editPartHsnCode}
+                              onChange={(e) => {
+                                const newHsn = e.target.value;
+                                setEditPartHsnCode(newHsn);
+                                const match = hsnOptions.find((h) => h.hsn_code === newHsn);
+                                if (match) {
+                                  setEditPartGstRate(match.standard_rate);
+                                }
+                              }}
+                              disabled={!canManageListing(editingPart)}
+                              className="w-full px-3 py-2 bg-slate-800 border border-slate-700 text-white rounded-xl focus:outline-none focus:border-amber-500 text-xs disabled:opacity-50"
+                            >
+                              {hsnOptions.length > 0 ? (
+                                hsnOptions.map((opt) => (
+                                  <option key={opt.hsn_code} value={opt.hsn_code}>
+                                    HSN {opt.hsn_code} — {opt.description} ({opt.standard_rate}%)
+                                  </option>
+                                ))
+                              ) : (
+                                <>
+                                  <option value="8708">HSN 8708 — Parts and accessories of motor vehicles (28%)</option>
+                                  <option value="8421">HSN 8421 — Oil, air, fuel filters (18%)</option>
+                                  <option value="8413">HSN 8413 — Fuel pumps, water pumps (18%)</option>
+                                  <option value="8507">HSN 8507 — Electric accumulators & batteries (28%)</option>
+                                  <option value="8409">HSN 8409 — Internal combustion engine parts (28%)</option>
+                                  <option value="4011">HSN 4011 — Pneumatic tyres for motor vehicles (28%)</option>
+                                </>
+                              )}
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="block text-slate-300 text-[11px] font-bold mb-1">
+                              Applicable GST Rate (%) *
+                            </label>
+                            <select
+                              value={editPartGstRate}
+                              onChange={(e) => setEditPartGstRate(e.target.value)}
+                              disabled={!canManageListing(editingPart)}
+                              className="w-full px-3 py-2 bg-slate-800 border border-slate-700 text-white rounded-xl focus:outline-none focus:border-amber-500 text-xs font-mono disabled:opacity-50"
+                            >
+                              {(() => {
+                                const selectedHsnObj = hsnOptions.find((h) => h.hsn_code === editPartHsnCode);
+                                const permitted: string[] = selectedHsnObj?.permitted_rates || selectedHsnObj?.allowed_rates || ["28.00", "18.00", "12.00", "5.00"];
+                                return permitted.map((r: string) => (
+                                  <option key={r} value={r}>
+                                    {r}% {r === selectedHsnObj?.standard_rate ? "(Statutory Standard)" : "(Concessional / Specific Variant)"}
+                                  </option>
+                                ));
+                              })()}
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="pt-2 border-t border-slate-800 grid grid-cols-3 gap-2 text-center text-xs">
+                          <div className="bg-slate-800/80 p-2 rounded-xl">
+                            <span className="text-[10px] text-slate-400 block">Part Price (excl.)</span>
+                            <span className="font-bold text-slate-200">{formatSellerMonetaryAmount(pNum, editCurr)}</span>
+                          </div>
+                          <div className="bg-slate-800/80 p-2 rounded-xl">
+                            <span className="text-[10px] text-slate-400 block">GST ({rNum.toFixed(0)}%)</span>
+                            <span className="font-bold text-amber-400">+ {formatSellerMonetaryAmount(taxAmount, editCurr)}</span>
+                          </div>
+                          <div className="bg-amber-500/10 border border-amber-500/30 p-2 rounded-xl">
+                            <span className="text-[10px] text-amber-300 block font-semibold">Total Price</span>
+                            <span className="font-black text-amber-400">{formatSellerMonetaryAmount(grandTotal, editCurr)}</span>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
 
               <div>
                 <label className="block text-slate-700 font-bold mb-1">Stock Quantity</label>
@@ -3859,13 +4016,12 @@ export default function SellerInventoryView({
                 <div className="p-3 bg-slate-100 rounded-xl border border-slate-200 flex items-center justify-between">
                   <span className="text-slate-600 font-medium">Resulting Stock:</span>
                   <span
-                    className={`font-black text-sm font-mono ${
-                      adjustingPart.stock_quantity + parseInt(adjustDelta, 10) < 0
-                        ? "text-red-600"
-                        : adjustingPart.stock_quantity + parseInt(adjustDelta, 10) <= (adjustingPart.low_stock_threshold ?? 3)
+                    className={`font-black text-sm font-mono ${adjustingPart.stock_quantity + parseInt(adjustDelta, 10) < 0
+                      ? "text-red-600"
+                      : adjustingPart.stock_quantity + parseInt(adjustDelta, 10) <= (adjustingPart.low_stock_threshold ?? 3)
                         ? "text-amber-600"
                         : "text-emerald-700"
-                    }`}
+                      }`}
                   >
                     {adjustingPart.stock_quantity + parseInt(adjustDelta, 10)} units
                     {adjustingPart.stock_quantity + parseInt(adjustDelta, 10) < 0 && " (Invalid: Negative stock prohibited)"}
@@ -3959,25 +4115,23 @@ export default function SellerInventoryView({
                       </span>
                       <span className="col-span-2">
                         <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                            m.reason === "INITIAL"
-                              ? "bg-blue-50 text-blue-700 border border-blue-200"
-                              : m.reason === "CORRECTION"
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${m.reason === "INITIAL"
+                            ? "bg-blue-50 text-blue-700 border border-blue-200"
+                            : m.reason === "CORRECTION"
                               ? "bg-purple-50 text-purple-700 border border-purple-200"
                               : m.reason === "SALE"
-                              ? "bg-orange-50 text-orange-700 border border-orange-200"
-                              : m.reason === "RETURN"
-                              ? "bg-teal-50 text-teal-700 border border-teal-200"
-                              : "bg-slate-200 text-slate-800"
-                          }`}
+                                ? "bg-orange-50 text-orange-700 border border-orange-200"
+                                : m.reason === "RETURN"
+                                  ? "bg-teal-50 text-teal-700 border border-teal-200"
+                                  : "bg-slate-200 text-slate-800"
+                            }`}
                         >
                           {m.reason}
                         </span>
                       </span>
                       <span
-                        className={`col-span-2 text-right font-mono font-bold ${
-                          m.delta > 0 ? "text-emerald-700" : "text-rose-700"
-                        }`}
+                        className={`col-span-2 text-right font-mono font-bold ${m.delta > 0 ? "text-emerald-700" : "text-rose-700"
+                          }`}
                       >
                         {m.delta > 0 ? `+${m.delta}` : m.delta}
                       </span>
@@ -4028,9 +4182,9 @@ export default function SellerInventoryView({
                     Price Change Audit Ledger
                   </h3>
                   <p className="text-[11px] text-slate-500 font-mono">
-                    {priceHistoryPart.name} · Current Price: £{Number(priceHistoryPart.price).toFixed(2)}
+                    {priceHistoryPart.name} · Current Price: {formatSellerMonetaryAmount(priceHistoryPart.price, priceHistoryPart.currency)}
                     {priceHistoryPart.compare_at_price && (
-                      <span className="text-slate-400"> (Compare-At: £{Number(priceHistoryPart.compare_at_price).toFixed(2)})</span>
+                      <span className="text-slate-400"> (Compare-At: {formatSellerMonetaryAmount(priceHistoryPart.compare_at_price, priceHistoryPart.currency)})</span>
                     )}
                   </p>
                 </div>
@@ -4073,22 +4227,22 @@ export default function SellerInventoryView({
                       </span>
                       <div className="col-span-3 flex items-center gap-1 font-mono">
                         <span className="text-slate-500 line-through text-[11px]">
-                          £{Number(pc.old_price).toFixed(2)}
+                          {formatSellerMonetaryAmount(pc.old_price, priceHistoryPart.currency)}
                         </span>
                         <span className="text-slate-400">→</span>
                         <span className="font-bold text-slate-900">
-                          £{Number(pc.new_price).toFixed(2)}
+                          {formatSellerMonetaryAmount(pc.new_price, priceHistoryPart.currency)}
                         </span>
                       </div>
                       <div className="col-span-3 font-mono text-[11px]">
                         {pc.old_compare_at_price || pc.new_compare_at_price ? (
                           <div className="flex items-center gap-1">
                             <span className="text-slate-400">
-                              {pc.old_compare_at_price ? `£${Number(pc.old_compare_at_price).toFixed(2)}` : "—"}
+                              {pc.old_compare_at_price ? formatSellerMonetaryAmount(pc.old_compare_at_price, priceHistoryPart.currency) : "—"}
                             </span>
                             <span className="text-slate-400">→</span>
                             <span className="text-slate-700 font-semibold">
-                              {pc.new_compare_at_price ? `£${Number(pc.new_compare_at_price).toFixed(2)}` : "—"}
+                              {pc.new_compare_at_price ? formatSellerMonetaryAmount(pc.new_compare_at_price, priceHistoryPart.currency) : "—"}
                             </span>
                           </div>
                         ) : (
@@ -4243,18 +4397,16 @@ export default function SellerInventoryView({
                     <button
                       type="button"
                       onClick={() => setAppMakeMode("SELECT")}
-                      className={`px-2 py-0.5 rounded-md font-bold ${
-                        appMakeMode === "SELECT" ? "bg-slate-900 text-white" : "text-slate-500 hover:text-slate-900"
-                      }`}
+                      className={`px-2 py-0.5 rounded-md font-bold ${appMakeMode === "SELECT" ? "bg-slate-900 text-white" : "text-slate-500 hover:text-slate-900"
+                        }`}
                     >
                       Existing Make
                     </button>
                     <button
                       type="button"
                       onClick={() => setAppMakeMode("CUSTOM")}
-                      className={`px-2 py-0.5 rounded-md font-bold ${
-                        appMakeMode === "CUSTOM" ? "bg-slate-900 text-white" : "text-slate-500 hover:text-slate-900"
-                      }`}
+                      className={`px-2 py-0.5 rounded-md font-bold ${appMakeMode === "CUSTOM" ? "bg-slate-900 text-white" : "text-slate-500 hover:text-slate-900"
+                        }`}
                     >
                       New Make
                     </button>

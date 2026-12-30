@@ -420,9 +420,10 @@ class TestWorkshopManagementAndQuotationFlow:
         assert "not authorized to collect tax" in str(data).lower()
 
     def test_unauthorized_workshop_zero_tax_quotation_lifecycle(self, owner_client, buyer_client, booking, workshop_profile):
-        """Unauthorized workshop can create, issue and have accepted a quotation with 0% tax."""
+        """Unregistered/non-tax-collecting workshop can create, issue and have accepted a quotation with 0% tax."""
+        workshop_profile.is_tax_registered = False
         workshop_profile.can_collect_tax = False
-        workshop_profile.save(update_fields=['can_collect_tax'])
+        workshop_profile.save(update_fields=['is_tax_registered', 'can_collect_tax'])
 
         quote_payload = {
             'discount_amount': '15.00',

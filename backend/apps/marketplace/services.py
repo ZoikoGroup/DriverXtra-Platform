@@ -6,6 +6,7 @@ from django.utils import timezone
 from django.db import transaction
 from django.core.exceptions import ValidationError
 from platform_core.audit.writer import record_audit_entry
+from platform_core.regional.money import is_valid_iso_currency_code, normalize_currency_code, quantize_for_currency
 from common.middleware import get_current_correlation_id
 from .models import (
     VehicleListing,
@@ -114,20 +115,33 @@ def change_price(
     with transaction.atomic():
         locked_listing = SparePartListing.objects.select_for_update().get(pk=listing.pk)
 
+        curr = normalize_currency_code(locked_listing.currency)
+        has_valid_curr = is_valid_iso_currency_code(curr)
+
         # Determine target price
         if new_price is not None:
+            if isinstance(new_price, bool) or isinstance(new_price, float):
+                raise ValidationError("Price must be a Decimal, integer, or decimal string (never float).")
             target_price = Decimal(str(new_price))
         else:
             target_price = locked_listing.price
+        if has_valid_curr and target_price is not None:
+            target_price = quantize_for_currency(target_price, curr)
 
         # Determine target compare_at_price
         if new_compare_at_price is not _UNSET:
             if new_compare_at_price is not None:
+                if isinstance(new_compare_at_price, bool) or isinstance(new_compare_at_price, float):
+                    raise ValidationError("Compare-at price must be a Decimal, integer, or decimal string (never float).")
                 target_compare_at = Decimal(str(new_compare_at_price))
+                if has_valid_curr:
+                    target_compare_at = quantize_for_currency(target_compare_at, curr)
             else:
                 target_compare_at = None
         else:
             target_compare_at = locked_listing.compare_at_price
+            if has_valid_curr and target_compare_at is not None:
+                target_compare_at = quantize_for_currency(target_compare_at, curr)
 
         # Validate target_price
         if target_price <= Decimal('0'):
@@ -143,8 +157,16 @@ def change_price(
                 raise ValidationError("Compare-at price must be strictly greater than retail price.")
 
         # Check for actual change
-        old_price = locked_listing.price
-        old_compare_at = locked_listing.compare_at_price
+        old_price = (
+            quantize_for_currency(locked_listing.price, curr)
+            if has_valid_curr and locked_listing.price is not None
+            else locked_listing.price
+        )
+        old_compare_at = (
+            quantize_for_currency(locked_listing.compare_at_price, curr)
+            if has_valid_curr and locked_listing.compare_at_price is not None
+            else locked_listing.compare_at_price
+        )
 
         price_changed = (old_price != target_price)
         compare_at_changed = (old_compare_at != target_compare_at)
@@ -270,14 +292,16 @@ def get_seller_public_info(listing: VehicleListing) -> dict:
         elif seller and seller.has_role('SELLER'):
             is_verified = True
     elif app:
-        name = app.business_name or (seller.full_name if seller else "Seller")
+        from common.privacy import safe_public_display_name
+        name = app.business_name or safe_public_display_name(seller, fallback="Verified Seller")
         is_verified = True
         if app.business_type in dealership_types:
             seller_type = "DEALERSHIP"
         if not city and app.city:
             city = app.city
     else:
-        name = seller.full_name if seller else "Seller"
+        from common.privacy import safe_public_display_name
+        name = safe_public_display_name(seller, fallback="Registered Seller")
         seller_type = "INDIVIDUAL_SELLER"
         is_verified = False
 

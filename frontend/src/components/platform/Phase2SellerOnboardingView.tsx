@@ -1,6 +1,8 @@
 "use client";
 
 import React, { useState, useEffect, useCallback, useRef } from "react";
+import { SUPPORTED_COUNTRIES } from "@/lib/currencies";
+import { resolveSellerRegionContext } from "@/lib/seller-currency";
 import { useAuth } from "@/lib/prototype-auth/auth-context";
 import {
   api,
@@ -74,7 +76,7 @@ export default function Phase2SellerOnboardingView({
   const [city, setCity] = useState("");
   const [stateProvince, setStateProvince] = useState("");
   const [postalCode, setPostalCode] = useState("");
-  const [country, setCountry] = useState("United Kingdom");
+  const [country, setCountry] = useState("");
   const [selectedOrgId, setSelectedOrgId] = useState<string>("");
   const [requestedRoles, setRequestedRoles] = useState<string[]>(["SELLER"]);
 
@@ -130,7 +132,7 @@ export default function Phase2SellerOnboardingView({
     setCity(app.business_city || "");
     setStateProvince(app.business_state_province || "");
     setPostalCode(app.business_postal_code || "");
-    setCountry(app.business_country || "United Kingdom");
+    setCountry(app.business_country || "");
     setSelectedOrgId(app.organisation || "");
   }, []);
 
@@ -147,6 +149,13 @@ export default function Phase2SellerOnboardingView({
             setContactName(user.fullName || "");
             setContactEmail(user.email || "");
             setContactPhone(user.phone_number || "");
+            const inferredRegion = resolveSellerRegionContext({
+              organisations: user.organisations,
+              userCountry: user.jurisdiction,
+            });
+            if (inferredRegion.countryName) {
+              setCountry((prev) => prev || inferredRegion.countryName || "");
+            }
           }
           setIsLoadingApp(false);
         }
@@ -159,6 +168,13 @@ export default function Phase2SellerOnboardingView({
               setContactName(user.fullName || "");
               setContactEmail(user.email || "");
               setContactPhone(user.phone_number || "");
+              const inferredRegion = resolveSellerRegionContext({
+                organisations: user.organisations,
+                userCountry: user.jurisdiction,
+              });
+              if (inferredRegion.countryName) {
+                setCountry((prev) => prev || inferredRegion.countryName || "");
+              }
             }
           } else {
             setErrorMsg(err instanceof ApiError ? err.message : "Failed to load seller application.");
@@ -308,8 +324,8 @@ export default function Phase2SellerOnboardingView({
   const handleSubmitApplication = async (e: React.FormEvent) => {
     e.preventDefault();
     // Validate required fields before submission
-    if (!businessName.trim() || !contactName.trim() || !contactEmail.trim() || !addressLine1.trim() || !city.trim() || !postalCode.trim()) {
-      setErrorMsg("Please complete all mandatory business and contact details before submitting.");
+    if (!businessName.trim() || !contactName.trim() || !contactEmail.trim() || !addressLine1.trim() || !city.trim() || !postalCode.trim() || !country.trim()) {
+      setErrorMsg("Please complete all mandatory business, country, and contact details before submitting.");
       return;
     }
     if (requestedRoles.length === 0) {
@@ -606,10 +622,12 @@ export default function Phase2SellerOnboardingView({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Companies House / Reg Number</label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    {resolveSellerRegionContext({ explicitCountry: country }).regNumberLabel}
+                  </label>
                   <input
                     type="text"
-                    placeholder="e.g. 09182391"
+                    placeholder={resolveSellerRegionContext({ explicitCountry: country }).regNumberPlaceholder}
                     value={registrationNumber}
                     onChange={(e) => setRegistrationNumber(e.target.value)}
                     disabled={isFormLocked}
@@ -618,10 +636,12 @@ export default function Phase2SellerOnboardingView({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">VAT Registration Number</label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    {resolveSellerRegionContext({ explicitCountry: country }).taxIdLabel}
+                  </label>
                   <input
                     type="text"
-                    placeholder="e.g. GB 982 1294 00"
+                    placeholder={resolveSellerRegionContext({ explicitCountry: country }).taxIdPlaceholder}
                     value={vatNumber}
                     onChange={(e) => setVatNumber(e.target.value)}
                     disabled={isFormLocked}
@@ -635,7 +655,19 @@ export default function Phase2SellerOnboardingView({
                 <label className="block text-xs font-bold text-slate-700 mb-1">Associate With Organisation (Optional)</label>
                 <select
                   value={selectedOrgId}
-                  onChange={(e) => setSelectedOrgId(e.target.value)}
+                  onChange={(e) => {
+                    const nextOrgId = e.target.value;
+                    setSelectedOrgId(nextOrgId);
+                    const matchedOrg = organisations.find((org) => org.id === nextOrgId);
+                    if (matchedOrg) {
+                      const orgRegion = resolveSellerRegionContext({
+                        explicitCountry: matchedOrg.country || matchedOrg.jurisdiction || null,
+                      });
+                      if (orgRegion.countryName) {
+                        setCountry(orgRegion.countryName);
+                      }
+                    }
+                  }}
                   disabled={isFormLocked}
                   className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-amber-400 disabled:bg-slate-100"
                 >
@@ -800,43 +832,59 @@ export default function Phase2SellerOnboardingView({
                     onChange={(e) => setCity(e.target.value)}
                     disabled={isFormLocked}
                     required
-                    placeholder="London"
+                    placeholder={resolveSellerRegionContext({ explicitCountry: country }).cityPlaceholder}
                     className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-amber-400 disabled:bg-slate-100"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">County / Province</label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    {resolveSellerRegionContext({ explicitCountry: country }).countyLabel}
+                  </label>
                   <input
                     type="text"
                     value={stateProvince}
                     onChange={(e) => setStateProvince(e.target.value)}
                     disabled={isFormLocked}
-                    placeholder="Greater London"
+                    placeholder={resolveSellerRegionContext({ explicitCountry: country }).countyPlaceholder}
                     className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-amber-400 disabled:bg-slate-100"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Postal Code *</label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    {resolveSellerRegionContext({ explicitCountry: country }).postcodeLabel} *
+                  </label>
                   <input
                     type="text"
                     value={postalCode}
                     onChange={(e) => setPostalCode(e.target.value)}
                     disabled={isFormLocked}
                     required
-                    placeholder="EC1A 1BB"
+                    placeholder={resolveSellerRegionContext({ explicitCountry: country }).postcodePlaceholder}
                     className="w-full px-3 py-2 text-xs uppercase font-mono rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-amber-400 disabled:bg-slate-100"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">Country *</label>
-                  <input
-                    type="text"
+                  <select
                     value={country}
                     onChange={(e) => setCountry(e.target.value)}
                     disabled={isFormLocked}
                     required
                     className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-amber-400 disabled:bg-slate-100"
-                  />
+                  >
+                    <option value="">Select Country...</option>
+                    {SUPPORTED_COUNTRIES.map((c) => (
+                      <option key={c.code} value={c.name}>
+                        {c.name} ({c.currency})
+                      </option>
+                    ))}
+                    {country &&
+                      !SUPPORTED_COUNTRIES.some(
+                        (c) => c.name.toLowerCase() === country.trim().toLowerCase() || c.code === country.trim().toUpperCase()
+                      ) && (
+                        <option value={country}>{country}</option>
+                      )}
+                  </select>
                 </div>
               </div>
             </div>

@@ -176,6 +176,12 @@ class PartnerPortalProfileSerializer(serializers.ModelSerializer):
     """Partner-facing profile view permitting edits ONLY to non-governance contact fields."""
     partner_type_display = serializers.CharField(source='get_partner_type_display', read_only=True)
     organisation_name = serializers.CharField(source='organisation.name', read_only=True, default='')
+    organisation_country = serializers.CharField(source='organisation.country', read_only=True, allow_null=True)
+    organisation_currency = serializers.SerializerMethodField()
+
+    def get_organisation_currency(self, obj):
+        from platform_core.regional import resolve_organisation_currency
+        return resolve_organisation_currency(getattr(obj, 'organisation', None))
 
     class Meta:
         model = FinanceInsurancePartner
@@ -193,6 +199,8 @@ class PartnerPortalProfileSerializer(serializers.ModelSerializer):
             'approval_status',
             'portal_enabled',
             'organisation_name',
+            'organisation_country',
+            'organisation_currency',
             'contact_name',
             'contact_email',
             'contact_phone',
@@ -216,6 +224,8 @@ class PartnerPortalProfileSerializer(serializers.ModelSerializer):
             'approval_status',
             'portal_enabled',
             'organisation_name',
+            'organisation_country',
+            'organisation_currency',
             'approved_at',
             'created_at',
             'updated_at',
@@ -239,6 +249,7 @@ class PartnerQuoteSubmissionSerializer(serializers.ModelSerializer):
     enquiry_type = serializers.SerializerMethodField()
     enquiry_id = serializers.SerializerMethodField()
     enquiry_number = serializers.SerializerMethodField()
+    country = serializers.SerializerMethodField()
     submitted_by_email = serializers.EmailField(source='submitted_by.email', read_only=True, default='')
     reviewed_by_email = serializers.EmailField(source='reviewed_by.email', read_only=True, default='')
 
@@ -249,6 +260,7 @@ class PartnerQuoteSubmissionSerializer(serializers.ModelSerializer):
             'enquiry_type',
             'enquiry_id',
             'enquiry_number',
+            'country',
             'finance_enquiry',
             'insurance_enquiry',
             'partner',
@@ -297,6 +309,11 @@ class PartnerQuoteSubmissionSerializer(serializers.ModelSerializer):
         if obj.insurance_enquiry_id and obj.insurance_enquiry:
             return obj.insurance_enquiry.enquiry_number
         return ''
+
+    def get_country(self, obj) -> str:
+        from apps.marketplace.finance_insurance_service import FinanceInsuranceService
+        enquiry = obj.finance_enquiry if obj.finance_enquiry_id else obj.insurance_enquiry
+        return FinanceInsuranceService.resolve_enquiry_country(enquiry) if enquiry else ''
 
 
 class PartnerQuoteCreateSerializer(serializers.Serializer):
@@ -377,13 +394,22 @@ def serialize_partner_enquiry(
         else (f"{first_name} {last_name[:1]}." if first_name and last_name else first_name or f"Buyer ({enquiry.enquiry_number})")
     )
 
+    from apps.marketplace.finance_insurance_service import FinanceInsuranceService
+
+    enquiry_currency = (
+        (getattr(enquiry, 'currency', '') or '').strip().upper()
+        or FinanceInsuranceService.resolve_listing_authoritative_currency(getattr(enquiry, 'listing', None))
+    )
+    enquiry_country = FinanceInsuranceService.resolve_enquiry_country(enquiry)
+
     payload: dict = {
         'id': str(enquiry.id),
         'enquiry_type': 'FINANCE' if is_finance else 'INSURANCE',
         'enquiry_number': enquiry.enquiry_number,
         'status': enquiry.status,
         'listing': listing_data,
-        'currency': getattr(enquiry, 'currency', '') or (enquiry.listing.currency if enquiry.listing_id else 'GBP'),
+        'currency': enquiry_currency,
+        'country': enquiry_country,
         'referred_at': enquiry.referred_at.isoformat() if enquiry.referred_at else None,
         'response_deadline_at': sla_deadline.isoformat() if sla_deadline else None,
         'is_sla_overdue': is_overdue,

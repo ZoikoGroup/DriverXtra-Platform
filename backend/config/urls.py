@@ -43,6 +43,13 @@ urlpatterns = [
 
     # R1 Commercial control plane: SKUs, country gates, role profiles, rates, quotes
     path('api/v1/', include('apps.commercial.urls')),
+
+    # DX-SRCH-001: Unified search hierarchy, partner acquisition, referrals & commission assurance
+    path('api/search/v1/', include('apps.search.urls')),
+    path('api/partners/v1/', include('apps.search.partner_urls')),
+    path('api/referrals/v1/', include('apps.search.referral_urls')),
+    path('api/commerce/v1/', include('apps.search.commerce_urls')),
+    path('api/finance/v1/', include('apps.search.finance_urls')),
 ]
 
 # Serve media files in development / test environments
